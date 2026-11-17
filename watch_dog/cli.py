@@ -1,0 +1,85 @@
+import argparse
+import json
+import signal
+import sqlite3
+import sys
+import threading
+from .config import load_config, ConfigError
+from .journal import JournalError
+from .log import ObserverLog
+from .reader import read_snapshot, read_history
+from .model import parse_stamp
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(prog='watch-dog',description='Independent service observer')
+    subs=parser.add_subparsers(dest='command',required=True)
+    for name in ('config-check','once','run','status','history'):
+        p=subs.add_parser(name)
+        p.add_argument('--config',required=True)
+        p.add_argument('--json',action='store_true')
+        if name=='history':
+            p.add_argument('--check'); p.add_argument('--since'); p.add_argument('--until')
+            p.add_argument('--limit',type=int,default=1000); p.add_argument('--before-id',type=int)
+    p=subs.add_parser('import-legacy')
+    for field in ('source','target','project','source-id'):
+        p.add_argument('--'+field,required=True)
+    p.add_argument('--interval-seconds',type=float,default=300)
+    p.add_argument('--gap-seconds',type=float,default=600)
+    p.add_argument('--dry-run',action='store_true'); p.add_argument('--json',action='store_true')
+    args=parser.parse_args(argv)
+    try:
+        if args.command=='import-legacy':
+            from .legacy import import_legacy
+            out=import_legacy(args.source,args.target,project_id=args.project,source_id=args.source_id,
+                              interval_seconds=args.interval_seconds,gap_seconds=args.gap_seconds,dry_run=args.dry_run)
+            print(json.dumps(out,ensure_ascii=False,allow_nan=False,indent=None if args.json else 2))
+            return 4 if out['rejected'] or out['conflicts'] else 0
+        config=load_config(args.config,require_runtime=args.command not in ('status','history'))
+        log=ObserverLog(config.log_path if args.command in ('once','run') else None)
+        exitcode=0
+        if args.command=='config-check':
+            out={'valid':True,'project_id':config.project_id,'checks':len(config.checks)}
+        elif args.command=='status':
+            out=read_snapshot(config)
+            if out['journal_state']!='ready': exitcode=3
+        elif args.command=='history':
+            out=read_history(config.journal_path,args.check,parse_stamp(args.since) if args.since else None,parse_stamp(args.until) if args.until else None,args.limit,args.before_id)
+            if out.get('project_id',config.project_id)!=config.project_id:
+                raise JournalError('project identity mismatch')
+            if out['journal_state']!='ready': exitcode=3
+        elif args.command=='once':
+            from .runner import run_once
+            out={'kind':'watch_dog.run','version':1,'results':run_once(config)}
+        else:
+            from .runner import run_daemon
+            stop=threading.Event()
+            for sig in (signal.SIGINT,signal.SIGTERM):
+                signal.signal(sig,lambda *_:stop.set())
+            run_daemon(config,stop)
+            return 0
+        if args.json:
+            print(json.dumps(out,ensure_ascii=False,allow_nan=False))
+        elif args.command=='status':
+            print(f"{out['project_id']}: journal={out['journal_state']}")
+            for item in out['checks']:
+                r=item['last_result']
+                print(f"{item['check_id']}: {item['observation_state']}"+(f" / {r['status']} / {r['reason_code']} / {r['detail']}" if r else ''))
+        else:
+            print(json.dumps(out,ensure_ascii=False,indent=2,allow_nan=False))
+        return exitcode
+    except (ConfigError,ValueError) as exc:
+        print(f'configuration/input error: {exc}',file=sys.stderr); return 2
+    except (JournalError,sqlite3.Error,OSError):
+        message='storage/execution error: journal unavailable or another writer is active'
+        print(message,file=sys.stderr)
+        logger=locals().get('log')
+        if logger is not None and logger.path is not None:
+            try:
+                logger.note(message+'\n')
+            except OSError:
+                pass
+        return 3
+
+
+if __name__=='__main__': sys.exit(main())

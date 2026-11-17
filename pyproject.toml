@@ -1,0 +1,22 @@
+[project]
+name = "watch-dog-core"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = []
+
+[project.optional-dependencies]
+mysql = ["pymysql[rsa]>=1.1,<2"]
+redis = ["redis>=5,<9"]
+
+[project.scripts]
+watch-dog = "watch_dog.cli:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["watch_dog*"]
+
+[dependency-groups]
+dev = ["django>=5.2,<7"]

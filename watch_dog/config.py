@@ -1,0 +1,256 @@
+from dataclasses import dataclass
+import hashlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import ssl
+import tempfile
+import threading
+import tomllib
+from urllib.parse import urlsplit
+
+
+class ConfigError(ValueError):
+    pass
+
+
+KINDS = {
+    'http': {'url', 'expected', 'username', 'password_env', 'ca_file'},
+    'mysql': {'host', 'port', 'user', 'database', 'password_env', 'ca_file'},
+    'redis': {'host', 'port', 'db', 'user', 'password_env', 'tls', 'ca_file', 'roundtrip'},
+    'clickhouse': {'url', 'username', 'password_env', 'ca_file'},
+    'elasticsearch': {'url', 'index', 'username', 'password_env', 'ca_file'},
+    'disk': {'path', 'min_free_bytes', 'min_free_pct'},
+    'file': {'path'},
+    'heartbeat': {'path', 'max_age_seconds'},
+    'command': {'argv', 'env', 'cwd'},
+}
+
+
+@dataclass(frozen=True)
+class CheckSpec:
+    id: str
+    kind: str
+    enabled: bool
+    timeout_seconds: float
+    warn_after_ms: float | None
+    definition_id: str
+    options: dict
+
+
+@dataclass(frozen=True)
+class Config:
+    project_id: str
+    journal_path: Path
+    interval_seconds: float
+    gap_seconds: float
+    checks: tuple[CheckSpec, ...]
+    log_path: Path | None = None
+
+
+def number(value, field, minimum=0, *, zero=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ConfigError(f'{field}: finite number required')
+    if value < minimum or (not zero and value == minimum):
+        raise ConfigError(f'{field}: out of range')
+    return value
+
+
+def text(value, field):
+    if not isinstance(value, str) or not value.strip() or len(value) > 1000 or '\x00' in value:
+        raise ConfigError(f'{field}: nonempty string required')
+    try:
+        value.encode('utf-8')
+    except UnicodeError:
+        raise ConfigError(f'{field}: valid UTF-8 text required') from None
+    return value
+
+
+def timer(value, field):
+    value = number(value, field)
+    if value > threading.TIMEOUT_MAX:
+        raise ConfigError(f'{field}: exceeds platform timer limit')
+    return value
+
+
+def validate_runtime(check):
+    """Validate observer prerequisites without contacting monitored services."""
+    options = check.options
+    if check.kind == 'command':
+        cwd = Path(options['cwd'])
+        if not cwd.is_dir() or not os.access(cwd, os.R_OK | os.X_OK):
+            raise ConfigError(f'check {check.id}: command.cwd is not an accessible directory')
+        executable = options['argv'][0]
+        if Path(executable).parent != Path('.') or '/' in executable or '\\' in executable:
+            executable = str(cwd / executable)
+        if shutil.which(executable) is None:
+            raise ConfigError(f'check {check.id}: command executable is missing or not executable')
+    if 'ca_file' in options:
+        try:
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=options['ca_file'])
+        except (OSError, ValueError):
+            raise ConfigError(f'check {check.id}: ca_file is unreadable or contains invalid certificates') from None
+
+
+def validate_journal_path(path):
+    # Use a real temporary write rather than trusting permission bits (ACLs,
+    # read-only mounts and full disks can disagree). Never create/truncate the DB.
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            with path.open('r+b'):
+                pass
+        with tempfile.TemporaryFile(dir=path.parent) as probe:
+            probe.write(b'0')
+            probe.flush()
+    except (OSError, ValueError):
+        raise ConfigError('journal_path: database or parent directory is not accessible for writing') from None
+
+
+def validate_log_path(path):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            if not path.is_file():
+                raise OSError
+            with path.open('ab'):
+                pass
+        else:
+            with tempfile.TemporaryFile(dir=path.parent):
+                pass
+    except (OSError, ValueError):
+        raise ConfigError('log_path: file or parent directory is not writable') from None
+
+
+def same_path(left, right):
+    left, right = Path(left), Path(right)
+    if os.path.normcase(str(left.resolve())) == os.path.normcase(str(right.resolve())):
+        return True
+    try:
+        return left.exists() and right.exists() and os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+def reserved_log_paths(config_file, journal):
+    journal = Path(journal)
+    return (
+        Path(config_file),
+        journal,
+        Path(str(journal) + '-wal'),
+        Path(str(journal) + '-shm'),
+        Path(str(journal) + '.lock'),
+    )
+
+
+def load_config(path, *, require_runtime=True):
+    path = Path(path).resolve()
+    try:
+        with path.open('rb') as f:
+            data = tomllib.load(f)
+    except (OSError, ValueError):
+        raise ConfigError('cannot read configuration or invalid TOML') from None
+    if set(data) - {'project_id', 'journal_path', 'interval_seconds', 'gap_seconds', 'timeout_seconds', 'checks', 'log_path'}:
+        raise ConfigError('unknown configuration field')
+    project = text(data.get('project_id'), 'project_id')
+    interval = timer(data.get('interval_seconds', 300), 'interval_seconds')
+    gap = number(data.get('gap_seconds', interval * 2), 'gap_seconds')
+    if gap < interval:
+        raise ConfigError('gap_seconds must be >= interval_seconds')
+    timeout = timer(data.get('timeout_seconds', 5), 'timeout_seconds')
+    journal = path.parent / text(data.get('journal_path', 'data/watch-dog.sqlite3'), 'journal_path')
+    log_path = (path.parent / text(data['log_path'], 'log_path')).resolve() if 'log_path' in data else None
+    raw_checks = data.get('checks', [])
+    if not isinstance(raw_checks, list):
+        raise ConfigError('checks must be an array')
+    ids, checks = set(), []
+    for raw in raw_checks:
+        if not isinstance(raw, dict):
+            raise ConfigError('check must be a table')
+        cid = text(raw.get('id'), 'check.id')
+        kind = raw.get('kind')
+        if cid in ids or not isinstance(kind,str) or kind not in KINDS:
+            raise ConfigError('duplicate check id or unknown kind')
+        ids.add(cid)
+        if set(raw) - KINDS[kind] - {'id', 'kind', 'enabled', 'timeout_seconds', 'warn_after_ms'}:
+            raise ConfigError(f'check {cid}: unknown field')
+        enabled = raw.get('enabled', True)
+        if not isinstance(enabled, bool):
+            raise ConfigError('enabled must be boolean')
+        deadline = timer(raw.get('timeout_seconds', timeout), 'check.timeout_seconds')
+        warn = raw.get('warn_after_ms')
+        if warn is not None:
+            number(warn, 'warn_after_ms')
+            if warn / 1000 > deadline:
+                raise ConfigError(f'check {cid}: warn_after_ms must not exceed timeout_seconds * 1000')
+        options = {k: v for k, v in raw.items() if k in KINDS[kind]}
+        if kind in ('disk', 'file', 'heartbeat'):
+            p = options.get('path', '.') if kind == 'disk' else options.get('path')
+            options['path'] = str((path.parent / text(p, 'check.path')).resolve())
+        if kind == 'command':
+            argv = options.get('argv')
+            if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x and '\x00' not in x for x in argv):
+                raise ConfigError('command.argv must be a nonempty string array')
+            options['cwd'] = str((path.parent / text(options.get('cwd', '.'), 'command.cwd')).resolve())
+            env = options.get('env', [])
+            if not isinstance(env, list) or not all(isinstance(x, str) and x.isidentifier() for x in env):
+                raise ConfigError('command.env must contain environment variable names')
+            if require_runtime and enabled and any(x not in os.environ for x in env):
+                raise ConfigError('command.env: missing environment variable')
+        if kind in ('http', 'clickhouse', 'elasticsearch'):
+            url = text(options.get('url'), 'check.url')
+            u = urlsplit(url)
+            if any(c.isspace() or ord(c) < 32 for c in url):
+                raise ConfigError('url must not contain whitespace or control characters')
+            try:
+                if u.port is not None and not 1 <= u.port <= 65535:
+                    raise ValueError
+            except ValueError:
+                raise ConfigError('url: invalid port') from None
+            if u.scheme not in ('http', 'https') or not u.hostname or u.username or u.password or u.fragment:
+                raise ConfigError('url must be HTTP(S), without credentials or fragment')
+            if u.query:
+                raise ConfigError('url query is not supported; do not embed secrets in urls')
+        for field in ('min_free_bytes', 'min_free_pct', 'max_age_seconds'):
+            if field in options:
+                number(options[field], field, zero=True)
+        if options.get('min_free_pct', 0) > 100:
+            raise ConfigError('min_free_pct must not exceed 100')
+        for field, default in [('port', 3306 if kind == 'mysql' else 6379), ('db', 0)]:
+            if kind in ('mysql', 'redis') and (field == 'port' or kind == 'redis'):
+                v = options.get(field, default)
+                if isinstance(v, bool) or not isinstance(v, int) or v < (1 if field == 'port' else 0) or (field == 'port' and v > 65535):
+                    raise ConfigError(f'invalid {field}')
+        for field in ('tls', 'roundtrip'):
+            if field in options and not isinstance(options[field], bool):
+                raise ConfigError(f'{field} must be boolean')
+        if 'password_env' in options:
+            env = text(options['password_env'], 'password_env')
+            if not env.isidentifier() or (require_runtime and enabled and env not in os.environ):
+                raise ConfigError('password_env: missing or invalid environment variable name')
+        for field in ('expected', 'host', 'user', 'username', 'database', 'index'):
+            if field in options:
+                text(options[field], field)
+        if 'ca_file' in options:
+            options['ca_file'] = str((path.parent / text(options['ca_file'], 'ca_file')).resolve())
+        if require_runtime and enabled and kind in ('mysql', 'redis'):
+            module = 'pymysql' if kind == 'mysql' else 'redis'
+            if importlib.util.find_spec(module) is None:
+                raise ConfigError(f'{kind}: optional driver is missing; install extra {kind}')
+        identity = {'check': raw, 'options': options, 'interval': interval, 'gap': gap, 'timeout': deadline}
+        definition = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        checks.append(CheckSpec(cid, kind, enabled, deadline, warn, definition, options))
+    config = Config(project, journal.resolve(), interval, gap, tuple(checks), log_path)
+    if config.log_path is not None and any(same_path(config.log_path, item) for item in reserved_log_paths(path, config.journal_path)):
+        raise ConfigError('log_path: overlaps the journal, its sidecars, lock, or configuration')
+    if require_runtime:
+        for check in checks:
+            if check.enabled:
+                validate_runtime(check)
+        validate_journal_path(config.journal_path)
+        if config.log_path is not None:
+            validate_log_path(config.log_path)
+    return config

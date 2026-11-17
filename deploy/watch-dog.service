@@ -1,0 +1,21 @@
+[Unit]
+Description=Independent WatchDog service observer
+After=network.target
+
+[Service]
+Type=simple
+User=watchdog
+Group=watchdog
+WorkingDirectory=/opt/watch-dog
+EnvironmentFile=-/etc/watch-dog/secrets.env
+ExecStart=/opt/watch-dog/.venv/bin/python -m watch_dog run --config /etc/watch-dog/watch-dog.toml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+KillMode=control-group
+UMask=0027
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

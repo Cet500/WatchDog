@@ -1,0 +1,34 @@
+# Isolated throwaway acceptance stack; no project directories or Docker socket.
+services:
+  mysql:
+    image: ${WD_MYSQL_IMAGE:?image required}
+    environment:
+      MYSQL_ROOT_PASSWORD: ${WD_TEST_PASSWORD:?password required}
+      MYSQL_DATABASE: watchdog_test
+      MYSQL_USER: watchdog_test
+      MYSQL_PASSWORD: ${WD_TEST_PASSWORD:?password required}
+    ports: ["127.0.0.1:${WD_MYSQL_PORT:-0}:3306"]
+    mem_limit: 1g
+  redis:
+    image: ${WD_REDIS_IMAGE:?image required}
+    command: ["redis-server", "--requirepass", "${WD_TEST_PASSWORD:?password required}"]
+    ports: ["127.0.0.1:${WD_REDIS_PORT:-0}:6379"]
+    mem_limit: 256m
+  elasticsearch:
+    image: ${WD_ES_IMAGE:?image required}
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "false"
+      ELASTIC_PASSWORD: ${WD_TEST_PASSWORD:?password required}
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports: ["127.0.0.1:${WD_ES_PORT:-0}:9200"]
+    mem_limit: 2g
+  clickhouse:
+    image: ${WD_CH_IMAGE:?image required}
+    environment:
+      CLICKHOUSE_USER: watchdog_test
+      CLICKHOUSE_PASSWORD: ${WD_TEST_PASSWORD:?password required}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports: ["127.0.0.1:${WD_CH_PORT:-0}:8123"]
+    mem_limit: 1g

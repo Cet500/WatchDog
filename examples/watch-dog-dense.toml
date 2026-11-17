@@ -1,0 +1,55 @@
+# Compact layout. Copy this file to the installation directory as watch-dog.toml.
+# Relative paths are resolved from this file; no special runtime mode is selected.
+project_id = "example"
+journal_path = "data/watch-dog.sqlite3"
+interval_seconds = 300
+gap_seconds = 600
+timeout_seconds = 5
+
+[[checks]]
+id = "disk"
+kind = "disk"
+path = "/"
+min_free_pct = 10
+min_free_bytes = 1073741824
+
+# Enable and configure this in the owning project.
+[[checks]]
+id = "site"
+kind = "http"
+enabled = false
+url = "http://127.0.0.1:8000"
+warn_after_ms = 2000
+
+[[checks]]
+id = "mysql"
+kind = "mysql"
+enabled = false
+host = "127.0.0.1"
+port = 3306
+user = "watchdog_reader"
+database = "site"
+password_env = "WATCHDOG_MYSQL_PASSWORD"
+
+[[checks]]
+id = "redis"
+kind = "redis"
+enabled = false
+host = "127.0.0.1"
+port = 6379
+db = 0
+roundtrip = false
+
+[[checks]]
+id = "clickhouse"
+kind = "clickhouse"
+enabled = false
+url = "http://127.0.0.1:8123"
+
+[[checks]]
+id = "search"
+kind = "elasticsearch"
+enabled = false
+url = "http://127.0.0.1:9200"
+index = "site"
+
