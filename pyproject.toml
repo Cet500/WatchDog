@@ -7,6 +7,7 @@ dependencies = []
 [project.optional-dependencies]
 mysql = ["pymysql[rsa]>=1.1,<2"]
 redis = ["redis>=5,<9"]
+visual = ["windows-curses>=2.4.2,<3 ; sys_platform == 'win32'"]
 
 [project.scripts]
 watch-dog = "watch_dog.cli:main"

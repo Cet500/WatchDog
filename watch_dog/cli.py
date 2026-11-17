@@ -14,7 +14,7 @@ from .model import parse_stamp
 def main(argv=None):
     parser=argparse.ArgumentParser(prog='watch-dog',description='Independent service observer')
     subs=parser.add_subparsers(dest='command',required=True)
-    for name in ('config-check','once','run','status','history'):
+    for name in ('config-check','once','run','status','history','visual'):
         p=subs.add_parser(name)
         p.add_argument('--config',required=True)
         p.add_argument('--json',action='store_true')
@@ -35,7 +35,7 @@ def main(argv=None):
                               interval_seconds=args.interval_seconds,gap_seconds=args.gap_seconds,dry_run=args.dry_run)
             print(json.dumps(out,ensure_ascii=False,allow_nan=False,indent=None if args.json else 2))
             return 4 if out['rejected'] or out['conflicts'] else 0
-        config=load_config(args.config,require_runtime=args.command not in ('status','history'))
+        config=load_config(args.config,require_runtime=args.command not in ('status','history','visual'))
         log=ObserverLog(config.log_path if args.command in ('once','run') else None)
         exitcode=0
         if args.command=='config-check':
@@ -48,6 +48,9 @@ def main(argv=None):
             if out.get('project_id',config.project_id)!=config.project_id:
                 raise JournalError('project identity mismatch')
             if out['journal_state']!='ready': exitcode=3
+        elif args.command=='visual':
+            from .visual import run_visual
+            return run_visual(config)
         elif args.command=='once':
             from .runner import run_once
             out={'kind':'watch_dog.run','version':1,'results':run_once(config)}

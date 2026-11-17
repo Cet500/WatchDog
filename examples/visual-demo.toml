@@ -1,0 +1,95 @@
+# Synthetic journal for looking at Visual. It does not call any service.
+# All checks are disabled so `once` will not probe them. The stored rows are the demo.
+project_id = "visual-demo"
+journal_path = "../data/visual-demo.sqlite3"
+interval_seconds = 300
+gap_seconds = 600
+timeout_seconds = 5
+
+[[checks]]
+id = "disk"
+kind = "disk"
+enabled = false
+path = ".."
+min_free_pct = 10
+min_free_bytes = 1073741824
+
+[[checks]]
+id = "site"
+kind = "http"
+enabled = false
+url = "http://127.0.0.1:8000"
+warn_after_ms = 1500
+
+[[checks]]
+id = "api"
+kind = "http"
+enabled = false
+url = "http://127.0.0.1:8000/health"
+warn_after_ms = 800
+
+[[checks]]
+id = "files"
+kind = "file"
+enabled = false
+path = "visual-demo.toml"
+
+[[checks]]
+id = "heartbeat"
+kind = "heartbeat"
+enabled = false
+path = "heartbeat.json"
+max_age_seconds = 600
+
+[[checks]]
+id = "mysql"
+kind = "mysql"
+enabled = false
+host = "127.0.0.1"
+port = 3306
+user = "watchdog_reader"
+database = "site"
+password_env = "WATCHDOG_MYSQL_PASSWORD"
+
+[[checks]]
+id = "redis"
+kind = "redis"
+enabled = false
+host = "127.0.0.1"
+port = 6379
+db = 0
+roundtrip = false
+
+[[checks]]
+id = "backup"
+kind = "command"
+enabled = false
+argv = ["python", "adapters/backup.py"]
+
+[[checks]]
+id = "mail"
+kind = "http"
+enabled = false
+url = "http://127.0.0.1:8025/health"
+
+[[checks]]
+id = "search"
+kind = "elasticsearch"
+enabled = false
+url = "http://127.0.0.1:9200"
+index = "site"
+
+[[checks]]
+id = "queue"
+kind = "redis"
+enabled = false
+host = "127.0.0.1"
+port = 6379
+db = 1
+roundtrip = false
+
+[[checks]]
+id = "worker"
+kind = "command"
+enabled = false
+argv = ["python", "adapters/worker.py"]
