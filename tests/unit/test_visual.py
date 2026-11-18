@@ -18,7 +18,7 @@ from watch_dog.journal import Journal
 from watch_dog.model import ProbeResult, utc_now
 from watch_dog.reader import read_history, read_snapshot
 from watch_dog.visual import (
-    Board, CursesScreen, COLUMNS, Painted, clip, clock_text, display_width, duration_text, format_history, line_colors, load_bar, load_colors, ms_text, table_line, table_offsets,
+    Board, CursesScreen, COLUMNS, Painted, byte_text, clip, clock_text, display_width, duration_text, format_history, human_detail, line_colors, load_bar, load_colors, ms_text, table_line, table_offsets,
     run_visual, terminal_main, translate_key,
 )
 
@@ -144,6 +144,16 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(ms_text(2600 / 3), '866.67')
         self.assertEqual(ms_text(20), '20')
         self.assertEqual(ms_text(20.5), '20.5')
+
+    def test_disk_space_is_shown_in_units_a_person_can_read(self):
+        self.assertEqual(byte_text(500), '500 B')
+        self.assertEqual(byte_text(5 * 1024 * 1024), '5 MB')
+        self.assertEqual(byte_text(int(1.5 * 1024 ** 3)), '1.5 GB')
+        self.assertEqual(byte_text(412 * 1024 ** 3), '412 GB')
+        self.assertEqual(human_detail('free_bytes=442381631488; free_pct=41.0'), '412 GB free, 41%')
+        self.assertEqual(human_detail('age_seconds=9000'), 'heartbeat 2h')
+        self.assertEqual(human_detail('config file is present'), 'config file is present')
+        self.assertNotIn('free_bytes', human_detail('free_bytes=442381631488; free_pct=41.2'))
 
     def test_long_gap_is_shown_in_seconds(self):
         self.assertEqual(duration_text(500000), '500 s')
@@ -347,7 +357,7 @@ class VisualBoardTests(unittest.TestCase):
         board.refresh()
         board.opened = True
         text = '\n'.join(board.lines(24, 80))
-        self.assertIn('avg  866.67 ms', text)
+        self.assertIn('avg 866.67 ms', text)
         self.assertNotIn('866.666', text)
 
     def test_open_detail_shows_a_long_gap_in_seconds(self):
@@ -364,8 +374,31 @@ class VisualBoardTests(unittest.TestCase):
         board.refresh()
         board.opened = True
         text = '\n'.join(board.lines(24, 80))
-        self.assertIn('gap  500 s', text)
+        self.assertIn('gap 500 s', text)
         self.assertNotIn('500000', text)
+
+    def test_history_header_reads_as_lines_and_hides_raw_disk_bytes(self):
+        path = self.root / 'journal.db'
+        cfg = config_for(path, (spec('root-disk'),))
+        journal = Journal(cfg)
+        try:
+            start = utc_now() - timedelta(seconds=10)
+            detail = 'free_bytes=442381631488; free_pct=41.2'
+            journal.record(cfg.checks[0], ProbeResult('ok', 'space_ok', detail), start, 4)
+            journal.record(cfg.checks[0], ProbeResult('ok', 'space_ok', detail), start + timedelta(seconds=1), 9)
+        finally:
+            journal.close()
+        board = Board(cfg)
+        board.refresh()
+        board.opened = True
+        text = '\n'.join(board.lines(24, 100))
+        self.assertIn('412 GB free, 41.2%', text)
+        self.assertNotIn('free_bytes', text)
+        self.assertIn('root-disk', text)
+        self.assertIn('space_ok', text)
+        self.assertIn('2 probes', text)
+        self.assertNotIn('samples', text)
+        self.assertRegex(text, r'root-disk    ok  space_ok    fresh, .+ ago')
 
     def test_duration_column_uses_seconds_past_one_second(self):
         path = self.root / 'journal.db'
@@ -518,7 +551,7 @@ class VisualBoardTests(unittest.TestCase):
                 finally:
                     extra.close()
 
-        screen = ScriptedScreen(['down', 'up', 'enter', 'pagedown', None, 'back', 'quit'], on_key=grow)
+        screen = ScriptedScreen(['down', 'up', 'enter', 'pagedown', None, 'back', 'quit'], rows=14, on_key=grow)
         limits = []
         real = read_history
 
@@ -539,7 +572,7 @@ class VisualBoardTests(unittest.TestCase):
         self.assertFalse(any('r11' in line for line in older))
         held = screen.frames[5]
         listed = '\n'.join(screen.frames[6])
-        self.assertTrue(any(line.strip() == 'web' for line in held))
+        self.assertTrue(any(line.startswith('web') for line in held))
         self.assertIn('> web', listed)
         self.assertIn('brand_new', listed)
         held_history = history_lines(held)
@@ -555,10 +588,10 @@ class VisualBoardTests(unittest.TestCase):
         board = Board(cfg, page=5)
         board.refresh()
         board.opened = True
-        shown = board.lines(17, 80)
+        shown = board.lines(12, 80)
         history = self.history_lines(shown)
         self.assertTrue(shown[0].startswith('WatchDog'))
-        self.assertIn('web', shown)
+        self.assertTrue(any(line.startswith('web') for line in shown))
         self.assertIn('history', shown)
         self.assertEqual(len(history), 3)
         self.assertTrue(history[0].startswith('* '))
@@ -566,7 +599,7 @@ class VisualBoardTests(unittest.TestCase):
         self.assertIn('r18', history[1])
 
         board.handle('down')
-        stepped = board.lines(17, 80)
+        stepped = board.lines(12, 80)
         history = self.history_lines(stepped)
         self.assertTrue(stepped[0].startswith('WatchDog'))
         self.assertEqual(len(history), 3)
@@ -576,14 +609,14 @@ class VisualBoardTests(unittest.TestCase):
         self.assertIn('r18', history[1])
 
         board.handle('pagedown')
-        jumped = board.lines(17, 80)
+        jumped = board.lines(12, 80)
         history = self.history_lines(jumped)
         self.assertTrue(jumped[0].startswith('WatchDog'))
         self.assertEqual([self.reason(line) for line in history], ['r15', 'r14', 'r13'])
         self.assertTrue(history[0].startswith('* '))
 
         board.handle('pageup')
-        back = board.lines(17, 80)
+        back = board.lines(12, 80)
         history = self.history_lines(back)
         self.assertEqual([self.reason(line) for line in history], ['r18', 'r17', 'r16'])
         self.assertTrue(history[0].startswith('* '))
@@ -663,7 +696,7 @@ class VisualBoardTests(unittest.TestCase):
         board.lines(24, 80)
         board.handle('down')
         board.handle('down')
-        small = '\n'.join(board.lines(12, 80))
+        small = '\n'.join(board.lines(8, 80))
         self.assertIn('Window is too small', small)
         self.assertNotRegex(small, r'\d{2}:\d{2}:\d{2}')
         restored = board.lines(24, 80)

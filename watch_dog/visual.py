@@ -277,6 +277,45 @@ def format_history(rows, selected):
     return lines
 
 
+def byte_text(value):
+    """Disk space for a person. 1024-based, so the number matches the drive."""
+    size = int(value)
+    number = float(size)
+    units = ('B', 'KB', 'MB', 'GB', 'TB', 'PB')
+    unit = 0
+    while number >= 1024 and unit < len(units) - 1:
+        number /= 1024
+        unit += 1
+    if unit == 0:
+        return f'{size} B'
+    if number >= 10:
+        shown = f'{number:.0f}'
+    else:
+        shown = f'{number:.1f}'.rstrip('0').rstrip('.')
+    return f'{shown} {units[unit]}'
+
+
+def human_detail(detail):
+    """Turn a stored machine detail into a line a person can read. Leave the rest alone."""
+    text = '' if detail is None else str(detail).strip()
+    match = re.fullmatch(r'free_bytes=(\d+);\s*free_pct=(\d+(?:\.\d+)?)', text)
+    if match:
+        percent = match.group(2)
+        if '.' in percent:
+            percent = percent.rstrip('0').rstrip('.')
+        return f'{byte_text(match.group(1))} free, {percent}%'
+    match = re.fullmatch(r'age_seconds=(-?\d+)', text)
+    if match:
+        return f'heartbeat {age_text(int(match.group(1)))}'
+    match = re.fullmatch(r'cluster=([A-Za-z]+);\s*indexed=(\d+)', text)
+    if match:
+        return f'cluster {match.group(1)}, {int(match.group(2))} indexed'
+    match = re.fullmatch(r'indexed=(\d+);\s*expected=(\d+)', text)
+    if match:
+        return f'{int(match.group(1))} indexed, {int(match.group(2))} expected'
+    return text
+
+
 def age_text(seconds):
     if seconds is None:
         return '-'
@@ -597,18 +636,55 @@ class Board:
             lines.append('no history')
             return lines
         last = selected.get('last_result') or {}
-        lines.append(selected['check_id'])
-        lines.append(f"{selected.get('observation_state') or '-'}    {self._age(selected)}")
-        lines.append('')
+        lines.append(self._summary_line(selected, last))
         if last:
-            lines.append(f"{last.get('status') or '-'}    {last.get('reason_code') or '-'}")
-            lines.append('')
-            lines.append(last.get('detail') or '')
-            lines.append(self._facts(last))
+            detail = human_detail(last.get('detail'))
+            if detail:
+                lines.append(detail)
+            interval = self._interval_line(last)
+            if interval:
+                lines.append(interval)
         else:
             lines.append('no history')
         lines.extend(['', 'history', ''])
         return lines
+
+    def _summary_line(self, selected, last):
+        state = selected.get('observation_state') or '-'
+        age = self._age(selected)
+        if age in ('-', ''):
+            freshness = state
+        elif age == 'future':
+            freshness = f'{state}, future'
+        else:
+            freshness = f'{age} ago' if state == (last or {}).get('status') else f'{state}, {age} ago'
+        parts = [selected['check_id']]
+        status = (last or {}).get('status') or ''
+        reason = (last or {}).get('reason_code') or ''
+        verdict = '  '.join(part for part in (status, reason) if part and part != state)
+        if verdict:
+            parts.append(verdict)
+        parts.append(freshness)
+        return '    '.join(parts)
+
+    def _interval_line(self, last):
+        count = last.get('samples_count')
+        if not isinstance(count, int) or count <= 0:
+            return ''
+        parts = [f'{count} probe' if count == 1 else f'{count} probes']
+        minimum, maximum = last.get('duration_min_ms'), last.get('duration_max_ms')
+        average = last.get('duration_avg_ms')
+        if minimum is not None and maximum is not None and minimum != maximum:
+            parts.append(f'{duration_text(minimum)}–{duration_text(maximum)}')
+            if average is not None:
+                parts.append(f'avg {duration_text(average)}')
+        elif last.get('duration_ms') is not None:
+            parts.append(duration_text(last['duration_ms']))
+        elif average is not None:
+            parts.append(f'avg {duration_text(average)}')
+        if last.get('max_gap_ms') is not None:
+            parts.append(f'gap {duration_text(last["max_gap_ms"])}')
+        return ', '.join(parts)
 
     def _history_rows(self):
         when = self._now()
@@ -799,15 +875,6 @@ class Board:
             return age_text((parse_stamp(generated) - parse_stamp(stamp)).total_seconds())
         except (TypeError, ValueError):
             return '-'
-
-    def _facts(self, last):
-        parts = [f"samples  {last.get('samples_count')}"]
-        for label, key in (('min', 'duration_min_ms'), ('max', 'duration_max_ms'), ('avg', 'duration_avg_ms')):
-            if last.get(key) is not None:
-                parts.append(f"{label}  {duration_text(last[key])}")
-        if last.get('max_gap_ms') is not None:
-            parts.append(f"gap  {duration_text(last['max_gap_ms'])}")
-        return '    '.join(parts)
 
     def _closed(self, state, moment=None):
         moment = moment or utc_now()
