@@ -12,10 +12,13 @@ from .reader import read_history, read_snapshot
 
 PAGE = 40  # journal rows read at a time; the screen height is separate
 REFRESH_SECONDS = 2.0
-HINT_LIST = 'arrows move    Enter open    q quit'
+HINT_LIST = 'up down select    left right scroll    Enter open    q quit'
 HINT_DETAIL = 'arrows history    PgUp PgDn    Esc back    q quit'
+# check fits the longer installed ids. duration/min/max fit "999.99 ms".
+# A narrow window scrolls this row; it does not drop columns.
 COLUMNS = (
-    ('check', 16), ('state', 12), ('status', 8), ('reason', 16), ('duration', 8), ('age', 6),
+    ('check', 24), ('state', 12), ('status', 8), ('reason', 16),
+    ('min', 10), ('duration', 10), ('max', 10), ('age', 6),
 )
 ANSI = re.compile(r'\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
 # Color is optional. The same words stay on screen when the terminal has none.
@@ -70,17 +73,39 @@ def clip(value, width):
         out.append(ch)
         used += needed
     else:
-        return ''.join(out)
+        return _with_spans(value, ''.join(out))
     trimmed = list(out)
     trimmed_used = used
     while trimmed and trimmed_used + 1 > width:
         trimmed_used -= char_width(trimmed[-1])
         trimmed.pop()
     if trimmed:
-        return ''.join(trimmed) + '…'
+        return _with_spans(value, ''.join(trimmed) + '…', keep=len(trimmed))
     if out:
-        return ''.join(out)
+        return _with_spans(value, ''.join(out), keep=len(out))
     return '…'
+
+
+class Painted(str):
+    """Visible text plus color spans. It still behaves as that text."""
+
+    def __new__(cls, text, spans=(), marked=False):
+        line = str.__new__(cls, text)
+        line.spans = tuple(spans)
+        line.marked = bool(marked)
+        return line
+
+
+def _with_spans(source, text, keep=None):
+    spans = getattr(source, 'spans', ())
+    marked = bool(getattr(source, 'marked', False))
+    if not spans and not marked:
+        return text
+    limit = len(text) if keep is None else keep
+    kept = tuple((start, min(end, limit), token) for start, end, token in spans if start < limit)
+    if keep is None and text == source and kept == spans:
+        return source
+    return Painted(text, kept, marked)
 
 
 def cell(value, width):
@@ -90,23 +115,104 @@ def cell(value, width):
     return text + ' ' * max(0, width - display_width(text))
 
 
-def columns_for(width):
-    chosen = []
-    used = 2
-    for name, size in COLUMNS:
-        need = size if not chosen else 2 + size
-        if used + need > width:
+def slice_width(text, start, width):
+    """Take a display-column window. A wide character is not split."""
+    if width <= 0:
+        return ''
+    chars = list(text)
+    index = 0
+    skipped = 0
+    while index < len(chars) and skipped < start:
+        skipped += char_width(chars[index])
+        index += 1
+    out = []
+    used = 0
+    while index < len(chars):
+        needed = char_width(chars[index])
+        if used + needed > width:
             break
-        chosen.append((name, size))
-        used += need
-    if not chosen:
-        chosen = [('check', max(1, width - 2))]
-    return chosen
+        out.append(chars[index])
+        used += needed
+        index += 1
+    return ''.join(out)
 
 
-def table_line(values, width, selected):
-    parts = [cell(values.get(name, ''), size) for name, size in columns_for(width)]
-    return ('> ' if selected else '  ') + '  '.join(parts)
+def table_body(values):
+    return '  '.join(cell(values.get(name, ''), size) for name, size in COLUMNS)
+
+
+def table_offsets():
+    """Start of each column in the table body, and the body width."""
+    offsets = []
+    pos = 0
+    last = len(COLUMNS) - 1
+    for index, (_name, size) in enumerate(COLUMNS):
+        offsets.append(pos)
+        pos += size
+        if index != last:
+            pos += 2
+    return offsets, pos
+
+
+# Min and max are extra facts beside the last duration. Gray keeps them out of the way.
+QUIET_COLUMNS = frozenset({'min', 'max'})
+
+
+def visible_char_span(text, pan, room, start, end):
+    """Character span inside a sliced window for original display columns [start, end)."""
+    if room <= 0 or end <= start:
+        return None
+    chars = list(text)
+    index = 0
+    skipped = 0
+    while index < len(chars) and skipped < pan:
+        skipped += char_width(chars[index])
+        index += 1
+    visible = 0
+    used = 0
+    pos = skipped
+    span_start = None
+    span_end = None
+    while index < len(chars):
+        needed = char_width(chars[index])
+        if used + needed > room:
+            break
+        if pos < end and pos + needed > start:
+            if span_start is None:
+                span_start = visible
+            span_end = visible + 1
+        visible += 1
+        used += needed
+        pos += needed
+        index += 1
+    if span_start is None:
+        return None
+    return span_start, span_end
+
+
+def quiet_spans(body, pan, room, marker):
+    offsets, _width = table_offsets()
+    origin = len(marker)
+    spans = []
+    for (name, size), start in zip(COLUMNS, offsets):
+        if name not in QUIET_COLUMNS:
+            continue
+        found = visible_char_span(body, pan, room, start, start + size)
+        if found is None:
+            continue
+        first, last = found
+        if last > first:
+            spans.append((origin + first, origin + last, 'gray'))
+    return spans
+
+
+def table_line(values, width, selected, pan=0):
+    marker = '> ' if selected else '  '
+    body = table_body(values)
+    room = max(0, width - display_width(marker))
+    text = marker + slice_width(body, pan, room)
+    # The selected list row keeps a dark gray bar. The marker stays.
+    return Painted(text, quiet_spans(body, pan, room, marker), selected)
 
 
 def translate_key(curses, key):
@@ -121,7 +227,12 @@ def translate_key(curses, key):
         return 'down'
     if key in (getattr(curses, 'KEY_ENTER', 10), 10, 13, ord(' ')):
         return 'enter'
-    if key in (getattr(curses, 'KEY_BACKSPACE', 127), 127, getattr(curses, 'KEY_LEFT', -3), getattr(curses, 'KEY_B1', -1)):
+    # Left and right scroll the list. Backspace still leaves the open check.
+    if key in (getattr(curses, 'KEY_LEFT', -3), getattr(curses, 'KEY_B1', -1)):
+        return 'left'
+    if key in (getattr(curses, 'KEY_RIGHT', -4), getattr(curses, 'KEY_B3', -1)):
+        return 'right'
+    if key in (getattr(curses, 'KEY_BACKSPACE', 127), 127):
         return 'back'
     if key in (curses.KEY_PPAGE, getattr(curses, 'KEY_A3', -1)):
         return 'pageup'
@@ -220,7 +331,56 @@ def _color_pairs(curses, background):
     attrs = {}
     for number, (name, color, bright) in enumerate(palette, start=1):
         attrs[name] = _color_attr(curses, number, color, background, bright)
-    return {token: attrs[name] for token, name in COLOR_OF.items()}
+    mapped = {token: attrs[name] for token, name in COLOR_OF.items()}
+    mapped['gray'] = attrs['gray']
+    return mapped
+
+
+def load_bar(curses):
+    """Selected-row background: dark gray, with the same light text as the other rows.
+
+    Color 235 is #262626, darker than the teal and neutral so the status colors stay
+    as they are on black. A 16-color terminal only has the brighter gray at 8.
+    """
+    count = getattr(curses, 'COLORS', 0) or 0
+    if count >= 256:
+        background = 235
+    elif count >= 16:
+        background = 8
+    else:
+        background = getattr(curses, 'COLOR_BLUE', None)
+    if background is None:
+        return 0, {}
+    plain = _plain_foreground(curses)
+    white = getattr(curses, 'COLOR_WHITE', 7)
+    palette = (
+        ('green', curses.COLOR_GREEN, False),
+        ('yellow', curses.COLOR_YELLOW, True),
+        ('red', curses.COLOR_RED, False),
+        ('magenta', curses.COLOR_MAGENTA, True),
+        ('gray', curses.COLOR_BLACK, True),
+    )
+    try:
+        try:
+            bar = _color_attr(curses, 10, plain, background, False)
+        except Exception:
+            bar = _color_attr(curses, 10, white, background, False)
+        attrs = {}
+        for number, (name, color, bright) in enumerate(palette, start=11):
+            attrs[name] = _color_attr(curses, number, color, background, bright)
+    except Exception:
+        return 0, {}
+    mapped = {token: attrs[name] for token, name in COLOR_OF.items()}
+    mapped['gray'] = attrs['gray']
+    return bar, mapped
+
+
+def _plain_foreground(curses):
+    try:
+        curses.use_default_colors()
+        return -1
+    except Exception:
+        return getattr(curses, 'COLOR_WHITE', 7)
 
 
 def _color_attr(curses, number, color, background, bright):
@@ -301,6 +461,7 @@ class Board:
         self.row = 0
         self.scroll = 0
         self.list_scroll = 0
+        self.list_pan = 0
         self.opened = False
         self.snapshot = None
         self.intervals = []
@@ -340,12 +501,15 @@ class Board:
                 self._step(-1)
             elif key == 'down':
                 self._step(1)
-            elif key == 'back':
+            elif key in ('back', 'left'):
                 self.opened = False
             elif key == 'pagedown':
                 self._jump(1)
             elif key == 'pageup':
                 self._jump(-1)
+            return
+        if key in ('left', 'right') and (self.snapshot or {}).get('journal_state') == 'ready':
+            self._pan(-1 if key == 'left' else 1)
             return
         if key == 'up' and self.selected in checks:
             self.selected = checks[max(0, checks.index(self.selected) - 1)]
@@ -371,26 +535,45 @@ class Board:
 
     def _values(self, item):
         last = item.get('last_result') or {}
-        duration = last.get('duration_ms')
         return {
             'check': item['check_id'],
             'state': item['observation_state'],
             'status': last.get('status') or '-',
             'reason': last.get('reason_code') or '-',
-            'duration': '-' if duration is None else duration_text(duration),
+            'duration': self._duration(last.get('duration_ms')),
+            'min': self._duration(last.get('duration_min_ms')),
+            'max': self._duration(last.get('duration_max_ms')),
             'age': self._age(item),
         }
 
+    def _duration(self, value):
+        return '-' if value is None else duration_text(value)
+
+    def _pan(self, direction):
+        offsets, width = table_offsets()
+        visible = max(0, self.screen_cols - 2)
+        limit = max(0, width - visible)
+        pan = min(self.list_pan, limit)
+        if direction > 0:
+            nxt = next((offset for offset in offsets if offset > pan), limit)
+            pan = limit if nxt > limit else nxt
+        else:
+            pan = next((offset for offset in reversed(offsets) if offset < pan), 0)
+        self.list_pan = pan
+
     def _list_lines(self, rows, cols):
-        names = [name for name, _size in columns_for(cols)]
-        header = [self._title(), '', table_line({name: name for name in names}, cols, False), '']
+        _offsets, width = table_offsets()
+        visible = max(0, cols - 2)
+        self.list_pan = min(self.list_pan, max(0, width - visible))
+        names = {name: name for name, _size in COLUMNS}
+        header = [self._title(), '', table_line(names, cols, False, self.list_pan), '']
         checks = (self.snapshot or {}).get('checks', [])
         items = []
         selected = 0
         for index, item in enumerate(checks):
             if item['check_id'] == self.selected:
                 selected = index
-            items.append(table_line(self._values(item), cols, item['check_id'] == self.selected))
+            items.append(table_line(self._values(item), cols, item['check_id'] == self.selected, self.list_pan))
         visible = visible_slots(rows, len(header))
         self.list_scroll = follow(self.list_scroll, selected, visible, len(items))
         return paint(header, items, self.list_scroll, HINT_LIST, rows, cols)
@@ -619,8 +802,9 @@ class Board:
 
     def _facts(self, last):
         parts = [f"samples  {last.get('samples_count')}"]
-        if last.get('duration_avg_ms') is not None:
-            parts.append(f"avg  {duration_text(last['duration_avg_ms'])}")
+        for label, key in (('min', 'duration_min_ms'), ('max', 'duration_max_ms'), ('avg', 'duration_avg_ms')):
+            if last.get(key) is not None:
+                parts.append(f"{label}  {duration_text(last[key])}")
         if last.get('max_gap_ms') is not None:
             parts.append(f"gap  {duration_text(last['max_gap_ms'])}")
         return '    '.join(parts)
@@ -710,6 +894,7 @@ class CursesScreen:
         self.window = window
         self.curses = curses
         self.colors = load_colors(curses)
+        self.bar, self.bar_colors = load_bar(curses) if self.colors else (0, {})
         window.keypad(True)
 
     def size(self):
@@ -721,7 +906,12 @@ class CursesScreen:
         width = max(0, cols - 1)
         self.window.erase()
         for index, line in enumerate(lines[:max(0, rows)]):
-            self._draw_line(index, clip(line, width))
+            shown = clip(line, width)
+            if getattr(shown, 'marked', False) and self.bar:
+                gap = width - display_width(shown)
+                if gap > 0:
+                    shown = Painted(shown + ' ' * gap, getattr(shown, 'spans', ()), True)
+            self._draw_line(index, shown)
         try:
             self.window.noutrefresh()
             self.curses.doupdate()
@@ -731,31 +921,42 @@ class CursesScreen:
     def _draw_line(self, y, text):
         if not text:
             return
-        if not self.colors:
+        marked = bool(getattr(text, 'marked', False)) and self.bar
+        colors = self.bar_colors if marked else self.colors
+        base = self.bar if marked else 0
+        if not colors and not base:
             try:
                 self.window.addnstr(y, 0, text, len(text))
             except self.curses.error:
                 pass
             return
+        marks = [base] * len(text)
+        for start, end, token in getattr(text, 'spans', ()) or ():
+            self._mark(marks, text, start, end, token, colors)
+        # A state word keeps its own color even inside a quiet column.
+        for start, end, token in line_colors(text):
+            self._mark(marks, text, start, end, token, colors)
         column = 0
         cursor = 0
-        pieces = []
-        for start, end, token in line_colors(text):
-            if start > cursor:
-                piece = text[cursor:start]
-                pieces.append((column, piece, 0))
-                column += display_width(piece)
-            piece = text[start:end]
-            pieces.append((column, piece, self.colors.get(token, 0)))
-            column += display_width(piece)
-            cursor = end
-        if cursor < len(text):
-            pieces.append((column, text[cursor:], 0))
-        for x, piece, attr in pieces:
+        while cursor < len(text):
+            attr = marks[cursor]
+            end = cursor + 1
+            while end < len(text) and marks[end] == attr:
+                end += 1
+            piece = text[cursor:end]
             try:
-                self.window.addnstr(y, x, piece, len(piece), attr)
+                self.window.addnstr(y, column, piece, len(piece), attr)
             except self.curses.error:
                 pass
+            column += display_width(piece)
+            cursor = end
+
+    def _mark(self, marks, text, start, end, token, colors):
+        attr = colors.get(token, 0)
+        if not attr:
+            return
+        for index in range(max(0, start), min(len(text), end)):
+            marks[index] = attr
 
     def get_key(self, timeout):
         self.window.timeout(int(timeout * 1000))
@@ -794,7 +995,7 @@ class CursesScreen:
             if 0x40 <= final <= 0x7E:
                 break
             body.append(chr(final))
-        arrows = {ord('A'): 'up', ord('B'): 'down', ord('C'): 'right', ord('D'): 'back'}
+        arrows = {ord('A'): 'up', ord('B'): 'down', ord('C'): 'right', ord('D'): 'left'}
         if final in arrows:
             return arrows[final]
         if final == ord('~'):
@@ -807,7 +1008,7 @@ class CursesScreen:
 
     def _scan_arrow(self):
         deadline = time.monotonic() + 0.25
-        return {72: 'up', 80: 'down', 75: 'back', 77: 'right', 73: 'pageup', 81: 'pagedown'}.get(self._soon(deadline))
+        return {72: 'up', 80: 'down', 75: 'left', 77: 'right', 73: 'pageup', 81: 'pagedown'}.get(self._soon(deadline))
 
     def close(self):
         return None

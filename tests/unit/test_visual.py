@@ -18,7 +18,7 @@ from watch_dog.journal import Journal
 from watch_dog.model import ProbeResult, utc_now
 from watch_dog.reader import read_history, read_snapshot
 from watch_dog.visual import (
-    Board, CursesScreen, clip, clock_text, display_width, duration_text, format_history, line_colors, load_colors, ms_text,
+    Board, CursesScreen, COLUMNS, Painted, clip, clock_text, display_width, duration_text, format_history, line_colors, load_bar, load_colors, ms_text, table_line, table_offsets,
     run_visual, terminal_main, translate_key,
 )
 
@@ -79,35 +79,42 @@ def write_rows(path, rows, checks=None, when=None):
 class KeyTests(unittest.TestCase):
     def test_arrows_enter_and_escape_are_the_controls(self):
         curses = type('Curses', (), {
-            'KEY_UP': 259, 'KEY_DOWN': 258, 'KEY_LEFT': 260, 'KEY_ENTER': 343,
+            'KEY_UP': 259, 'KEY_DOWN': 258, 'KEY_LEFT': 260, 'KEY_RIGHT': 261, 'KEY_ENTER': 343,
             'KEY_BACKSPACE': 263, 'KEY_PPAGE': 339, 'KEY_NPAGE': 338, 'KEY_RESIZE': 410,
-            'KEY_A2': 450, 'KEY_C2': 456, 'KEY_B1': 452, 'KEY_A3': 451, 'KEY_C3': 457,
+            'KEY_A2': 450, 'KEY_C2': 456, 'KEY_B1': 452, 'KEY_B3': 454, 'KEY_A3': 451, 'KEY_C3': 457,
         })
         self.assertEqual(translate_key(curses, curses.KEY_UP), 'up')
         self.assertEqual(translate_key(curses, curses.KEY_DOWN), 'down')
         self.assertEqual(translate_key(curses, curses.KEY_A2), 'up')
         self.assertEqual(translate_key(curses, curses.KEY_C2), 'down')
-        self.assertEqual(translate_key(curses, curses.KEY_B1), 'back')
+        self.assertEqual(translate_key(curses, curses.KEY_B1), 'left')
+        self.assertEqual(translate_key(curses, curses.KEY_B3), 'right')
         self.assertEqual(translate_key(curses, curses.KEY_A3), 'pageup')
         self.assertEqual(translate_key(curses, curses.KEY_C3), 'pagedown')
         self.assertIsNone(translate_key(curses, 1081))
         self.assertEqual(translate_key(curses, curses.KEY_ENTER), 'enter')
         self.assertEqual(translate_key(curses, ord(' ')), 'enter')
         self.assertEqual(translate_key(curses, 10), 'enter')
-        self.assertEqual(translate_key(curses, curses.KEY_LEFT), 'back')
+        self.assertEqual(translate_key(curses, curses.KEY_LEFT), 'left')
+        self.assertEqual(translate_key(curses, curses.KEY_RIGHT), 'right')
+        self.assertEqual(translate_key(curses, curses.KEY_BACKSPACE), 'back')
         self.assertEqual(translate_key(curses, ord('q')), 'quit')
         self.assertIsNone(translate_key(curses, ord('j')))
         self.assertIsNone(translate_key(curses, ord('k')))
         self.assertEqual(self.screen(curses, [27, ord('['), ord('A')]).get_key(2), 'up')
         self.assertEqual(self.screen(curses, [27, ord('['), ord('B')]).get_key(2), 'down')
         self.assertEqual(self.screen(curses, [27, -1, -1, ord('['), ord('A')]).get_key(2), 'up')
-        self.assertEqual(self.screen(curses, [27, ord('O'), ord('D')]).get_key(2), 'back')
+        self.assertEqual(self.screen(curses, [27, ord('O'), ord('D')]).get_key(2), 'left')
+        self.assertEqual(self.screen(curses, [27, ord('['), ord('C')]).get_key(2), 'right')
+        self.assertEqual(self.screen(curses, [27, ord('['), ord('D')]).get_key(2), 'left')
         self.assertEqual(self.screen(curses, [27]).get_key(2), 'back')
         self.assertEqual(self.screen(curses, [27, ord('['), ord('5'), ord('~')]).get_key(2), 'pageup')
         self.assertEqual(self.screen(curses, [27, ord('['), ord('6'), ord('~')]).get_key(2), 'pagedown')
         self.assertEqual(self.screen(curses, [224, 72]).get_key(2), 'up')
         self.assertEqual(self.screen(curses, [0, 80]).get_key(2), 'down')
         self.assertEqual(self.screen(curses, [224, 73]).get_key(2), 'pageup')
+        self.assertEqual(self.screen(curses, [224, 75]).get_key(2), 'left')
+        self.assertEqual(self.screen(curses, [224, 77]).get_key(2), 'right')
 
     def screen(self, curses, keys):
         class Keys:
@@ -196,6 +203,7 @@ class ColorTests(unittest.TestCase):
         self.assertEqual(colors['unknown'], 4 << 8)
         self.assertEqual(colors['disabled'], 5 << 8)
         self.assertEqual(colors['missing'], colors['disabled'])
+        self.assertEqual(colors['gray'], colors['disabled'])
 
     def test_eight_colors_brighten_yellow_with_bold(self):
         calls = []
@@ -225,6 +233,98 @@ class ColorTests(unittest.TestCase):
         self.assertEqual(colors['warn'], (2 << 8) | 32)
         self.assertEqual(colors['disabled'], (5 << 8) | 32)
         self.assertEqual(colors['ok'], 1 << 8)
+        self.assertEqual(colors['gray'], colors['disabled'])
+
+    def test_selection_bar_is_dark_gray_with_the_normal_text(self):
+        calls = []
+
+        class Fake:
+            COLORS = 256
+            COLOR_BLACK, COLOR_WHITE = 0, 7
+            COLOR_GREEN, COLOR_YELLOW, COLOR_RED = 2, 3, 1
+            COLOR_MAGENTA, COLOR_BLUE, A_BOLD = 5, 4, 1
+
+            def use_default_colors(self):
+                return None
+
+            def init_pair(self, number, foreground, background):
+                calls.append((number, foreground, background))
+
+            def color_pair(self, number):
+                return number << 8
+
+        bar, colors = load_bar(Fake())
+        self.assertEqual(calls[0], (10, -1, 235))
+        self.assertTrue(all(background == 235 for _number, _foreground, background in calls))
+        self.assertEqual(bar, 10 << 8)
+        self.assertEqual(colors['ok'], 11 << 8)
+        self.assertEqual(colors['gray'], 15 << 8)
+
+    def test_min_and_max_columns_are_gray_and_status_keeps_its_color(self):
+        values = {
+            'check': 'observer-config-file', 'state': 'fresh', 'status': 'ok', 'reason': 'up',
+            'duration': '900 ms', 'min': '40 ms', 'max': '900 ms', 'age': '1s',
+        }
+        line = table_line(values, 160, False, 0)
+        gray = ''.join(line[start:end] for start, end, token in line.spans if token == 'gray')
+        self.assertIn('40 ms', gray)
+        last = line.rindex('900 ms')
+        self.assertTrue(any(start <= last < end for start, end, _token in line.spans))
+        header = table_line({name: name for name, _size in COLUMNS}, 160, False, 0)
+        header_gray = ''.join(header[start:end] for start, end, _token in header.spans)
+        self.assertIn('min', header_gray)
+        self.assertIn('max', header_gray)
+        self.assertNotIn('duration', header_gray)
+        self.assertLess(header.index('min'), header.index('duration'))
+        self.assertLess(header.index('duration'), header.index('max'))
+        duration_at = line.index('900 ms')
+        self.assertTrue(all(not start <= duration_at < end for start, end, _token in line.spans))
+        offsets, _width = table_offsets()
+        min_at = offsets[[name for name, _size in COLUMNS].index('min')]
+        panned = table_line(values, 24, True, min_at)
+        self.assertTrue(panned.startswith('> '))
+        self.assertIn('40 ms', panned)
+        self.assertNotIn('observer-config-file', panned)
+        self.assertTrue(panned.spans)
+        start, end, token = panned.spans[0]
+        self.assertEqual(token, 'gray')
+        self.assertTrue(start <= panned.index('40 ms') < end)
+
+        calls = []
+
+        class Window:
+            def keypad(self, _on):
+                return None
+
+            def addnstr(self, _y, _x, text, _n, attr=0):
+                calls.append((text, attr))
+
+        screen = CursesScreen(Window(), type('Curses', (), {'error': Exception})())
+        screen.colors = {'ok': 7, 'fresh': 5, 'gray': 3}
+        screen.bar = 100
+        screen.bar_colors = {'ok': 107, 'fresh': 105, 'gray': 103}
+        screen._draw_line(0, line)
+        self.assertFalse(line.marked)
+        self.assertIn('40 ms', ''.join(text for text, attr in calls if attr == 3))
+        self.assertIn('900 ms', ''.join(text for text, attr in calls if attr == 0))
+        self.assertIn('ok', ''.join(text for text, attr in calls if attr == 7))
+        self.assertIn('fresh', ''.join(text for text, attr in calls if attr == 5))
+        chosen = table_line(values, 160, True, 0)
+        self.assertTrue(chosen.marked)
+        calls.clear()
+        screen._draw_line(1, chosen)
+        self.assertIn('40 ms', ''.join(text for text, attr in calls if attr == 103))
+        self.assertIn('900 ms', ''.join(text for text, attr in calls if attr == 100))
+        self.assertIn('ok', ''.join(text for text, attr in calls if attr == 107))
+        self.assertNotIn(0, [attr for _text, attr in calls])
+        calls.clear()
+        screen.window.getmaxyx = lambda: (3, 8)
+        screen.window.erase = lambda: None
+        screen.window.noutrefresh = lambda: None
+        screen.curses.doupdate = lambda: None
+        screen.draw([Painted('ab', (), True)])
+        self.assertEqual(''.join(text for text, _attr in calls), 'ab     ')
+        self.assertTrue(all(attr == 100 for _text, attr in calls))
 
 
 class VisualBoardTests(unittest.TestCase):
@@ -280,6 +380,69 @@ class VisualBoardTests(unittest.TestCase):
         text = '\n'.join(board.lines(24, 120))
         self.assertIn('500 s', text)
         self.assertNotIn('500000', text)
+
+    def test_list_shows_a_long_name_and_min_max(self):
+        path = self.root / 'journal.db'
+        name = 'observer-config-file'
+        cfg = config_for(path, (spec(name),))
+        journal = Journal(cfg)
+        try:
+            start = utc_now() - timedelta(seconds=10)
+            journal.record(cfg.checks[0], ProbeResult('ok', 'up', ''), start, 40)
+            journal.record(cfg.checks[0], ProbeResult('ok', 'up', ''), start + timedelta(seconds=1), 900)
+        finally:
+            journal.close()
+        board = Board(cfg)
+        board.refresh()
+        text = '\n'.join(board.lines(24, 120))
+        self.assertIn(name, text)
+        self.assertNotIn(name[:15] + '…', text)
+        self.assertIn('40 ms', text)
+        self.assertIn('900 ms', text)
+        header = next(line for line in text.splitlines() if 'duration' in line and 'min' in line)
+        self.assertLess(header.index('min'), header.index('duration'))
+        self.assertLess(header.index('duration'), header.index('max'))
+
+    def test_left_and_right_scroll_the_list_and_left_closes_detail(self):
+        path = self.root / 'journal.db'
+        name = 'observer-config-file'
+        cfg = config_for(path, (spec(name),))
+        journal = Journal(cfg)
+        try:
+            start = utc_now() - timedelta(seconds=10)
+            journal.record(cfg.checks[0], ProbeResult('ok', 'up', ''), start, 40)
+            journal.record(cfg.checks[0], ProbeResult('ok', 'up', ''), start + timedelta(seconds=1), 900)
+        finally:
+            journal.close()
+        board = Board(cfg)
+        board.refresh()
+        narrow = '\n'.join(board.lines(24, 40))
+        self.assertIn(name, narrow)
+        self.assertNotIn('40 ms', narrow)
+        shown = narrow
+        for _ in range(8):
+            board.handle('right')
+            shown = '\n'.join(board.lines(24, 40))
+            if '40 ms' in shown and '900 ms' in shown:
+                break
+        else:
+            self.fail(shown)
+        self.assertNotIn(name, shown)
+        for _ in range(8):
+            board.handle('left')
+            shown = '\n'.join(board.lines(24, 40))
+            if name in shown:
+                break
+        else:
+            self.fail(shown)
+        board.handle('right')
+        moved = '\n'.join(board.lines(24, 40))
+        self.assertNotIn(name, moved)
+        board.handle('enter')
+        self.assertTrue(board.opened)
+        board.handle('left')
+        self.assertFalse(board.opened)
+        self.assertEqual('\n'.join(board.lines(24, 40)), moved)
 
     def test_history_shows_status_reason_and_intervals(self):
         path = self.root / 'journal.db'
