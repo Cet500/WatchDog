@@ -1,5 +1,6 @@
 import argparse
 import json
+from pathlib import Path
 import signal
 import sqlite3
 import sys
@@ -11,12 +12,32 @@ from .reader import read_snapshot, read_history
 from .model import parse_stamp
 
 
+def default_config_path():
+    directory = Path.cwd()
+    pointer = directory / '.watch-dog-config'
+    try:
+        target = pointer.read_text(encoding='utf-8-sig').strip()
+    except FileNotFoundError:
+        config = directory / 'watch-dog.toml'
+        if config.is_file():
+            return config
+        raise ConfigError(f'default configuration not found: {config}. Create it or pass --config PATH') from None
+    except (OSError, UnicodeError):
+        raise ConfigError(f'cannot read configuration path from {pointer}') from None
+    if not target or len(target.splitlines()) != 1:
+        raise ConfigError(f'{pointer} must contain one TOML path')
+    config = directory / target
+    if not config.is_file():
+        raise ConfigError(f'configuration from {pointer} not found: {config}')
+    return config
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(prog='watch-dog',description='Independent service observer')
     subs=parser.add_subparsers(dest='command',required=True)
     for name in ('config-check','once','run','status','history','visual'):
         p=subs.add_parser(name)
-        p.add_argument('--config',required=True)
+        p.add_argument('--config', type=Path, help='TOML path (default: .watch-dog-config or watch-dog.toml in the current directory)')
         p.add_argument('--json',action='store_true')
         if name=='history':
             p.add_argument('--check'); p.add_argument('--since'); p.add_argument('--until')
@@ -35,7 +56,8 @@ def main(argv=None):
                               interval_seconds=args.interval_seconds,gap_seconds=args.gap_seconds,dry_run=args.dry_run)
             print(json.dumps(out,ensure_ascii=False,allow_nan=False,indent=None if args.json else 2))
             return 4 if out['rejected'] or out['conflicts'] else 0
-        config=load_config(args.config,require_runtime=args.command not in ('status','history','visual'))
+        config_path = args.config if args.config is not None else default_config_path()
+        config=load_config(config_path,require_runtime=args.command not in ('status','history','visual'))
         log=ObserverLog(config.log_path if args.command in ('once','run') else None)
         exitcode=0
         if args.command=='config-check':

@@ -10,6 +10,31 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class EntrypointTests(unittest.TestCase):
+    def test_default_config_and_explicit_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry = [sys.executable, str(ROOT / 'main.py'), 'config-check', '--json']
+            missing = subprocess.run(entry, cwd=root, capture_output=True, text=True, timeout=10)
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn('watch-dog.toml', missing.stderr)
+
+            (root / 'watch-dog.toml').write_text('project_id="default"\n')
+            (root / 'alternate.toml').write_text('project_id="alternate"\n')
+            examples = root / 'examples'
+            examples.mkdir()
+            (examples / 'demo.toml').write_text('project_id="demo"\n')
+            for pointer, options, project in (
+                (None, [], 'default'),
+                ('examples/demo.toml', [], 'demo'),
+                ('missing.toml', ['--config', 'alternate.toml'], 'alternate'),
+            ):
+                with self.subTest(project=project):
+                    if pointer:
+                        (root / '.watch-dog-config').write_text(pointer + '\n')
+                    result = subprocess.run(entry + options, cwd=root, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)['project_id'], project)
+
     def invoke(self, entry, command, config):
         return subprocess.run([sys.executable, *entry, command, '--config', str(config), '--json'],
                               cwd=ROOT, capture_output=True, text=True, timeout=10)

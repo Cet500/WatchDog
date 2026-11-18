@@ -7,4 +7,6 @@ dist/
 .cache/
 artifacts/
 data/
+/watch-dog.toml
+/.watch-dog-config
 docs/temp
