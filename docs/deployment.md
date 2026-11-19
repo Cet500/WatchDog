@@ -48,4 +48,23 @@ WatchDog не привязан к конкретной структуре кат
 
 Exit: 0 команда успешна (сервис может иметь fail); 2 config/input; 3 storage/lock; 4 legacy rejected/conflicts. Сервисные fail не должны вызывать restart WatchDog. config-check не обращается к сети, но проверяет наличие runtime-драйверов/секретов.
 
-Ограничения: нет hot reload, automatic retention, CPU/RAM rollups, TgKick/DataSaver, собственного UI. Live-профили и Linux process-suite проверяются отдельными gates; systemd-перезапуск требует настоящего тестового Linux-хоста, а не обычного Docker-контейнера. См. [приёмку](verification.md). Готовность конкретного production-развёртывания здесь не заявляется. WatchDog не защищает журнал от администратора или вредоноса с правами на его изменение.
+Ограничения сервисного журнала: нет hot reload, automatic retention, TgKick/DataSaver и собственной web-панели. CPU, RAM, swap и локальные тома пишет отдельный сборщик, не этот журнал. Live-профили и Linux process-suite проверяются отдельными gates; systemd-перезапуск требует настоящего тестового Linux-хоста, а не обычного Docker-контейнера. См. [приёмку](verification.md). Готовность конкретного production-развёртывания здесь не заявляется. WatchDog не защищает журнал от администратора или вредоноса с правами на его изменение.
+
+## Системные метрики
+
+Сборщик запускается отдельно от `watch-dog run` и пишет другую SQLite. Отказ сборщика не останавливает сервисные проверки. Extra `metrics` ставит `psutil`. Если включены CPU, память или swap, а пакета нет, процесс завершается с кодом 2 и печатает команду установки extra. Сбор одних томов от `psutil` не зависит.
+
+Ручной запуск на Windows и Linux:
+
+```powershell
+uv sync --locked --extra metrics
+uv run --locked --extra metrics python -m watch_dog.metrics run --config examples/watch-dog-metrics.toml
+```
+
+Без `--config` команда ищет `watch-dog-metrics.toml` в текущем каталоге. `storage.path` считается от папки этого файла. В примере база — `data/watch-dog-metrics.sqlite3`, не журнал сервисов.
+
+Компактное размещение: конфиг и база лежат в каталоге установки, например `/home/user/WatchDog/watch-dog-metrics.toml` и `data/watch-dog-metrics.sqlite3`. Раздельное: конфиг `/etc/watch-dog/watch-dog-metrics.toml`, база `/var/lib/watch-dog/metrics.sqlite3`. Поведение сборщика от этого не меняется.
+
+Автозапуск на Linux — отдельный unit [watch-dog-metrics.service.example](../deploy/watch-dog-metrics.service.example). Его копируют и правят пути. На Windows на этом этапе службы нет, только ручной запуск. На LabHost unit не установлен: включение делается отдельно, после явного разрешения, и не должно использовать рабочий журнал или `watch-dog.service`.
+
+Чтение для графиков: [metrics reader v1](contracts/metrics-reader-v1.md). Срок хранения на существующей базе менять можно. Период ряда и ширины ступеней, если окна этого ряда уже есть, менять нельзя: старый файл оставляют для чтения и начинают новый.

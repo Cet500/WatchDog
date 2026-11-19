@@ -1,4 +1,5 @@
 import base64
+from http.client import RemoteDisconnected
 import json
 import os
 from pathlib import Path
@@ -151,6 +152,8 @@ def safe_probe(kind,options,timeout):
         if isinstance(exc.reason,TimeoutError):
             return ProbeResult('fail','timeout','Probe exceeded its network timeout')
         return ProbeResult('fail','connection_error','Unable to connect or validate TLS')
+    except RemoteDisconnected:
+        return ProbeResult('fail','connection_error','HTTP connection closed before a response')
     except ModuleNotFoundError:
         return ProbeResult('unknown','dependency_missing','Optional probe dependency is not installed')
     except Exception as exc:

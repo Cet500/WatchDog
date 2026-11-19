@@ -1,0 +1,48 @@
+# Separate database from the service journal. Paths are relative to this file.
+# A disabled group is not sampled. An empty volumes.include selects no volumes.
+# Omitting volumes.include discovers local volumes. Network volumes are excluded
+# even when they are listed here.
+
+[storage]
+path = "data/watch-dog-metrics.sqlite3"
+retention_seconds = 31536000
+
+[[storage.stages]]
+start_age_seconds = 0
+bucket_seconds = 5
+
+[[storage.stages]]
+start_age_seconds = 14400
+bucket_seconds = 10
+
+[[storage.stages]]
+start_age_seconds = 43200
+bucket_seconds = 30
+
+[[storage.stages]]
+start_age_seconds = 86400
+bucket_seconds = 60
+
+[[storage.stages]]
+start_age_seconds = 1296000
+bucket_seconds = 300
+
+[[storage.stages]]
+start_age_seconds = 2592000
+bucket_seconds = 1800
+
+[cpu]
+enabled = true
+interval_seconds = 5
+
+[memory]
+enabled = true
+interval_seconds = 5
+
+[swap]
+enabled = true
+interval_seconds = 5
+
+[volumes]
+enabled = true
+interval_seconds = 60

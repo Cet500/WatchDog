@@ -1,0 +1,227 @@
+"""TOML configuration for the system-metrics collector."""
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import re
+import threading
+import tomllib
+
+
+class MetricsConfigError(ValueError):
+    pass
+
+
+PRODUCT_ID = 'watch-dog-metrics'
+SCHEMA_VERSION = '1'
+HOST_TARGET = 'host'
+GROUPS = ('cpu', 'memory', 'swap', 'volumes')
+SERIES_BY_GROUP = {
+    'cpu': ('cpu.utilization',),
+    'memory': ('memory.available', 'memory.used'),
+    'swap': ('swap.used',),
+    'volumes': ('volume.free', 'volume.available'),
+}
+UNITS = {
+    'cpu.utilization': 'percent',
+    'memory.available': 'bytes',
+    'memory.used': 'bytes',
+    'swap.used': 'bytes',
+    'volume.free': 'bytes',
+    'volume.available': 'count',
+}
+DEFAULT_INTERVALS = {'cpu': 5, 'memory': 5, 'swap': 5, 'volumes': 60}
+DEFAULT_RETENTION_SECONDS = 31536000
+DEFAULT_STAGE_PAIRS = (
+    (0, 5),
+    (14400, 10),
+    (43200, 30),
+    (86400, 60),
+    (1296000, 300),
+    (2592000, 1800),
+)
+_GROUP_FIELDS = {'enabled', 'interval_seconds'}
+_VOLUME_FIELDS = _GROUP_FIELDS | {'include'}
+_STORAGE_FIELDS = {'path', 'retention_seconds', 'stages'}
+_STAGE_FIELDS = {'start_age_seconds', 'bucket_seconds'}
+_DRIVE = re.compile(r'^([A-Za-z]):(?:[\\/]+(.*))?$')
+
+
+@dataclass(frozen=True)
+class Stage:
+    start_age_seconds: int
+    bucket_seconds: int
+
+
+@dataclass(frozen=True)
+class GroupSpec:
+    name: str
+    enabled: bool
+    interval_seconds: int
+
+
+@dataclass(frozen=True)
+class StorageSpec:
+    path: Path
+    retention_seconds: int
+    stages: tuple[Stage, ...]
+
+
+@dataclass(frozen=True)
+class MetricsConfig:
+    path: Path
+    storage: StorageSpec
+    groups: tuple[GroupSpec, ...]
+    volume_include: tuple[str, ...] | None
+
+    def group(self, name):
+        for item in self.groups:
+            if item.name == name:
+                return item
+        raise KeyError(name)
+
+
+def whole_seconds(value, field, *, minimum):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or int(value) != value:
+        raise MetricsConfigError(f'{field}: whole number of seconds required')
+    value = int(value)
+    if value < minimum:
+        raise MetricsConfigError(f'{field}: out of range')
+    return value
+
+
+def collection_period(value, field):
+    value = whole_seconds(value, field, minimum=1)
+    if value > threading.TIMEOUT_MAX:
+        raise MetricsConfigError(f'{field}: exceeds platform timer limit')
+    return value
+
+
+def effective_stages(interval_seconds, stages):
+    """Raw collection step, then stages whose width is a multiple of that step."""
+    selected = [Stage(0, interval_seconds)]
+    last_width = interval_seconds
+    last_age = 0
+    for stage in stages:
+        if stage.bucket_seconds % interval_seconds != 0 or stage.bucket_seconds <= last_width:
+            continue
+        if stage.start_age_seconds < last_age:
+            continue
+        selected.append(stage)
+        last_width = stage.bucket_seconds
+        last_age = stage.start_age_seconds
+    return tuple(selected)
+
+
+def default_metrics_config_path():
+    path = Path.cwd() / 'watch-dog-metrics.toml'
+    if not path.is_file():
+        raise MetricsConfigError(
+            f'default configuration not found: {path}. Create it or pass --config PATH')
+    return path
+
+
+def load_metrics_config(path):
+    path = Path(path).resolve()
+    try:
+        with path.open('rb') as handle:
+            data = tomllib.load(handle)
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        raise MetricsConfigError('cannot read configuration or invalid TOML') from None
+    if not isinstance(data, dict) or set(data) - {'storage', *GROUPS}:
+        raise MetricsConfigError('unknown configuration field')
+    storage = _storage(data.get('storage', {}), path)
+    groups = []
+    for name in GROUPS:
+        raw = data.get(name, {})
+        allowed = _VOLUME_FIELDS if name == 'volumes' else _GROUP_FIELDS
+        if not isinstance(raw, dict) or set(raw) - allowed:
+            raise MetricsConfigError(f'{name}: unknown field')
+        enabled = raw.get('enabled', True)
+        if not isinstance(enabled, bool):
+            raise MetricsConfigError(f'{name}.enabled: boolean required')
+        interval = collection_period(raw.get('interval_seconds', DEFAULT_INTERVALS[name]), f'{name}.interval_seconds')
+        groups.append(GroupSpec(name, enabled, interval))
+    include = _include(data.get('volumes', {}).get('include', None))
+    return MetricsConfig(path, storage, tuple(groups), include)
+
+
+def _storage(raw, config_path):
+    if not isinstance(raw, dict) or set(raw) - _STORAGE_FIELDS:
+        raise MetricsConfigError('storage: unknown field')
+    relative = raw.get('path', 'data/watch-dog-metrics.sqlite3')
+    if not isinstance(relative, str) or not relative.strip() or '\x00' in relative or len(relative) > 1000:
+        raise MetricsConfigError('storage.path: nonempty path required')
+    location = Path(relative)
+    if not location.is_absolute():
+        location = config_path.parent / location
+    stages = _stages(raw.get('stages'))
+    retention = whole_seconds(
+        raw.get('retention_seconds', DEFAULT_RETENTION_SECONDS), 'storage.retention_seconds', minimum=1)
+    return StorageSpec(location.resolve(), retention, stages)
+
+
+def _stages(raw):
+    if raw is None:
+        return tuple(Stage(age, width) for age, width in DEFAULT_STAGE_PAIRS)
+    if not isinstance(raw, list):
+        raise MetricsConfigError('storage.stages: array required')
+    stages = []
+    for item in raw:
+        if not isinstance(item, dict) or set(item) - _STAGE_FIELDS:
+            raise MetricsConfigError('storage.stages: unknown field')
+        age = whole_seconds(item.get('start_age_seconds'), 'storage.stages.start_age_seconds', minimum=0)
+        width = whole_seconds(item.get('bucket_seconds'), 'storage.stages.bucket_seconds', minimum=1)
+        if stages and age <= stages[-1].start_age_seconds:
+            raise MetricsConfigError('storage.stages: start_age_seconds must increase')
+        if stages and (width <= stages[-1].bucket_seconds or width % stages[-1].bucket_seconds != 0):
+            raise MetricsConfigError('storage.stages: each bucket width must be a multiple of the previous width')
+        stages.append(Stage(age, width))
+    return tuple(stages)
+
+
+def _include(raw):
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise MetricsConfigError('volumes.include: array required')
+    chosen = []
+    seen = set()
+    for item in raw:
+        norm = _volume_token(item)
+        key = norm.casefold() if len(norm) >= 3 and norm[1:3] == ':\\' else norm
+        if key in seen:
+            continue
+        seen.add(key)
+        chosen.append(norm)
+    return tuple(chosen)
+
+
+def _volume_token(value):
+    if not isinstance(value, str) or not value.strip() or '\x00' in value or len(value) > 1000:
+        raise MetricsConfigError('volumes.include: nonempty path required')
+    text = value.strip()
+    if text.startswith('\\\\') or text.startswith('//'):
+        raise MetricsConfigError('volumes.include: network path is not a local volume')
+    drive = _DRIVE.fullmatch(text)
+    if drive:
+        letter, rest = drive.group(1), drive.group(2) or ''
+        parts = [part for part in re.split(r'[\\/]+', rest) if part not in ('', '.')]
+        tail = '\\'.join(_collapse(parts))
+        return f'{letter.upper()}:\\{tail}'
+    if text.startswith('/'):
+        parts = [part for part in text.split('/') if part not in ('', '.')]
+        tail = '/'.join(_collapse(parts))
+        return '/' + tail if tail else '/'
+    raise MetricsConfigError('volumes.include: absolute mount path or drive letter required')
+
+
+def _collapse(parts):
+    stack = []
+    for part in parts:
+        if part == '..':
+            if not stack:
+                raise MetricsConfigError('volumes.include: path escapes its root')
+            stack.pop()
+        else:
+            stack.append(part)
+    return stack

@@ -1,8 +1,18 @@
 import unittest
 import importlib.util
+from http.client import RemoteDisconnected
 from unittest.mock import patch
 
 from watch_dog.checks import safe_probe
+
+
+class HTTPDriverErrorTests(unittest.TestCase):
+    def test_disconnect_before_http_response_is_a_connection_failure(self):
+        for kind in ('http', 'clickhouse', 'elasticsearch'):
+            with self.subTest(kind=kind), patch('watch_dog.checks.probe', side_effect=RemoteDisconnected('CANARY')):
+                result = safe_probe(kind, {}, 1)
+                self.assertEqual((result.status, result.reason_code), ('fail', 'connection_error'))
+                self.assertNotIn('CANARY', result.detail)
 
 
 @unittest.skipUnless(importlib.util.find_spec('pymysql') and importlib.util.find_spec('redis'),

@@ -1,0 +1,148 @@
+"""Collection loop. Volume polls and rollup never run on the thread that samples CPU."""
+import threading
+import time
+
+from ..log import ObserverLog
+from .config import SERIES_BY_GROUP, effective_stages
+from .sources import HostReading, Observation, host_observations, plan_volume_observations, require_psutil
+from .storage import MetricsStorageError
+
+
+def slot_to_sample(wall_time, interval, last_slot):
+    """Current UTC slot. Slots skipped while the process was down are left empty."""
+    slot = int(wall_time) // interval * interval
+    if last_slot is not None and slot <= last_slot:
+        return None
+    return slot
+
+
+def log_profile(config, log):
+    for group in config.groups:
+        if not group.enabled:
+            log.line(f'watch-dog-metrics: {group.name}: disabled')
+            continue
+        profile = effective_stages(group.interval_seconds, config.storage.stages)
+        rendered = ', '.join(
+            f'age={stage.start_age_seconds}s step={stage.bucket_seconds}s' for stage in profile)
+        for metric in SERIES_BY_GROUP[group.name]:
+            log.line(f'watch-dog-metrics: {metric}: {rendered}')
+    log.line(
+        f'watch-dog-metrics: retention={config.storage.retention_seconds}s database={config.storage.path}')
+
+
+class SystemClock:
+    def monotonic(self):
+        return time.monotonic()
+
+    def wall(self):
+        return time.time()
+
+    def sleep(self, seconds, stop):
+        stop.wait(seconds)
+
+
+def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_pause=None):
+    require_psutil(config)
+    log = log or ObserverLog(None)
+    log_profile(config, log)
+    volume_job = _Job()
+    rollup_job = _Job()
+    now = clock.monotonic()
+    next_due = {group.name: now for group in config.groups if group.enabled}
+    next_rollup = now
+    while not stop.is_set():
+        mono = clock.monotonic()
+        wall = clock.wall()
+        due = [
+            group for group in config.groups
+            if group.enabled and group.name != 'volumes' and mono + 1e-9 >= next_due.get(group.name, mono + 1)]
+        if due:
+            _poll_host(store, due, host, wall, log)
+            for group in due:
+                next_due[group.name] = mono + group.interval_seconds
+        volumes_group = config.group('volumes')
+        if volumes_group.enabled and mono + 1e-9 >= next_due.get('volumes', mono + 1):
+            slot = slot_to_sample(wall, volumes_group.interval_seconds, store.cursor('volumes'))
+            next_due['volumes'] = mono + volumes_group.interval_seconds
+            if slot is not None and not _start_volumes(
+                    volume_job, store, config, slot, wall, volumes, log):
+                store.commit_poll('volumes', slot, volumes_group.interval_seconds, int(wall), ())
+        if not rollup_job.busy() and mono + 1e-9 >= next_rollup:
+            rollup_job.start(lambda: _safe_rollup(store, clock, log, rollup_pause))
+            next_rollup = mono + 5
+        delay = min(next_due.values(), default=mono + 5) - clock.monotonic()
+        clock.sleep(0.2 if delay > 0.2 else max(delay, 0.01), stop)
+    volume_job.join(1)
+    rollup_job.join(1)
+
+
+def _poll_host(store, groups, host, wall, log):
+    try:
+        reading = host.read()
+    except Exception:
+        reading = None
+        log.line('watch-dog-metrics: host sample failed')
+    observed = int(wall)
+    for group in groups:
+        slot = slot_to_sample(wall, group.interval_seconds, store.cursor(group.name))
+        if slot is None:
+            continue
+        if reading is None:
+            observations = tuple(
+                Observation(metric, None, 'source_error') for metric in SERIES_BY_GROUP[group.name])
+        else:
+            wanted = set(SERIES_BY_GROUP[group.name])
+            observations = tuple(item for item in host_observations(reading) if item.metric in wanted)
+        try:
+            store.commit_poll(group.name, slot, group.interval_seconds, observed, observations)
+        except MetricsStorageError:
+            log.line(f'watch-dog-metrics: {group.name} sample was not stored')
+
+
+def _start_volumes(job, store, config, slot, wall, volumes, log):
+    interval = config.group('volumes').interval_seconds
+    include = config.volume_include
+
+    def work():
+        try:
+            census = volumes(include)
+        except Exception:
+            from .sources import VolumeCensus
+            census = VolumeCensus(False, 'enumeration_failed', ())
+            log.line('watch-dog-metrics: volume enumeration failed')
+        try:
+            previous = store.volume_memory()
+            observations = plan_volume_observations(include, census, previous)
+            store.commit_poll('volumes', slot, interval, int(wall), observations, census_ok=census.ok)
+        except MetricsStorageError:
+            log.line('watch-dog-metrics: volume sample was not stored')
+
+    return job.start(work)
+
+
+def _safe_rollup(store, clock, log, pause):
+    try:
+        if pause is not None:
+            pause()
+        store.rollup(int(clock.wall()))
+    except Exception:
+        log.line('watch-dog-metrics: rollup failed')
+
+
+class _Job:
+    def __init__(self):
+        self._thread = None
+
+    def busy(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self, target):
+        if self.busy():
+            return False
+        self._thread = threading.Thread(target=target, name='watch-dog-metrics', daemon=True)
+        self._thread.start()
+        return True
+
+    def join(self, timeout):
+        if self._thread is not None:
+            self._thread.join(timeout)

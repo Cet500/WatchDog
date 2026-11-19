@@ -116,7 +116,11 @@ def cell(value, width):
 
 
 def slice_width(text, start, width):
-    """Take a display-column window. A wide character is not split."""
+    """Take a display-column window. A wide character is not split.
+
+    The visible half of a cut character becomes a space, so later columns
+    stay under an ASCII header.
+    """
     if width <= 0:
         return ''
     chars = list(text)
@@ -127,9 +131,16 @@ def slice_width(text, start, width):
         index += 1
     out = []
     used = 0
+    overhang = skipped - start
+    if overhang > 0:
+        pad = min(overhang, width)
+        out.append(' ' * pad)
+        used += pad
     while index < len(chars):
         needed = char_width(chars[index])
         if used + needed > width:
+            if needed > 1 and used < width:
+                out.append(' ')
             break
         out.append(chars[index])
         used += needed
@@ -173,9 +184,25 @@ def visible_char_span(text, pan, room, start, end):
     pos = skipped
     span_start = None
     span_end = None
+    overhang = skipped - pan
+    if overhang > 0:
+        pad = min(overhang, room)
+        for offset in range(pad):
+            cell_pos = pan + offset
+            if start <= cell_pos < end:
+                if span_start is None:
+                    span_start = visible
+                span_end = visible + 1
+            visible += 1
+        used += pad
+        pos = pan + pad
     while index < len(chars):
         needed = char_width(chars[index])
         if used + needed > room:
+            if needed > 1 and used < room and start <= pos < end:
+                if span_start is None:
+                    span_start = visible
+                span_end = visible + 1
             break
         if pos < end and pos + needed > start:
             if span_start is None:
@@ -278,9 +305,18 @@ def format_history(rows, selected):
 
 
 def byte_text(value):
-    """Disk space for a person. 1024-based, so the number matches the drive."""
+    """Disk space for a person. 1024-based, so the number matches the drive.
+
+    A value that does not fit in a float is left unformatted. The caller keeps
+    the stored text instead of closing the screen.
+    """
     size = int(value)
-    number = float(size)
+    try:
+        number = float(size)
+    except OverflowError:
+        return None
+    if number < 0 or number == float('inf'):
+        return None
     units = ('B', 'KB', 'MB', 'GB', 'TB', 'PB')
     unit = 0
     while number >= 1024 and unit < len(units) - 1:
@@ -300,10 +336,13 @@ def human_detail(detail):
     text = '' if detail is None else str(detail).strip()
     match = re.fullmatch(r'free_bytes=(\d+);\s*free_pct=(\d+(?:\.\d+)?)', text)
     if match:
+        shown = byte_text(match.group(1))
+        if shown is None:
+            return text
         percent = match.group(2)
         if '.' in percent:
             percent = percent.rstrip('0').rstrip('.')
-        return f'{byte_text(match.group(1))} free, {percent}%'
+        return f'{shown} free, {percent}%'
     match = re.fullmatch(r'age_seconds=(-?\d+)', text)
     if match:
         return f'heartbeat {age_text(int(match.group(1)))}'
@@ -329,6 +368,24 @@ def age_text(seconds):
     if whole < 86400:
         return f'{whole // 3600}h'
     return f'{whole // 86400}d'
+
+
+def fit_tail(left, tail, width):
+    """Keep the tail on a short line. Clip the left side, not the tail."""
+    if width <= 0:
+        return ''
+    gap = '    '
+    if not left:
+        return clip(tail, width)
+    full = f'{left}{gap}{tail}'
+    if display_width(full) <= width:
+        return full
+    if display_width(tail) >= width:
+        return clip(tail, width)
+    room = width - display_width(gap) - display_width(tail)
+    if room <= 0:
+        return clip(tail, width)
+    return f'{clip(left, room)}{gap}{tail}'
 
 
 def line_colors(line):
@@ -636,7 +693,7 @@ class Board:
             lines.append('no history')
             return lines
         last = selected.get('last_result') or {}
-        lines.append(self._summary_line(selected, last))
+        lines.append(self._summary_line(selected, last, self.screen_cols))
         if last:
             detail = human_detail(last.get('detail'))
             if detail:
@@ -649,7 +706,7 @@ class Board:
         lines.extend(['', 'history', ''])
         return lines
 
-    def _summary_line(self, selected, last):
+    def _summary_line(self, selected, last, width):
         state = selected.get('observation_state') or '-'
         age = self._age(selected)
         if age in ('-', ''):
@@ -658,14 +715,21 @@ class Board:
             freshness = f'{state}, future'
         else:
             freshness = f'{age} ago' if state == (last or {}).get('status') else f'{state}, {age} ago'
-        parts = [selected['check_id']]
+        name = selected['check_id']
         status = (last or {}).get('status') or ''
         reason = (last or {}).get('reason_code') or ''
-        verdict = '  '.join(part for part in (status, reason) if part and part != state)
-        if verdict:
-            parts.append(verdict)
-        parts.append(freshness)
-        return '    '.join(parts)
+        bits = [part for part in (status, reason) if part and part != state]
+        options = []
+        if bits:
+            options.append(f'{name}    {"  ".join(bits)}')
+        if len(bits) > 1:
+            options.append(f'{name}    {bits[0]}')
+        options.append(name)
+        for left in options:
+            line = f'{left}    {freshness}'
+            if display_width(line) <= width:
+                return line
+        return fit_tail(name, freshness, width)
 
     def _interval_line(self, last):
         count = last.get('samples_count')

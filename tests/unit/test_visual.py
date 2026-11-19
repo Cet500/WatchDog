@@ -18,7 +18,7 @@ from watch_dog.journal import Journal
 from watch_dog.model import ProbeResult, utc_now
 from watch_dog.reader import read_history, read_snapshot
 from watch_dog.visual import (
-    Board, CursesScreen, COLUMNS, Painted, byte_text, clip, clock_text, display_width, duration_text, format_history, human_detail, line_colors, load_bar, load_colors, ms_text, table_line, table_offsets,
+    Board, CursesScreen, COLUMNS, Painted, byte_text, clip, clock_text, display_width, duration_text, format_history, human_detail, line_colors, load_bar, load_colors, ms_text, slice_width, table_line, table_offsets,
     run_visual, terminal_main, translate_key,
 )
 
@@ -154,6 +154,9 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(human_detail('age_seconds=9000'), 'heartbeat 2h')
         self.assertEqual(human_detail('config file is present'), 'config file is present')
         self.assertNotIn('free_bytes', human_detail('free_bytes=442381631488; free_pct=41.2'))
+        raw = 'free_bytes=' + ('9' * 310) + '; free_pct=1'
+        self.assertEqual(human_detail(raw), raw)
+        self.assertIsNone(byte_text('9' * 310))
 
     def test_long_gap_is_shown_in_seconds(self):
         self.assertEqual(duration_text(500000), '500 s')
@@ -335,6 +338,17 @@ class ColorTests(unittest.TestCase):
         screen.draw([Painted('ab', (), True)])
         self.assertEqual(''.join(text for text, _attr in calls), 'ab     ')
         self.assertTrue(all(attr == 100 for _text, attr in calls))
+
+    def test_split_wide_character_keeps_the_following_column(self):
+        values = {name: '' for name, _size in COLUMNS}
+        values['check'] = '界host'
+        values['state'] = 'stale'
+        names = {name: name for name, _size in COLUMNS}
+        body = table_line(values, 40, False, 1)
+        header = table_line(names, 40, False, 1)
+        self.assertEqual(body.index('stale'), header.index('state'))
+        self.assertEqual(slice_width('界host', 1, 5), ' host')
+        self.assertEqual(slice_width('xx界yy', 0, 3), 'xx ')
 
 
 class VisualBoardTests(unittest.TestCase):
@@ -670,6 +684,24 @@ class VisualBoardTests(unittest.TestCase):
         text = '\n'.join(opened.lines(24, 80))
         self.assertIn('clock_invalid', text)
         self.assertIn('ok', text)
+
+    def test_narrow_detail_keeps_freshness_when_the_name_is_long(self):
+        path = self.root / 'journal.db'
+        cfg = write_rows(
+            path, [('ok', 'reachable', 'pong')], checks=(spec('lab-redis-roundtrip'),),
+            when=utc_now() - timedelta(hours=3),
+        )
+        board = Board(cfg)
+        board.refresh()
+        board.opened = True
+        narrow = board.lines(24, 40)
+        summary = next(line for line in narrow if 'stale' in line)
+        self.assertIn('stale, 3h ago', summary)
+        self.assertNotIn('reachable', summary)
+        self.assertLessEqual(display_width(summary), 40)
+        wide = '\n'.join(board.lines(24, 60))
+        self.assertIn('reachable', wide)
+        self.assertIn('stale, 3h ago', wide)
 
     def test_open_detail_becomes_stale_when_time_passes(self):
         path = self.root / 'journal.db'

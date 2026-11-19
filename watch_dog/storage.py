@@ -5,7 +5,7 @@ import sqlite3
 import time
 
 
-def connect_database(path,*,readonly=False):
+def connect_database(path,*,readonly=False,check_same_thread=True):
     # SQLite Windows VFS can briefly report IOERR_TRUNCATE after a process exits
     # while the OS is still unmapping -shm. Do not retry other IO/corruption errors.
     # https://sqlite.org/forum/info/ba7afbd0e81501118563617430fe06d0aca052e55ece2b0d457f8e16fcf85bba
@@ -14,7 +14,7 @@ def connect_database(path,*,readonly=False):
         conn=None
         try:
             target=Path(path).resolve().as_uri()+'?mode=ro' if readonly else str(path)
-            conn=sqlite3.connect(target,uri=readonly,timeout=2)
+            conn=sqlite3.connect(target,uri=readonly,timeout=2,check_same_thread=check_same_thread)
             conn.row_factory=sqlite3.Row
             if readonly: conn.execute('PRAGMA query_only=ON')
             # Acquire WAL/DMS state now, before returning a usable connection.
