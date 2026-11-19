@@ -7,6 +7,7 @@ from .storage import MetricsStorageError
 
 HINT_METRICS = 'left right pan  + - scale  Esc back  q quit'
 LABEL_WIDTH = 8
+NAME_WIDTH = 28
 HISTORY_PAGE = 10000
 # Enough pages for a year of rolled-up samples. Past this the caption says the range was cut.
 HISTORY_PAGES = 40
@@ -17,8 +18,33 @@ HOST_ORDER = (
     ('memory.used', 'memory used'),
     ('memory.available', 'memory available'),
     ('swap.used', 'swap'),
+    ('swap.in_bytes_per_second', 'swap in'),
+    ('swap.out_bytes_per_second', 'swap out'),
 )
 HOST_NAMES = dict(HOST_ORDER)
+FAMILIES = (
+    ('disk.', 'disks'),
+    ('net.', 'network'),
+    ('cpu.core.', 'cores'),
+    ('temperature.', 'temperature'),
+    ('smart.', 'smart'),
+)
+FAMILY_NAMES = {
+    'disk.read_bytes_per_second': 'read',
+    'disk.write_bytes_per_second': 'write',
+    'disk.read_latency_seconds': 'read wait',
+    'disk.write_latency_seconds': 'write wait',
+    'net.rx_bytes_per_second': 'in',
+    'net.tx_bytes_per_second': 'out',
+    'net.rx_errors_per_second': 'in errors',
+    'net.tx_errors_per_second': 'out errors',
+    'cpu.core.utilization': '',
+    'temperature.celsius': '',
+    'smart.passed': 'health',
+    'smart.reallocated': 'reallocated',
+    'smart.pending': 'pending',
+    'smart.media_errors': 'media errors',
+}
 REASON_COLOR = {
     'unreadable': 'yellow',
     'source_error': 'yellow',
@@ -41,25 +67,37 @@ def column_chart(windows, width, height, unit='percent', scale=None, now=None, c
     since the last one stays empty. `column_seconds` is the width of one column.
     """
     width, height = int(width), int(height)
-    plot_width = width - LABEL_WIDTH - 1
-    if plot_width < 4 or height < 2:
+    if height < 2:
         return [], ''
-    edge = origin = column = None
-    if now is None:
-        placed, hidden = _place_bars(windows, plot_width)
-    else:
-        placed, hidden, edge, origin = _place_until(
-            windows, plot_width, int(now), column_seconds)
-        if edge is not None and origin is not None:
-            column = max(1, (int(edge) - int(origin)) // plot_width)
-    if not placed and now is None:
-        return [], 'no history'
-    top = _scale_top(placed, unit, scale)
+    gutter = LABEL_WIDTH
+    placed = hidden = edge = origin = column = top = None
+    plot_width = 0
+    # The gutter grows to the widest tick, then the plot is placed again so the
+    # axis stays one vertical line and the bars start after the labels.
+    for _pass in range(2):
+        plot_width = width - gutter - 1
+        if plot_width < 4:
+            return [], ''
+        edge = origin = column = None
+        if now is None:
+            placed, hidden = _place_bars(windows, plot_width)
+        else:
+            placed, hidden, edge, origin = _place_until(
+                windows, plot_width, int(now), column_seconds)
+            if edge is not None and origin is not None:
+                column = max(1, (int(edge) - int(origin)) // plot_width)
+        if not placed and now is None:
+            return [], 'no history'
+        top = _scale_top(placed, unit, scale)
+        needed = min(_label_gutter(top, unit), max(1, width - 5))
+        if needed <= gutter:
+            break
+        gutter = needed
     heat = unit == 'percent' or (scale is not None and scale > 0)
     lines = [
-        _chart_row(index, height, placed, top, unit, plot_width, heat)
+        _chart_row(index, height, placed, top, unit, plot_width, heat, gutter)
         for index in range(height)]
-    lines.append(_time_axis(placed, plot_width, edge, origin))
+    lines.append(_time_axis(placed, plot_width, edge, origin, gutter))
     return lines, _caption(placed, hidden, unit, edge, column)
 
 
@@ -88,6 +126,14 @@ def value_text(value, unit, reason=None):
         from ..visual import byte_text
         shown = byte_text(value)
         return str(value) if shown is None else shown
+    if unit == 'bytes_per_second':
+        return _rate_text(value)
+    if unit == 'seconds':
+        return _seconds_value(value)
+    if unit == 'per_second':
+        return _trim(value) + '/s'
+    if unit == 'celsius':
+        return _trim(value) + '°C'
     if unit == 'count':
         return str(int(value))
     return f'{value} {unit}'.strip()
@@ -125,6 +171,10 @@ def group_rows(items):
     swap = by_key.get(('swap.used', 'host'))
     if swap is not None:
         host.append(_series_row('swap', swap))
+    for metric in ('swap.in_bytes_per_second', 'swap.out_bytes_per_second'):
+        item = by_key.get((metric, 'host'))
+        if item is not None:
+            host.append(_series_row(HOST_NAMES[metric], item))
     used = {('host', metric) for metric, _name in HOST_ORDER}
     if host:
         rows.append({'header': True, 'title': 'host'})
@@ -139,9 +189,22 @@ def group_rows(items):
         ordered = sorted(volumes.items(), key=lambda pair: _volume_sort(pair[1]))
         for target_id, pair in ordered:
             rows.append(_volume_row(target_id, pair.get('volume.free'), pair.get('volume.available')))
+    claimed = set()
+    for prefix, title in FAMILIES:
+        members = [item for item in items if item['metric'].startswith(prefix)]
+        if not members:
+            continue
+        rows.append({'header': True, 'title': title})
+        members.sort(key=lambda item: ((item.get('display_path') or ''), item['metric']))
+        for item in members:
+            short = FAMILY_NAMES.get(item['metric'], '')
+            label = item.get('display_path') or item['target_id']
+            rows.append(_series_row(f'{label} {short}'.strip(), item))
+            claimed.add((item['target_id'], item['metric']))
     other = [
         item for item in items
         if (item['target_id'], item['metric']) not in used
+        and (item['target_id'], item['metric']) not in claimed
         and item['metric'] not in ('volume.free', 'volume.available')]
     if other:
         rows.append({'header': True, 'title': 'other'})
@@ -167,6 +230,7 @@ class MetricsScreen:
         self.zoom_shift = 0
         self.elsewhere = False
         self.clipped = False
+        self.marquee_tick = 0
 
     def refresh(self, now=None):
         self.now = now
@@ -185,7 +249,9 @@ class MetricsScreen:
             self.rows = []
             self.history = []
             return
-        items = [_item(row, latest.get((row['metric'], row['target_id']))) for row in series]
+        items = [
+            _item(row, latest.get((row['metric'], row['target_id'])))
+            for row in series if row.get('target_id')]
         self.rows = group_rows(items)
         selectable = [index for index, row in enumerate(self.rows) if not row['header']]
         if not selectable:
@@ -250,7 +316,11 @@ class MetricsScreen:
         header.append('')
         header.extend(chart)
         header.append('')
-        lines = [_list_line(index == self.selected, item) for index, item in enumerate(self.rows)]
+        name_width = _name_column(self.rows, self.cols)
+        lines = [
+            _list_line(index == self.selected, item, name_width, self.marquee_tick)
+            for index, item in enumerate(self.rows)]
+        self.marquee_tick += 1
         return header, lines, HINT_METRICS
 
     def _summary(self, row):
@@ -488,11 +558,46 @@ def _volume_sort(pair):
     return (path != '/', path)
 
 
-def _list_line(selected, row):
+def _name_column(rows, width):
+    """Width of the name field.
+
+    The designed column is ``NAME_WIDTH``. A longer name widens the whole block
+    when the value still fits. Otherwise the name stops at the room that is left
+    and the overflow scrolls.
+    """
+    data = [row for row in rows if not row['header']]
+    if not data or width <= 0:
+        return NAME_WIDTH
+    longest = max(len(row['name']) for row in data)
+    value_room = max(len(row['value_text']) for row in data)
+    mark, gap = 2, 1
+    limit = width - mark - gap - value_room
+    if limit < 4:
+        limit = max(4, width - mark - gap)
+    if longest <= NAME_WIDTH and NAME_WIDTH <= limit:
+        return NAME_WIDTH
+    if longest <= limit:
+        return longest
+    return max(4, limit)
+
+
+def _fit_name(name, width, tick):
+    """Show `name` in `width` cells. A name that does not fit scrolls like a ticker."""
+    if width <= 0:
+        return ''
+    if len(name) <= width:
+        return f'{name:<{width}}'
+    band = f'{name}  '
+    start = tick % len(band)
+    return (band + band)[start:start + width]
+
+
+def _list_line(selected, row, name_width=NAME_WIDTH, tick=0):
     if row['header']:
         return _colored(row['title'], '', 'gray', '', False, whole='gray')
     mark = '> ' if selected else '  '
-    text = f"{mark}{row['name']:<22}{row['value_text']}"
+    shown = _fit_name(row['name'], name_width, tick)
+    text = f"{mark}{shown} {row['value_text']}"
     return _colored(text, row['value_text'], row['value_color'], '', selected)
 
 
@@ -682,7 +787,7 @@ def _glyph(bar, index, height, top, unit, heat):
     return ' ', None
 
 
-def _chart_row(index, height, placed, top, unit, plot_width, heat):
+def _chart_row(index, height, placed, top, unit, plot_width, heat, gutter):
     from ..visual import Painted
     label = _axis_label(index, height, top, unit)
     if any('at' in bar for bar in placed):
@@ -716,10 +821,11 @@ def _chart_row(index, height, placed, top, unit, plot_width, heat):
                 if color and glyph != ' ':
                     raw.append((cursor, cursor + 1, color))
                 cursor += 1
-    origin = LABEL_WIDTH + 1
+    origin = gutter + 1
     spans = tuple((start + origin, end + origin, token) for start, end, token in raw)
     pad = max(0, plot_width - len(cells))
-    text = f'{label:>{LABEL_WIDTH}}|{"".join(cells)}{" " * pad}'
+    shown = label[-gutter:] if len(label) > gutter else label
+    text = f'{shown:>{gutter}}|{"".join(cells)}{" " * pad}'
     return Painted(text, spans) if spans else text
 
 
@@ -732,6 +838,11 @@ def _filled(value, top, height):
     return min(height, filled)
 
 
+def _label_gutter(top, unit):
+    labels = (_scale_text(top, unit), _scale_text(top / 2, unit), _scale_text(0, unit))
+    return max(LABEL_WIDTH, *(len(label) for label in labels))
+
+
 def _axis_label(index, height, top, unit):
     if index == 0:
         return _scale_text(top, unit)
@@ -742,11 +853,38 @@ def _axis_label(index, height, top, unit):
     return ''
 
 
+def _rate_text(value):
+    number = float(value)
+    if number < 0:
+        return f'{value} B/s'
+    units = ('B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s')
+    unit = 0
+    while number >= 1024 and unit < len(units) - 1:
+        number /= 1024
+        unit += 1
+    if unit == 0 and number >= 10:
+        shown = f'{number:.0f}'
+    else:
+        shown = f'{number:.1f}'.rstrip('0').rstrip('.')
+    return f'{shown} {units[unit]}'
+
+
+def _seconds_value(value):
+    number = float(value)
+    if abs(number) < 1:
+        return _trim(number * 1000) + ' ms'
+    return _trim(number) + ' s'
+
+
+def _trim(value):
+    return f'{float(value):.1f}'.rstrip('0').rstrip('.')
+
+
 def _scale_text(value, unit):
     if unit == 'percent':
         return f'{round(value)}%'
-    if unit == 'bytes':
-        return value_text(value, 'bytes')
+    if unit in ('bytes', 'bytes_per_second', 'seconds', 'per_second', 'celsius'):
+        return value_text(value, unit)
     shown = f'{float(value):.1f}'.rstrip('0').rstrip('.')
     return shown
 
@@ -763,7 +901,7 @@ def _left_pad(placed, plot_width):
     return max(0, plot_width - span)
 
 
-def _time_axis(placed, plot_width, edge=None, origin=None):
+def _time_axis(placed, plot_width, edge=None, origin=None, gutter=LABEL_WIDTH):
     bars = [bar for bar in placed if bar['kind'] == 'bar']
     if edge is not None and origin is not None:
         left = _utc_clock(origin)
@@ -774,7 +912,7 @@ def _time_axis(placed, plot_width, edge=None, origin=None):
             body = right.rjust(plot_width)
         else:
             body = right[-plot_width:]
-        return f'{" " * (LABEL_WIDTH + 1)}{body}'
+        return f'{" " * (gutter + 1)}{body}'
     if not bars:
         return ''
     left = _utc_clock(bars[0]['bucket_start'])
@@ -788,7 +926,7 @@ def _time_axis(placed, plot_width, edge=None, origin=None):
         body = f'{" " * pad}{left}{" " * gap}{right}'
     else:
         body = f'{" " * right_at}{right}'
-    return f'{" " * (LABEL_WIDTH + 1)}{body}'
+    return f'{" " * (gutter + 1)}{body}'
 
 
 def _caption(placed, hidden, unit, edge=None, column=None):

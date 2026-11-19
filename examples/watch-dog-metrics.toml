@@ -2,6 +2,8 @@
 # A disabled group is not sampled. An empty volumes.include selects no volumes.
 # Omitting volumes.include discovers local volumes. Network volumes are excluded
 # even when they are listed here.
+# network.include lists interface names. Omit it to skip loopback. An empty
+# list selects no interfaces. SMART uses smartctl when that program is installed.
 
 [storage]
 path = "data/watch-dog-metrics.sqlite3"
@@ -46,3 +48,27 @@ interval_seconds = 5
 [volumes]
 enabled = true
 interval_seconds = 60
+
+[disk]
+enabled = true
+interval_seconds = 5
+
+[swap_activity]
+enabled = true
+interval_seconds = 5
+
+[network]
+enabled = true
+interval_seconds = 5
+
+[cores]
+enabled = true
+interval_seconds = 5
+
+[temperature]
+enabled = true
+interval_seconds = 30
+
+[smart]
+enabled = true
+interval_seconds = 3600

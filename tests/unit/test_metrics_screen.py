@@ -94,6 +94,17 @@ class PlotTests(unittest.TestCase):
             [window(0, 5, 10)], 40, 4, 'percent', now=90, column_seconds=5)
         self.assertIn('1m 30s shown', minute_caption)
 
+    def test_rate_labels_share_one_axis_and_the_plot_starts_after_them(self):
+        # 831.4 KiB/s does not fit in the old 8-column gutter.
+        lines, _caption = column_chart([window(0, 5, 851354)], 70, 6, 'bytes_per_second', now=10)
+        plot = [line for line in lines if '|' in line]
+        stops = [line.index('|') for line in plot]
+        self.assertGreater(stops[0], 8)
+        self.assertEqual(len(set(stops)), 1)
+        self.assertTrue(plot[0].startswith('831.4 KB/s|') or plot[0].split('|', 1)[0].endswith('831.4 KB/s'))
+        self.assertTrue(plot[-1].split('|', 1)[0].endswith('0 B/s'))
+        self.assertTrue(lines[-1].startswith(' ' * (stops[0] + 1)))
+
     def test_host_and_volumes_are_separate_rows(self):
         rows = group_rows([
             sample('cpu.utilization', 'host', 'host', 'percent', 46),
@@ -118,6 +129,81 @@ class PlotTests(unittest.TestCase):
         self.assertEqual(rows[5]['value_text'], 'unreadable')
         self.assertEqual(rows[5]['value_color'], 'yellow')
         self.assertEqual(rows[1]['value_color'], 'green')
+
+    def test_extended_series_keep_their_own_groups(self):
+        rows = group_rows([
+            sample('cpu.utilization', 'host', 'host', 'percent', 10),
+            sample('swap.in_bytes_per_second', 'host', 'host', 'bytes_per_second', 0),
+            sample('disk.read_bytes_per_second', 'disk:sda', 'sda', 'bytes_per_second', 2048),
+            sample('net.rx_bytes_per_second', 'nic:eth0', 'eth0', 'bytes_per_second', 50),
+            sample('cpu.core.utilization', 'cpu:0', 'cpu0', 'percent', 12),
+            sample('temperature.celsius', 'temp:coretemp:Package', 'coretemp Package', 'celsius', 42),
+            sample('smart.passed', 'smart:/dev/sda', '/dev/sda', 'count', 1),
+        ])
+        titles = [row['title'] if row['header'] else row['name'] for row in rows]
+        self.assertEqual(titles, [
+            'host', 'cpu', 'swap in',
+            'disks', 'sda read',
+            'network', 'eth0 in',
+            'cores', 'cpu0',
+            'temperature', 'coretemp Package',
+            'smart', '/dev/sda health',
+        ])
+        self.assertEqual(rows[4]['value_text'], '2 KB/s')
+        self.assertEqual(rows[10]['value_text'], '42°C')
+
+    def test_nvme_media_errors_are_not_labeled_reallocated(self):
+        rows = group_rows([
+            sample('smart.reallocated', 'smart:/dev/sda', '/dev/sda', 'count', 3),
+            sample('smart.media_errors', 'smart:/dev/nvme0', '/dev/nvme0', 'count', 4),
+        ])
+        names = [row['name'] for row in rows if not row['header']]
+        self.assertEqual(names, ['/dev/nvme0 media errors', '/dev/sda reallocated'])
+
+    def test_a_long_name_keeps_a_gap_before_the_value(self):
+        from watch_dog.metrics.screen import _list_line
+        line = _list_line(False, {
+            'header': False, 'name': '/dev/sda-demo reallocated',
+            'value_text': '7', 'value_color': 'green',
+        })
+        self.assertIn('reallocated    7', line)
+        waited = _list_line(False, {
+            'header': False, 'name': 'nvme0n1-demo write wait',
+            'value_text': '1.8 ms', 'value_color': 'green',
+        })
+        self.assertIn('write wait ', waited)
+        self.assertNotIn('wait1.8', waited)
+
+    def test_a_wide_terminal_aligns_names_to_the_longest(self):
+        from watch_dog.metrics.screen import _list_line, _name_column
+        short = {'header': False, 'name': 'Ethernet in', 'value_text': '5.6 KB/s', 'value_color': 'green'}
+        long = {
+            'header': False, 'name': 'VMware Network Adapter VMnet1 in',
+            'value_text': '0 B/s', 'value_color': 'green',
+        }
+        rows = [short, long]
+        width = _name_column(rows, 100)
+        self.assertEqual(width, len(long['name']))
+        first = _list_line(False, short, width, 0)
+        second = _list_line(False, long, width, 0)
+        self.assertEqual(first.index('5.6 KB/s'), second.index('0 B/s'))
+        self.assertIn(long['name'], second)
+
+    def test_a_narrow_terminal_scrolls_a_name_that_does_not_fit(self):
+        from watch_dog.metrics.screen import _fit_name, _list_line, _name_column
+        name = 'VMware Network Adapter VMnet8 out errors'
+        row = {'header': False, 'name': name, 'value_text': '0 B/s', 'value_color': 'green'}
+        width = _name_column([row], 40)
+        self.assertLess(width, len(name))
+        head = _fit_name(name, width, 0)
+        shifted = _fit_name(name, width, 3)
+        self.assertEqual(len(head), width)
+        self.assertTrue(name.startswith(head.strip()))
+        self.assertNotEqual(head, shifted)
+        self.assertTrue(shifted.startswith(name[3:3 + width]) or name[3] == shifted[0])
+        line = _list_line(False, row, width, 0)
+        self.assertTrue(line.rstrip().endswith('0 B/s'))
+        self.assertLess(line.index('0 B/s'), 40)
 
 
 class ScreenTests(unittest.TestCase):
@@ -308,10 +394,13 @@ class ScreenTests(unittest.TestCase):
 
     def database(self, enabled=True, points=True):
         groups = ''
+        quiet = ''.join(
+            f'[{name}]\nenabled = false\n'
+            for name in ('swap', 'volumes', 'disk', 'swap_activity', 'network', 'cores', 'temperature', 'smart'))
         if enabled:
-            groups = '[cpu]\ninterval_seconds = 5\n[memory]\ninterval_seconds = 5\n[swap]\nenabled = false\n[volumes]\nenabled = false\n'
+            groups = '[cpu]\ninterval_seconds = 5\n[memory]\ninterval_seconds = 5\n' + quiet
         else:
-            groups = '[cpu]\nenabled = false\n[memory]\nenabled = false\n[swap]\nenabled = false\n[volumes]\nenabled = false\n'
+            groups = '[cpu]\nenabled = false\n[memory]\nenabled = false\n' + quiet
         toml = self.root / 'watch-dog-metrics.toml'
         toml.write_text(f'[storage]\npath = "metrics.sqlite3"\n{groups}', encoding='utf-8')
         store = MetricsStore(load_metrics_config(toml))

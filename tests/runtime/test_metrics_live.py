@@ -29,6 +29,8 @@ interval_seconds = 1
 interval_seconds = 1
 [volumes]
 interval_seconds = 1
+[smart]
+enabled = false
 ''', encoding='utf-8')
         config = load_metrics_config(path)
         stop = threading.Event()

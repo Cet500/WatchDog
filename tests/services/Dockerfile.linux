@@ -8,4 +8,5 @@ COPY watch_dog ./watch_dog
 RUN python -m pip install --no-cache-dir --no-deps .
 COPY tests ./tests
 COPY tools ./tools
+COPY examples ./examples
 CMD ["python", "-W", "error::ResourceWarning", "tools/verify.py", "--suite", "local", "--output", "/evidence"]

@@ -1,0 +1,4 @@
+# The live view only needs the metrics database passed with --metrics.
+project_id = "metrics-live"
+journal_path = "../data/metrics-live/service-journal.sqlite3"
+checks = []

@@ -14,12 +14,27 @@ class MetricsConfigError(ValueError):
 PRODUCT_ID = 'watch-dog-metrics'
 SCHEMA_VERSION = '1'
 HOST_TARGET = 'host'
-GROUPS = ('cpu', 'memory', 'swap', 'volumes')
+GROUPS = (
+    'cpu', 'memory', 'swap', 'volumes',
+    'disk', 'swap_activity', 'network', 'cores', 'temperature', 'smart',
+)
 SERIES_BY_GROUP = {
     'cpu': ('cpu.utilization',),
     'memory': ('memory.available', 'memory.used'),
     'swap': ('swap.used',),
     'volumes': ('volume.free', 'volume.available'),
+    'disk': (
+        'disk.read_bytes_per_second', 'disk.write_bytes_per_second',
+        'disk.read_latency_seconds', 'disk.write_latency_seconds',
+    ),
+    'swap_activity': ('swap.in_bytes_per_second', 'swap.out_bytes_per_second'),
+    'network': (
+        'net.rx_bytes_per_second', 'net.tx_bytes_per_second',
+        'net.rx_errors_per_second', 'net.tx_errors_per_second',
+    ),
+    'cores': ('cpu.core.utilization',),
+    'temperature': ('temperature.celsius',),
+    'smart': ('smart.passed', 'smart.reallocated', 'smart.pending', 'smart.media_errors'),
 }
 UNITS = {
     'cpu.utilization': 'percent',
@@ -28,8 +43,28 @@ UNITS = {
     'swap.used': 'bytes',
     'volume.free': 'bytes',
     'volume.available': 'count',
+    'disk.read_bytes_per_second': 'bytes_per_second',
+    'disk.write_bytes_per_second': 'bytes_per_second',
+    'disk.read_latency_seconds': 'seconds',
+    'disk.write_latency_seconds': 'seconds',
+    'swap.in_bytes_per_second': 'bytes_per_second',
+    'swap.out_bytes_per_second': 'bytes_per_second',
+    'net.rx_bytes_per_second': 'bytes_per_second',
+    'net.tx_bytes_per_second': 'bytes_per_second',
+    'net.rx_errors_per_second': 'per_second',
+    'net.tx_errors_per_second': 'per_second',
+    'cpu.core.utilization': 'percent',
+    'temperature.celsius': 'celsius',
+    'smart.passed': 'count',
+    'smart.reallocated': 'count',
+    'smart.pending': 'count',
+    'smart.media_errors': 'count',
 }
-DEFAULT_INTERVALS = {'cpu': 5, 'memory': 5, 'swap': 5, 'volumes': 60}
+DEFAULT_INTERVALS = {
+    'cpu': 5, 'memory': 5, 'swap': 5, 'volumes': 60,
+    'disk': 5, 'swap_activity': 5, 'network': 5, 'cores': 5,
+    'temperature': 30, 'smart': 3600,
+}
 DEFAULT_RETENTION_SECONDS = 31536000
 DEFAULT_STAGE_PAIRS = (
     (0, 5),
@@ -41,6 +76,7 @@ DEFAULT_STAGE_PAIRS = (
 )
 _GROUP_FIELDS = {'enabled', 'interval_seconds'}
 _VOLUME_FIELDS = _GROUP_FIELDS | {'include'}
+_NETWORK_FIELDS = _GROUP_FIELDS | {'include'}
 _STORAGE_FIELDS = {'path', 'retention_seconds', 'stages'}
 _STAGE_FIELDS = {'start_age_seconds', 'bucket_seconds'}
 _DRIVE = re.compile(r'^([A-Za-z]):(?:[\\/]+(.*))?$')
@@ -72,6 +108,7 @@ class MetricsConfig:
     storage: StorageSpec
     groups: tuple[GroupSpec, ...]
     volume_include: tuple[str, ...] | None
+    network_include: tuple[str, ...] | None
 
     def group(self, name):
         for item in self.groups:
@@ -133,7 +170,12 @@ def load_metrics_config(path):
     groups = []
     for name in GROUPS:
         raw = data.get(name, {})
-        allowed = _VOLUME_FIELDS if name == 'volumes' else _GROUP_FIELDS
+        if name == 'volumes':
+            allowed = _VOLUME_FIELDS
+        elif name == 'network':
+            allowed = _NETWORK_FIELDS
+        else:
+            allowed = _GROUP_FIELDS
         if not isinstance(raw, dict) or set(raw) - allowed:
             raise MetricsConfigError(f'{name}: unknown field')
         enabled = raw.get('enabled', True)
@@ -142,7 +184,8 @@ def load_metrics_config(path):
         interval = collection_period(raw.get('interval_seconds', DEFAULT_INTERVALS[name]), f'{name}.interval_seconds')
         groups.append(GroupSpec(name, enabled, interval))
     include = _include(data.get('volumes', {}).get('include', None))
-    return MetricsConfig(path, storage, tuple(groups), include)
+    network = _names(data.get('network', {}).get('include', None), 'network.include')
+    return MetricsConfig(path, storage, tuple(groups), include, network)
 
 
 def _storage(raw, config_path):
@@ -177,6 +220,25 @@ def _stages(raw):
             raise MetricsConfigError('storage.stages: each bucket width must be a multiple of the previous width')
         stages.append(Stage(age, width))
     return tuple(stages)
+
+
+def _names(raw, field):
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise MetricsConfigError(f'{field}: array required')
+    chosen = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or '\x00' in item or len(item) > 200:
+            raise MetricsConfigError(f'{field}: nonempty name required')
+        text = item.strip()
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        chosen.append(text)
+    return tuple(chosen)
 
 
 def _include(raw):

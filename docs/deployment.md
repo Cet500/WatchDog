@@ -52,7 +52,7 @@ Exit: 0 команда успешна (сервис может иметь fail);
 
 ## Системные метрики
 
-Сборщик запускается отдельно от `watch-dog run` и пишет другую SQLite. Отказ сборщика не останавливает сервисные проверки. Extra `metrics` ставит `psutil`. Если включены CPU, память или swap, а пакета нет, процесс завершается с кодом 2 и печатает команду установки extra. Сбор одних томов от `psutil` не зависит.
+Сборщик запускается отдельно от `watch-dog run` и пишет другую SQLite. Отказ сборщика не останавливает сервисные проверки. Extra `metrics` ставит `psutil`. Если включены CPU, память, swap, диски, активность swap, сеть, ядра или температура, а пакета нет, процесс завершается с кодом 2 и печатает команду установки extra. Тома и SMART от `psutil` не зависят. SMART вызывает `smartctl`, когда эта программа есть, и передаёт тип устройства из `--scan`; её отсутствие записывается как `source_error` и не останавливает сбор. На Windows ряды обмена со swap не пишутся: тамошние `sin`/`sout` не являются измерением.
 
 Ручной запуск на Windows и Linux:
 
@@ -65,6 +65,24 @@ uv run --locked --extra metrics python -m watch_dog.metrics run --config example
 
 Компактное размещение: конфиг и база лежат в каталоге установки, например `/home/user/WatchDog/watch-dog-metrics.toml` и `data/watch-dog-metrics.sqlite3`. Раздельное: конфиг `/etc/watch-dog/watch-dog-metrics.toml`, база `/var/lib/watch-dog/metrics.sqlite3`. Поведение сборщика от этого не меняется.
 
-Автозапуск на Linux — отдельный unit [watch-dog-metrics.service.example](../deploy/watch-dog-metrics.service.example). Его копируют и правят пути. На Windows на этом этапе службы нет, только ручной запуск. На LabHost unit не установлен: включение делается отдельно, после явного разрешения, и не должно использовать рабочий журнал или `watch-dog.service`.
+Автозапуск на Linux — отдельный unit [watch-dog-metrics.service.example](../deploy/watch-dog-metrics.service.example). Его копируют и правят пути. На Windows предусмотрен ручной запуск. На LabHost `watch-dog-metrics.service` включён отдельно от `watch-dog.service` и работает от пользователя `watchdog`. Конфиг, пакеты и база находятся в `/home/user/WatchDog/metrics`. Для просмотра есть команда `ssh -t lab-host watchdog-metrics-visual`.
 
 Чтение для графиков: [metrics reader v1](contracts/metrics-reader-v1.md). Экран в Visual: `python -m watch_dog visual --config watch-dog.toml --metrics data/watch-dog-metrics.sqlite3`, затем клавиша `m`. Без `--metrics` список проверок работает как раньше, а экран метрик сообщает, что база не задана. Срок хранения на существующей базе менять можно. Период ряда и ширины ступеней, если окна этого ряда уже есть, менять нельзя: старый файл оставляют для чтения и начинают новый.
+
+### Живой просмотр локального компьютера
+
+Из корня проекта в первом терминале запустите сборщик:
+
+```powershell
+uv run --locked --extra metrics --extra visual -m watch_dog.metrics run --config examples/metrics-live.toml
+```
+
+Во втором терминале откройте Visual и нажмите `m`:
+
+```powershell
+uv run --locked --extra metrics --extra visual -m watch_dog visual --config examples/visual-live.toml --metrics data/metrics-live/metrics.sqlite3
+```
+
+Профиль собирает CPU, ядра, память, swap, дисковый ввод-вывод и сеть каждую секунду. Свободное место и доступные температуры обновляются раз в 5 секунд. SMART опрашивается при старте и затем раз в час при наличии `smartctl` и доступа к устройствам. Visual обновляет экран каждые 2 секунды и читает тот же файл, в который пишет сборщик. История хранится 15 минут в локальной базе `data/metrics-live/metrics.sqlite3`. Для температуры нужен источник датчиков, поддерживаемый на этой ОС. Сетевая статистика берётся из счётчиков интерфейсов.
+
+Начальный экран показывает пустой журнал сервисных проверок. Метрики доступны по `m`. Выход из Visual — `q`, остановка сбора в первом терминале — `Ctrl+C`.

@@ -15,6 +15,7 @@ from .make_visual_demo import CONFIG, ROOT, build
 
 
 GIB = 1024 ** 3
+MIB = 1024 ** 2
 METRICS_CONFIG = '''\
 [storage]
 path = "metrics.sqlite3"
@@ -56,6 +57,7 @@ def fill_metrics(store, now):
         ])
         swap = 0 if age < 100 else (wave % 6) * GIB // 24
         store.commit_poll('swap', slot, 5, slot + 4, [Observation('swap.used', swap, None)])
+        fill_fast_metrics(store, slot, age, wave)
 
     recent = now // 60 * 60
     for slot in range(recent - 100 * 60, recent, 60):
@@ -77,8 +79,63 @@ def fill_metrics(store, now):
             ]
         store.commit_poll('volumes', slot, 60, slot + 59, [*system, *archive])
 
+    fill_sensor_metrics(store, now)
     while store.rollup(now):
         pass
+
+
+def fill_fast_metrics(store, slot, age, wave):
+    observed = slot + 4
+    store.commit_poll('cores', slot, 5, observed, [
+        Observation('cpu.core.utilization', value, None, f'cpu:{index}', f'cpu{index}')
+        for index, value in enumerate((94 if age in (55, 270) else 8 + wave * 2,
+                                       16 + wave, 3 + wave / 2, 12 + (21 - wave) * 3))
+    ])
+    swapping = 100 <= age <= 215
+    store.commit_poll('swap_activity', slot, 5, observed, [
+        Observation('swap.in_bytes_per_second', wave * MIB / 16 if swapping else 0, None),
+        Observation('swap.out_bytes_per_second', wave * MIB / 8 if swapping else 0, None),
+    ])
+    disk = 'nvme0n1-demo'
+    burst = 40 <= age <= 85
+    store.commit_poll('disk', slot, 5, observed, [
+        Observation('disk.read_bytes_per_second', (1 + wave / 4) * MIB, None, f'disk:{disk}', disk),
+        Observation('disk.write_bytes_per_second', (112 if burst else 2 + wave / 2) * MIB,
+                    None, f'disk:{disk}', disk),
+        Observation('disk.read_latency_seconds', (0.2 + wave / 30) / 1000, None, f'disk:{disk}', disk),
+        Observation('disk.write_latency_seconds', (12.5 if burst else 0.8 + wave / 20) / 1000,
+                    None, f'disk:{disk}', disk),
+    ])
+    if 95 <= age <= 135:
+        return
+    nic = 'eth-demo'
+    store.commit_poll('network', slot, 5, observed, [
+        Observation('net.rx_bytes_per_second', (1 + wave / 3) * MIB, None, f'nic:{nic}', nic),
+        Observation('net.tx_bytes_per_second', (0.2 + wave / 15) * MIB, None, f'nic:{nic}', nic),
+        Observation('net.rx_errors_per_second', 1.6 if age == 40 else 0, None, f'nic:{nic}', nic),
+        Observation('net.tx_errors_per_second', 0, None, f'nic:{nic}', nic),
+    ])
+
+
+def fill_sensor_metrics(store, now):
+    recent = now // 30 * 30
+    for slot in range(recent - 90 * 60, recent, 30):
+        age = (recent - slot) // 30
+        store.commit_poll('temperature', slot, 30, slot + 29, [
+            Observation('temperature.celsius', 82.5 if 8 <= age <= 12 else 42 + age % 12 / 2,
+                        None, 'temp:demo-cpu:package', 'CPU package'),
+            Observation('temperature.celsius', 32 + age % 9 / 3, None, 'temp:demo-nvme:sensor', 'NVMe sensor'),
+        ])
+
+    recent = now // 3600 * 3600
+    for slot in range(recent - 30 * 3600, recent, 3600):
+        age = (recent - slot) // 3600
+        disk = '/dev/sda-demo'
+        store.commit_poll('smart', slot, 3600, slot + 3599, [
+            Observation('smart.passed', int(age > 3), None, f'smart:{disk}', disk),
+            Observation('smart.reallocated', 2 if age > 3 else 7, None, f'smart:{disk}', disk),
+            Observation('smart.pending', 0 if age > 3 else 3, None, f'smart:{disk}', disk),
+        ])
 
 
 def create_demo():

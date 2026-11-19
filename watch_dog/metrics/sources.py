@@ -187,8 +187,14 @@ def plan_volume_observations(include, census, previous):
 
 
 def require_psutil(config, importer=None):
-    """Fail at startup when a host counter is enabled and psutil is not installed."""
-    needed = [group.name for group in config.groups if group.enabled and group.name in ('cpu', 'memory', 'swap')]
+    """Fail at startup when a psutil-backed group is enabled and psutil is not installed.
+
+    Volumes and SMART do not use psutil. SMART looks for ``smartctl`` at sample time.
+    """
+    needed = [
+        group.name for group in config.groups
+        if group.enabled and group.name in (
+            'cpu', 'memory', 'swap', 'disk', 'swap_activity', 'network', 'cores', 'temperature')]
     if not needed:
         return
     importer = importer or __import__

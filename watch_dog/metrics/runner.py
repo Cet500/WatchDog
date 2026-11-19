@@ -1,11 +1,18 @@
-"""Collection loop. Volume polls and rollup never run on the thread that samples CPU."""
+"""Collection loop. Volume polls, SMART and rollup never run on the thread that samples CPU."""
 import threading
 import time
 
 from ..log import ObserverLog
-from .config import SERIES_BY_GROUP, effective_stages
+from .config import GROUPS, SERIES_BY_GROUP, effective_stages
+from .extended import ExtendedSources
 from .sources import HostReading, Observation, host_observations, plan_volume_observations, require_psutil
 from .storage import MetricsStorageError
+
+_HOST_GROUPS = frozenset({'cpu', 'memory', 'swap'})
+_FAST_GROUPS = frozenset({'disk', 'swap_activity', 'network', 'cores', 'temperature'})
+_SLOW_GROUPS = frozenset({'volumes', 'smart'})
+if set(GROUPS) != _HOST_GROUPS | _FAST_GROUPS | _SLOW_GROUPS:
+    raise RuntimeError('a metrics group has no poll path')
 
 
 def slot_to_sample(wall_time, interval, last_slot):
@@ -41,11 +48,13 @@ class SystemClock:
         stop.wait(seconds)
 
 
-def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_pause=None):
+def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_pause=None, extended=None):
     require_psutil(config)
+    extended = ExtendedSources() if extended is None else extended
     log = log or ObserverLog(None)
     log_profile(config, log)
     volume_job = _Job()
+    smart_job = _Job()
     rollup_job = _Job()
     now = clock.monotonic()
     next_due = {group.name: now for group in config.groups if group.enabled}
@@ -53,13 +62,21 @@ def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_p
     while not stop.is_set():
         mono = clock.monotonic()
         wall = clock.wall()
-        due = [
+        host_due = [
             group for group in config.groups
-            if group.enabled and group.name != 'volumes' and mono + 1e-9 >= next_due.get(group.name, mono + 1)]
-        if due:
-            _poll_host(store, due, host, wall, log)
-            for group in due:
+            if group.enabled and group.name in _HOST_GROUPS
+            and mono + 1e-9 >= next_due.get(group.name, mono + 1)]
+        if host_due:
+            _poll_host(store, host_due, host, wall, log)
+            for group in host_due:
                 next_due[group.name] = mono + group.interval_seconds
+        for group in config.groups:
+            if not group.enabled or group.name not in _FAST_GROUPS:
+                continue
+            if mono + 1e-9 < next_due.get(group.name, mono + 1):
+                continue
+            _poll_extended(store, group, extended, config, wall, log)
+            next_due[group.name] = mono + group.interval_seconds
         volumes_group = config.group('volumes')
         if volumes_group.enabled and mono + 1e-9 >= next_due.get('volumes', mono + 1):
             slot = slot_to_sample(wall, volumes_group.interval_seconds, store.cursor('volumes'))
@@ -67,12 +84,20 @@ def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_p
             if slot is not None and not _start_volumes(
                     volume_job, store, config, slot, wall, volumes, log):
                 store.commit_poll('volumes', slot, volumes_group.interval_seconds, int(wall), ())
+        smart_group = config.group('smart')
+        if smart_group.enabled and mono + 1e-9 >= next_due.get('smart', mono + 1):
+            slot = slot_to_sample(wall, smart_group.interval_seconds, store.cursor('smart'))
+            next_due['smart'] = mono + smart_group.interval_seconds
+            if slot is not None and not _start_smart(
+                    smart_job, store, config, slot, wall, extended, log):
+                store.commit_poll('smart', slot, smart_group.interval_seconds, int(wall), ())
         if not rollup_job.busy() and mono + 1e-9 >= next_rollup:
             rollup_job.start(lambda: _safe_rollup(store, clock, log, rollup_pause))
             next_rollup = mono + 5
         delay = min(next_due.values(), default=mono + 5) - clock.monotonic()
         clock.sleep(0.2 if delay > 0.2 else max(delay, 0.01), stop)
     volume_job.join(1)
+    smart_job.join(1)
     rollup_job.join(1)
 
 
@@ -97,6 +122,40 @@ def _poll_host(store, groups, host, wall, log):
             store.commit_poll(group.name, slot, group.interval_seconds, observed, observations)
         except MetricsStorageError:
             log.line(f'watch-dog-metrics: {group.name} sample was not stored')
+
+
+def _poll_extended(store, group, extended, config, wall, log):
+    slot = slot_to_sample(wall, group.interval_seconds, store.cursor(group.name))
+    if slot is None:
+        return
+    try:
+        observations = tuple(extended.read(group.name, config, wall))
+    except Exception:
+        observations = tuple(
+            Observation(metric, None, 'source_error') for metric in SERIES_BY_GROUP[group.name])
+        log.line(f'watch-dog-metrics: {group.name} sample failed')
+    try:
+        store.commit_poll(group.name, slot, group.interval_seconds, int(wall), observations)
+    except MetricsStorageError:
+        log.line(f'watch-dog-metrics: {group.name} sample was not stored')
+
+
+def _start_smart(job, store, config, slot, wall, extended, log):
+    interval = config.group('smart').interval_seconds
+
+    def work():
+        try:
+            observations = tuple(extended.read('smart', config, wall))
+        except Exception:
+            observations = tuple(
+                Observation(metric, None, 'source_error') for metric in SERIES_BY_GROUP['smart'])
+            log.line('watch-dog-metrics: smart sample failed')
+        try:
+            store.commit_poll('smart', slot, interval, int(wall), observations)
+        except MetricsStorageError:
+            log.line('watch-dog-metrics: smart sample was not stored')
+
+    return job.start(work)
 
 
 def _start_volumes(job, store, config, slot, wall, volumes, log):

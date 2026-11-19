@@ -1,4 +1,4 @@
-"""Separate CPU, memory, swap and volume collector.
+"""Separate host-metrics collector.
 
 The service observer does not import this package.
 """

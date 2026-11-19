@@ -333,11 +333,16 @@ class VolumeSourceTests(unittest.TestCase):
         with self.assertRaises(MetricsConfigError) as caught:
             require_psutil(loaded, importer=self._missing_import)
         self.assertIn('uv sync --locked --extra metrics', str(caught.exception))
+        off = ''.join(
+            f'[{name}]\nenabled = false\n'
+            for name in (
+                'cpu', 'memory', 'swap', 'disk', 'swap_activity', 'network', 'cores', 'temperature'))
         volumes = root / 'volumes.toml'
-        volumes.write_text(
-            '[cpu]\nenabled = false\n[memory]\nenabled = false\n[swap]\nenabled = false\n',
-            encoding='utf-8')
+        volumes.write_text(off + '[smart]\nenabled = false\n', encoding='utf-8')
         require_psutil(load_metrics_config(volumes), importer=self._missing_import)
+        smart = root / 'smart.toml'
+        smart.write_text(off + '[volumes]\nenabled = false\n', encoding='utf-8')
+        require_psutil(load_metrics_config(smart), importer=self._missing_import)
 
     def _config_root(self):
         import tempfile

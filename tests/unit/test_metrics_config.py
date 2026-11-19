@@ -32,9 +32,12 @@ class MetricsConfigTests(unittest.TestCase):
         path = nested / 'watch-dog-metrics.toml'
         path.write_text('# defaults\n', encoding='utf-8')
         config = load_metrics_config(path)
-        self.assertEqual([group.interval_seconds for group in config.groups], [5, 5, 5, 60])
+        self.assertEqual(
+            [group.interval_seconds for group in config.groups],
+            [5, 5, 5, 60, 5, 5, 5, 5, 30, 3600])
         self.assertTrue(all(group.enabled for group in config.groups))
         self.assertIsNone(config.volume_include)
+        self.assertIsNone(config.network_include)
         self.assertEqual(config.storage.retention_seconds, 31536000)
         self.assertEqual(
             [(stage.start_age_seconds, stage.bucket_seconds) for stage in config.storage.stages],
@@ -55,6 +58,9 @@ class MetricsConfigTests(unittest.TestCase):
         self.assertEqual(
             [(stage.start_age_seconds, stage.bucket_seconds) for stage in effective_stages(7, stages)],
             [(0, 7)])
+        self.assertEqual(
+            [(stage.start_age_seconds, stage.bucket_seconds) for stage in effective_stages(3600, stages)],
+            [(0, 3600)])
 
     def test_invalid_periods_widths_and_unknown_keys_are_rejected(self):
         samples = [
@@ -74,6 +80,8 @@ class MetricsConfigTests(unittest.TestCase):
             '[[storage.stages]]\nstart_age_seconds=0\nbucket_seconds=5\n'
             '[[storage.stages]]\nstart_age_seconds=10\nbucket_seconds=5\n',
             '[volumes]\ninclude="/tmp"\n',
+            '[network]\ninclude="eth0"\n',
+            '[network]\ninclude=[""]\n',
         ]
         for text in samples:
             with self.subTest(text=text):
@@ -87,6 +95,9 @@ class MetricsConfigTests(unittest.TestCase):
         self.assertEqual(config.volume_include, ('C:\\', 'C:\\Windows', '/', '/mnt/data', 'D:\\'))
         empty = load_metrics_config(self.write('[volumes]\ninclude=[]\n'))
         self.assertEqual(empty.volume_include, ())
+        network = load_metrics_config(self.write('[network]\ninclude=["lo", "eth0", "Eth0"]\n'))
+        self.assertEqual(network.network_include, ('lo', 'eth0'))
+        self.assertEqual(load_metrics_config(self.write('[network]\ninclude=[]\n')).network_include, ())
         for token in ('data', 'C:relative', '//server/share', '\\\\server\\share', '/../etc'):
             with self.subTest(token=token):
                 with self.assertRaises(MetricsConfigError):

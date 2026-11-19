@@ -1,0 +1,35 @@
+# Interactive local sampling. Paths are relative to this file.
+[storage]
+path = "../data/metrics-live/metrics.sqlite3"
+retention_seconds = 900
+stages = []
+
+[cpu]
+interval_seconds = 1
+
+[memory]
+interval_seconds = 1
+
+[swap]
+interval_seconds = 1
+
+[disk]
+interval_seconds = 1
+
+[swap_activity]
+interval_seconds = 1
+
+[network]
+interval_seconds = 1
+
+[cores]
+interval_seconds = 1
+
+[volumes]
+interval_seconds = 5
+
+[temperature]
+interval_seconds = 5
+
+[smart]
+interval_seconds = 3600
