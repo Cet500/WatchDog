@@ -42,6 +42,8 @@ def main(argv=None):
         if name=='history':
             p.add_argument('--check'); p.add_argument('--since'); p.add_argument('--until')
             p.add_argument('--limit',type=int,default=1000); p.add_argument('--before-id',type=int)
+        if name=='visual':
+            p.add_argument('--metrics', type=Path, help='read-only metrics SQLite; open it with m')
     p=subs.add_parser('import-legacy')
     for field in ('source','target','project','source-id'):
         p.add_argument('--'+field,required=True)
@@ -72,7 +74,7 @@ def main(argv=None):
             if out['journal_state']!='ready': exitcode=3
         elif args.command=='visual':
             from .visual import run_visual
-            return run_visual(config)
+            return run_visual(config, metrics_path=args.metrics)
         elif args.command=='once':
             from .runner import run_once
             out={'kind':'watch_dog.run','version':1,'results':run_once(config)}

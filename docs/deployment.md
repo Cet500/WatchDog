@@ -67,4 +67,4 @@ uv run --locked --extra metrics python -m watch_dog.metrics run --config example
 
 Автозапуск на Linux — отдельный unit [watch-dog-metrics.service.example](../deploy/watch-dog-metrics.service.example). Его копируют и правят пути. На Windows на этом этапе службы нет, только ручной запуск. На LabHost unit не установлен: включение делается отдельно, после явного разрешения, и не должно использовать рабочий журнал или `watch-dog.service`.
 
-Чтение для графиков: [metrics reader v1](contracts/metrics-reader-v1.md). Срок хранения на существующей базе менять можно. Период ряда и ширины ступеней, если окна этого ряда уже есть, менять нельзя: старый файл оставляют для чтения и начинают новый.
+Чтение для графиков: [metrics reader v1](contracts/metrics-reader-v1.md). Экран в Visual: `python -m watch_dog visual --config watch-dog.toml --metrics data/watch-dog-metrics.sqlite3`, затем клавиша `m`. Без `--metrics` список проверок работает как раньше, а экран метрик сообщает, что база не задана. Срок хранения на существующей базе менять можно. Период ряда и ширины ступеней, если окна этого ряда уже есть, менять нельзя: старый файл оставляют для чтения и начинают новый.

@@ -30,7 +30,7 @@ LIMIT :limit
 '''
 
 
-def read_history(path, metric, target_id=None, start=None, end=None, limit=1000):
+def read_history(path, metric, target_id=None, start=None, end=None, limit=1000, newest=False, after=None):
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
         raise ValueError('limit out of range')
     if start is not None and end is not None and int(start) >= int(end):
@@ -50,9 +50,17 @@ def read_history(path, metric, target_id=None, start=None, end=None, limit=1000)
     if end is not None:
         sql += ' AND bucket_start<?'
         args.append(int(end))
-    sql += ' ORDER BY bucket_start, bucket_seconds LIMIT ?'
+    if after is not None:
+        after_start, after_width = after
+        sql += ' AND (bucket_start>? OR (bucket_start=? AND bucket_seconds>?))'
+        args.extend((int(after_start), int(after_start), int(after_width)))
+    direction = 'DESC' if newest else 'ASC'
+    sql += f' ORDER BY bucket_start {direction}, bucket_seconds {direction} LIMIT ?'
     args.append(limit)
-    return _rows(path, sql, args)
+    rows = _rows(path, sql, args)
+    if newest:
+        rows.reverse()
+    return rows
 
 
 def _rows(path, sql, args=()):

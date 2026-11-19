@@ -12,7 +12,7 @@ from .reader import read_history, read_snapshot
 
 PAGE = 40  # journal rows read at a time; the screen height is separate
 REFRESH_SECONDS = 2.0
-HINT_LIST = 'up down select    left right scroll    Enter open    q quit'
+HINT_LIST = 'up down select  left right  Enter open  m metrics  q quit'
 HINT_DETAIL = 'arrows history    PgUp PgDn    Esc back    q quit'
 # check fits the longer installed ids. duration/min/max fit "999.99 ms".
 # A narrow window scrolls this row; it does not drop columns.
@@ -269,6 +269,12 @@ def translate_key(curses, key):
         return 'quit'
     if key in (ord('r'), ord('R')):
         return 'refresh'
+    if key in (ord('m'), ord('M')):
+        return 'metrics'
+    if key in (ord('+'), ord('=')):
+        return 'zoom-in'
+    if key == ord('-'):
+        return 'zoom-out'
     return None
 
 
@@ -428,7 +434,7 @@ def _color_pairs(curses, background):
     for number, (name, color, bright) in enumerate(palette, start=1):
         attrs[name] = _color_attr(curses, number, color, background, bright)
     mapped = {token: attrs[name] for token, name in COLOR_OF.items()}
-    mapped['gray'] = attrs['gray']
+    mapped.update(attrs)
     return mapped
 
 
@@ -467,7 +473,7 @@ def load_bar(curses):
     except Exception:
         return 0, {}
     mapped = {token: attrs[name] for token, name in COLOR_OF.items()}
-    mapped['gray'] = attrs['gray']
+    mapped.update(attrs)
     return bar, mapped
 
 
@@ -550,9 +556,12 @@ def paint(header, items, scroll, hint, rows, cols):
 
 
 class Board:
-    def __init__(self, config, *, page=PAGE):
+    def __init__(self, config, *, page=PAGE, metrics_path=None):
         self.config = config
         self.page = page if isinstance(page, int) and 1 <= page <= 10000 else PAGE
+        from .metrics.screen import MetricsScreen
+        self.metrics = MetricsScreen(metrics_path)
+        self.mode = 'checks'
         self.selected = config.checks[0].id if config.checks else None
         self.row = 0
         self.scroll = 0
@@ -574,24 +583,40 @@ class Board:
             self._keep_id = self.intervals[self.row].get('id')
         moment = now or utc_now()
         try:
-            self.snapshot = read_snapshot(self.config, moment)
-        except (OSError, sqlite3.Error, ValueError):
-            self.snapshot = self._closed('broken', moment)
-        if self.snapshot.get('journal_state') != 'ready':
-            self._reset_history()
-            self.history_state = self.snapshot.get('journal_state')
-            self.history_done = True
-            return
-        ids = [item['check_id'] for item in self.snapshot.get('checks', [])]
-        if self.selected not in ids:
-            self.selected = ids[0] if ids else None
-            self._reset_history()
-            return
-        self._sync_history_head()
-        self._trim_history()
+            try:
+                self.snapshot = read_snapshot(self.config, moment)
+            except (OSError, sqlite3.Error, ValueError):
+                self.snapshot = self._closed('broken', moment)
+            if self.snapshot.get('journal_state') != 'ready':
+                self._reset_history()
+                self.history_state = self.snapshot.get('journal_state')
+                self.history_done = True
+                return
+            ids = [item['check_id'] for item in self.snapshot.get('checks', [])]
+            if self.selected not in ids:
+                self.selected = ids[0] if ids else None
+                self._reset_history()
+                return
+            self._sync_history_head()
+            self._trim_history()
+        finally:
+            if self.mode == 'metrics':
+                self.metrics.cols = self.screen_cols
+                self.metrics.refresh(moment)
 
     def handle(self, key):
         checks = [item['check_id'] for item in (self.snapshot or {}).get('checks', [])]
+        if self.mode == 'metrics':
+            if key == 'back':
+                self.mode = 'checks'
+                return
+            self.metrics.handle(key)
+            return
+        if key == 'metrics':
+            self.mode = 'metrics'
+            self.metrics.cols = self.screen_cols
+            self.metrics.refresh(utc_now())
+            return
         if self.opened:
             if key == 'up':
                 self._step(-1)
@@ -620,6 +645,9 @@ class Board:
     def lines(self, rows, cols):
         rows, cols = max(0, int(rows)), max(0, int(cols))
         self.screen_rows, self.screen_cols = rows, cols
+        if self.mode == 'metrics':
+            header, items, scroll, hint = self.metrics.view(rows, cols, self.config.project_id)
+            return paint(header, items, scroll, hint, rows, cols)
         snap = self.snapshot or self._closed('unread')
         state = snap.get('journal_state', 'unread')
         if state != 'ready':
@@ -953,7 +981,7 @@ class VisualClosed(BaseException):
     """Stop the viewer and let curses restore the terminal."""
 
 
-def run_visual(config, screen=None, *, refresh=REFRESH_SECONDS, page=PAGE):
+def run_visual(config, screen=None, *, refresh=REFRESH_SECONDS, page=PAGE, metrics_path=None):
     if not isinstance(refresh, (int, float)) or refresh < 1:
         refresh = REFRESH_SECONDS
     if screen is None:
@@ -967,10 +995,10 @@ def run_visual(config, screen=None, *, refresh=REFRESH_SECONDS, page=PAGE):
             print(f'visual: terminal interface is unavailable.{extra} Use status or history', file=sys.stderr)
             return 2
         return terminal_main(lambda window: _loop(
-            config, CursesScreen(window, load_curses()), refresh, page,
+            config, CursesScreen(window, load_curses()), refresh, page, metrics_path,
         ))
     try:
-        return _loop(config, screen, refresh, page)
+        return _loop(config, screen, refresh, page, metrics_path)
     except KeyboardInterrupt:
         return 0
 
@@ -998,8 +1026,8 @@ def terminal_main(func):
             signal.signal(sig, handler)
 
 
-def _loop(config, screen, refresh, page):
-    board = Board(config, page=page)
+def _loop(config, screen, refresh, page, metrics_path=None):
+    board = Board(config, page=page, metrics_path=metrics_path)
     try:
         board.refresh()
         # A key resets the wait, not the deadline. Held arrows cannot postpone a read forever.
