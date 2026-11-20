@@ -1,5 +1,6 @@
 """Metrics screen for Visual. It only reads the public metrics contract."""
 from datetime import datetime, timezone
+import re
 
 from ..model import parse_stamp
 from .storage import MetricsStorageError
@@ -14,7 +15,7 @@ HISTORY_PAGES = 40
 # A panned window stops at the default retention, so the chart cannot walk forever.
 SPAN_LIMIT = 366 * 86400
 HOST_ORDER = (
-    ('cpu.utilization', 'cpu'),
+    ('cpu.utilization', 'CPU total'),
     ('memory.used', 'memory used'),
     ('memory.available', 'memory available'),
     ('swap.used', 'swap'),
@@ -34,6 +35,8 @@ FAMILY_NAMES = {
     'disk.write_bytes_per_second': 'write',
     'disk.read_latency_seconds': 'read wait',
     'disk.write_latency_seconds': 'write wait',
+    'net.group.rx_bytes_per_second': 'RX',
+    'net.group.tx_bytes_per_second': 'TX',
     'net.rx_bytes_per_second': 'in',
     'net.tx_bytes_per_second': 'out',
     'net.rx_errors_per_second': 'in errors',
@@ -45,7 +48,23 @@ FAMILY_NAMES = {
     'smart.pending': 'pending',
     'smart.media_errors': 'media errors',
 }
+_SUMMARY_ORDER = {
+    'net-group:external': 0,
+    'net-group:docker': 1,
+}
+_REASON_NAMES = {
+    'no_sources': 'no sources configured or detected',
+    'overlapping_sources': 'overlapping sources',
+    'unverified_bridge': 'bridge type unavailable',
+    'permission_denied': 'permission denied',
+}
+_NUMERIC_NAME = re.compile(r'([0-9]+)')
 REASON_COLOR = {
+    'permission_denied': 'yellow',
+    'partial': 'yellow',
+    'unavailable': 'yellow',
+    'overlapping_sources': 'yellow',
+    'unverified_bridge': 'yellow',
     'unreadable': 'yellow',
     'source_error': 'yellow',
     'invalid_reading': 'yellow',
@@ -158,12 +177,13 @@ def group_rows(items):
     Free space and availability of the same volume share a row. The chart for
     that row follows free space when it exists.
     """
+    items = [item for item in items if item.get('reason') != 'excluded']
     by_key = {(item['metric'], item['target_id']): item for item in items}
     rows = []
     host = []
     cpu = by_key.get(('cpu.utilization', 'host'))
     if cpu is not None:
-        host.append(_series_row('cpu', cpu))
+        host.append(_series_row(HOST_NAMES['cpu.utilization'], cpu))
     memory = _memory_row(
         by_key.get(('memory.used', 'host')), by_key.get(('memory.available', 'host')))
     if memory is not None:
@@ -195,7 +215,7 @@ def group_rows(items):
         if not members:
             continue
         rows.append({'header': True, 'title': title})
-        members.sort(key=lambda item: ((item.get('display_path') or ''), item['metric']))
+        members.sort(key=_family_order)
         for item in members:
             short = FAMILY_NAMES.get(item['metric'], '')
             label = item.get('display_path') or item['target_id']
@@ -211,6 +231,19 @@ def group_rows(items):
         for item in other:
             rows.append(_series_row(item['metric'], item))
     return rows
+
+
+def _family_order(item):
+    metric = item['metric']
+    target = item['target_id'] or ''
+    name = item.get('display_path') or target
+    priority = _SUMMARY_ORDER.get(target, 0 if metric == 'temperature.max_celsius' else 2)
+    if metric.startswith(('disk.', 'net.', 'cpu.core.', 'temperature.', 'smart.')):
+        order = tuple(int(part) if index % 2 else part
+                      for index, part in enumerate(_NUMERIC_NAME.split(name)))
+    else:
+        order = (name,)
+    return priority, order, name, target, metric
 
 
 class MetricsScreen:
@@ -239,10 +272,12 @@ class MetricsScreen:
             self.rows = []
             self.history = []
             return
+        previous = self.rows[self.selected] if 0 <= self.selected < len(self.rows) else {}
+        selected_key = (previous.get('metric'), previous.get('target_id'))
         try:
-            from .reader import read_latest, read_series
+            from .reader import read_latest_details, read_series
             series = read_series(self.path)
-            latest = {(row['metric'], row['target_id']): row for row in read_latest(self.path)}
+            latest = {(row['metric'], row['target_id']): row for row in read_latest_details(self.path)}
         except (MetricsStorageError, OSError) as exc:
             self.state = 'unavailable'
             self.message = str(exc)
@@ -259,8 +294,10 @@ class MetricsScreen:
             self.history = []
             return
         self.state = 'ready'
-        if self.selected not in selectable:
-            self.selected = selectable[0]
+        self.selected = next(
+            (index for index in selectable
+             if (self.rows[index]['metric'], self.rows[index]['target_id']) == selected_key),
+            self.selected if self.selected in selectable else selectable[0])
         self._load_history()
 
     def handle(self, key):
@@ -442,8 +479,20 @@ class MetricsScreen:
 
 
 def _series_row(name, item):
-    text = value_text(item['value'], item['unit'], item['reason'])
-    color = REASON_COLOR.get(item['reason'], None) if item['value'] is None else _level_color(item['unit'], item['value'])
+    reason = item['reason']
+    text = value_text(item['value'], item['unit'], _REASON_NAMES.get(reason, reason))
+    color = REASON_COLOR.get(reason) if item['value'] is None else _level_color(item['unit'], item['value'])
+    if item['metric'] == 'smart.passed' and item['value'] is not None:
+        text, color = ('passed', 'green') if item['value'] == 1 else ('failed', 'red')
+    metadata = item.get('metadata') or {}
+    total = metadata.get('total')
+    if total:
+        available = metadata['available']
+        if metadata.get('sensor'):
+            text += f" · {metadata['sensor']}"
+        text += f' ({available}/{total} sources)'
+        if available < total:
+            color = 'yellow'
     return {
         'header': False, 'name': name, 'metric': item['metric'], 'target_id': item['target_id'],
         'unit': item['unit'], 'interval_seconds': item['interval_seconds'],
@@ -982,6 +1031,7 @@ def _item(series, latest):
         'interval_seconds': series.get('interval_seconds') or 5,
         'value': latest.get('value'),
         'reason': latest.get('reason'),
+        'metadata': latest.get('metadata'),
         'state': latest.get('state'),
         'observed_at': latest.get('observed_at'),
     }

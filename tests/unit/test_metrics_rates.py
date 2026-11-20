@@ -257,6 +257,185 @@ class RateTests(unittest.TestCase):
         self.assertEqual(seen[1], {'smart:/dev/sda|megaraid,0': 1.0})
         self.assertEqual(seen[2], {'smart:/dev/sda|megaraid,1': 0.0})
 
+    def test_smart_open_denial_other_open_failure_and_bad_health_differ(self):
+        def run(args):
+            if args[0] == '--scan':
+                return json.dumps({'devices': [{'name': '/dev/' + name} for name in ('a', 'b', 'c', 'd')]})
+            name = args[-1]
+            if name == '/dev/c':
+                return json.dumps({'smartctl': {'exit_status': 8}, 'smart_status': {'passed': False}})
+            error = {'/dev/a': 'Permission denied', '/dev/b': 'No such device',
+                     '/dev/d': 'Operation not permitted'}[name]
+            return json.dumps({
+                'smartctl': {'exit_status': 2, 'messages': [
+                    {'string': f'Smartctl open device: {name} failed: {error}', 'severity': 'error'}]},
+                'smart_status': {'passed': True},
+            })
+
+        self.assertEqual(
+            [(point.target_id, point.value, point.reason) for point in collect_smart(run)],
+            [('smart:/dev/a', None, 'permission_denied'), ('smart:/dev/b', None, 'source_error'),
+             ('smart:/dev/c', 0.0, None), ('smart:/dev/d', None, 'permission_denied')])
+
+    def test_smart_autodetect_retries_only_single_generic_scsi_with_unsupported_health(self):
+        devices = [
+            ('/dev/fallback', 'scsi'), ('/dev/denied', 'scsi'), ('/dev/failed', 'scsi'),
+            ('/dev/shared', 'scsi'), ('/dev/shared', 'sat'), ('/dev/typed', 'ata'),
+            ('/dev/unchanged', 'scsi'), ('/dev/retry-denied', 'scsi'), ('/dev/unknown', 'scsi'),
+        ]
+        calls = []
+
+        def health(passed, count):
+            return {
+                'device': {'name': '/dev/fallback', 'type': 'sat'},
+                'smart_status': {'passed': passed},
+                'ata_smart_attributes': {'table': [{'id': 5, 'raw': {'value': count}}]},
+            }
+
+        def run(args):
+            if args[0] == '--scan':
+                return json.dumps({'devices': [{'name': name, 'type': kind} for name, kind in devices]})
+            kind, name = args[1], args[-1]
+            calls.append((name, kind))
+            if kind == 'auto':
+                if name == '/dev/retry-denied':
+                    from watch_dog.metrics.extended import _SmartOpenDenied
+                    raise _SmartOpenDenied
+                return json.dumps(health(True, 2) if name == '/dev/fallback' else {})
+            unsupported = {'smartctl': {'exit_status': 4}, 'smart_support': {'available': False}}
+            if name == '/dev/denied':
+                unsupported['smartctl'] = {'exit_status': 2, 'messages': [
+                    {'string': f'Smartctl open device: {name} failed: Operation not permitted'}]}
+            elif name == '/dev/failed':
+                unsupported.update(health(False, 4))
+            elif name in ('/dev/unchanged', '/dev/retry-denied'):
+                unsupported['ata_smart_attributes'] = health(True, 7)['ata_smart_attributes']
+            elif name == '/dev/unknown':
+                unsupported.pop('smart_support')
+            return json.dumps(unsupported)
+
+        points = {(point.target_id, point.metric): (point.value, point.reason) for point in collect_smart(run)}
+        self.assertEqual(points['smart:/dev/fallback|scsi', 'smart.passed'], (1, None))
+        self.assertEqual(points['smart:/dev/fallback|scsi', 'smart.reallocated'], (2, None))
+        self.assertEqual(points['smart:/dev/denied|scsi', 'smart.passed'], (None, 'permission_denied'))
+        self.assertEqual(points['smart:/dev/failed|scsi', 'smart.passed'], (0, None))
+        self.assertEqual(points['smart:/dev/unchanged|scsi', 'smart.passed'], (None, 'source_error'))
+        self.assertEqual(points['smart:/dev/unchanged|scsi', 'smart.reallocated'], (7, None))
+        self.assertEqual(points['smart:/dev/retry-denied|scsi', 'smart.passed'], (None, 'permission_denied'))
+        self.assertEqual(points['smart:/dev/retry-denied|scsi', 'smart.reallocated'], (7, None))
+        self.assertEqual([name for name, kind in calls if kind == 'auto'],
+                         ['/dev/fallback', '/dev/unchanged', '/dev/retry-denied'])
+
+    def test_linux_census_filters_confirmed_loop_and_veth_and_respects_overrides(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from watch_dog.metrics.extended import ExtendedSources
+
+        disks = [('odd', _disk(10, 0, 0, 0, 0, 0)),
+                 ('loop23', _disk(10, 0, 0, 0, 0, 0))]
+        nics = [(name, dict(rx_bytes=0, tx_bytes=0, rx_errors=0, tx_errors=0))
+                for name in ('peer0', 'veth-looking', 'br0', 'bond0', 'vlan10')]
+        cfg = SimpleNamespace(
+            disk_include=None, network_include=None, network_external=None, network_docker=None)
+        sources = ExtendedSources()
+        with patch('watch_dog.metrics.extended._disk_devices', return_value=disks), \
+                patch('watch_dog.metrics.extended._network_devices', return_value=nics), \
+                patch.object(__import__('sys'), 'platform', 'linux'), \
+                patch.object(Path, 'is_dir', lambda path: path.as_posix().endswith('/odd/loop')), \
+                patch('subprocess.run', return_value=SimpleNamespace(returncode=0, stdout=json.dumps([
+                    {'ifname': 'peer0', 'linkinfo': {'info_kind': 'veth'}},
+                    {'ifname': 'br0', 'linkinfo': {'info_kind': 'bridge'}},
+                    {'ifname': 'bond0', 'linkinfo': {'info_kind': 'bond'}},
+                    {'ifname': 'vlan10', 'linkinfo': {'info_kind': 'vlan'}},
+                ]))):
+            sources.read('disk', cfg, 0)
+            self.assertEqual(
+                {point.target_id for point in sources.read('disk', cfg, 5) if point.value is not None},
+                {'disk:loop23'})
+            sources.read('network', cfg, 0)
+            self.assertEqual(
+                {point.target_id for point in sources.read('network', cfg, 5)
+                 if point.value is not None and point.target_id.startswith('nic:')},
+                {'nic:veth-looking', 'nic:br0', 'nic:bond0', 'nic:vlan10'})
+            cfg.network_include = ('peer0',)
+            self.assertFalse(any(point.target_id == 'nic:peer0' and point.value is not None
+                                 for point in sources.read('network', cfg, 10)))
+            self.assertIn('nic:peer0', {point.target_id for point in sources.read('network', cfg, 15)})
+            cfg.disk_include = ('odd',)
+            sources.read('disk', cfg, 10)
+            self.assertEqual(
+                {point.target_id for point in sources.read('disk', cfg, 15) if point.value is not None},
+                {'disk:odd'})
+            cfg.disk_include = ()
+            self.assertFalse(sources.read('disk', cfg, 20))
+            cfg.disk_include = ('odd',)
+            self.assertFalse(sources.read('disk', cfg, 25))
+
+    def test_network_summary_uses_one_slot_and_rejects_a_bridge_and_its_member(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from watch_dog.metrics.extended import ExtendedSources
+
+        cfg = SimpleNamespace(network_include=None, network_external=('eth0', 'eth1'),
+                              network_docker=('br0', 'port0'))
+        sources = ExtendedSources()
+
+        def counters(rx, tx):
+            return dict(rx_bytes=rx, tx_bytes=tx, rx_errors=0, tx_errors=0)
+
+        def summary():
+            return {point.target_id + '/' + point.metric: point for point in
+                    sources.read('network', cfg, now) if point.target_id.startswith('net-group:')}
+
+        links = [
+            {'ifname': 'eth0'}, {'ifname': 'eth1'},
+            {'ifname': 'br0', 'linkinfo': {'info_kind': 'bridge'}},
+            {'ifname': 'port0', 'master': 'br0'},
+        ]
+        baseline = [('eth0', counters(0, 0)), ('eth1', counters(0, 0)),
+                    ('br0', counters(0, 0)), ('port0', counters(0, 0))]
+        complete = [('eth0', counters(30, 50)), ('eth1', counters(20, 100)),
+                    ('br0', counters(30, 50)), ('port0', counters(30, 50))]
+        partial = [('eth0', counters(80, 150))]
+        with patch.object(__import__('sys'), 'platform', 'linux'), \
+                patch('watch_dog.metrics.extended._network_devices', side_effect=(baseline, complete, partial)), \
+                patch('subprocess.run', return_value=SimpleNamespace(returncode=0, stdout=json.dumps(links))):
+            now = 0
+            summary()
+            now = 5
+            points = summary()
+            rx = points['net-group:external/net.group.rx_bytes_per_second']
+            self.assertEqual((rx.value, rx.metadata), (10.0, {'available': 2, 'total': 2}))
+            tx = points['net-group:external/net.group.tx_bytes_per_second']
+            self.assertEqual(tx.value, 30.0)
+            docker = points['net-group:docker/net.group.rx_bytes_per_second']
+            self.assertIsNone(docker.value)
+            self.assertEqual(docker.reason, 'overlapping_sources')
+            now = 10
+            rx = summary()['net-group:external/net.group.rx_bytes_per_second']
+            self.assertIsNone(rx.value)
+            self.assertEqual((rx.reason, rx.metadata), ('partial', {'available': 1, 'total': 2}))
+
+    def test_auto_external_counts_a_physical_link_without_counters(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from watch_dog.metrics.extended import ExtendedSources
+
+        cfg = SimpleNamespace(network_include=None, network_external=None, network_docker=None)
+        sources = ExtendedSources()
+        counters = dict(rx_bytes=20, tx_bytes=10, rx_errors=0, tx_errors=0)
+        links = {'eth0': {}, 'eth1': {}}
+
+        with patch.object(__import__('sys'), 'platform', 'linux'), \
+                patch('watch_dog.metrics.extended._network_devices', return_value=[('eth0', counters)]), \
+                patch('watch_dog.metrics.extended._linux_links', return_value=links), \
+                patch.object(Path, 'exists', lambda path: path.name == 'device'):
+            sources.read('network', cfg, 0)
+            rx, = [point for point in sources.read('network', cfg, 5)
+                   if point.target_id == 'net-group:external' and '.rx_' in point.metric]
+            self.assertEqual((rx.value, rx.reason, rx.metadata),
+                             (None, 'partial', {'available': 1, 'total': 2}))
+
     def test_missing_smartctl_is_a_source_error(self):
         def run(_args):
             raise FileNotFoundError('smartctl')
@@ -317,7 +496,7 @@ class RateTests(unittest.TestCase):
         def nic(rx):
             return SimpleNamespace(bytes_recv=rx, bytes_sent=0, errin=0, errout=0)
 
-        config = SimpleNamespace(network_include=None)
+        config = SimpleNamespace(disk_include=None, network_include=None, network_external=None, network_docker=None)
         sources = ExtendedSources()
         with patch.object(psutil, 'disk_io_counters', disk_io_counters), \
                 patch.object(psutil, 'net_io_counters', net_io_counters):
@@ -334,16 +513,20 @@ class RateTests(unittest.TestCase):
             disks['sda'] = disk(1100)
             self.assertEqual(sources.read('disk', config, 25)[0].value, 20)
 
+            def nic_points(at):
+                return tuple(point for point in sources.read('network', config, at)
+                             if point.target_id == 'nic:eth0')
+
             nics['eth0'] = nic(500)
-            self.assertEqual(sources.read('network', config, 0), ())
+            self.assertEqual(nic_points(0), ())
             nics['eth0'] = nic(1000)
-            self.assertEqual(sources.read('network', config, 5)[0].value, 100)
+            self.assertEqual(nic_points(5)[0].value, 100)
             nics.clear()
-            self.assertEqual(sources.read('network', config, 10), ())
+            self.assertEqual(nic_points(10), ())
             nics['eth0'] = nic(100)
-            self.assertEqual(sources.read('network', config, 15), ())
+            self.assertEqual(nic_points(15), ())
             nics['eth0'] = nic(150)
-            self.assertEqual(sources.read('network', config, 20)[0].value, 10)
+            self.assertEqual(nic_points(20)[0].value, 10)
         self.assertIn(('disk', True, False), calls)
         self.assertIn(('net', True, False), calls)
 

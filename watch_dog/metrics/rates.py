@@ -109,10 +109,10 @@ def disk_observations(book, devices, at):
     present = []
     for name, counters in devices:
         target = f'disk:{name}'
-        present.append(target)
         values = _counter_map(counters, DISK_KEYS)
         if values is None:
             continue
+        present.append(target)
         pair = book.advance(target, at, values)
         if pair is None:
             continue
@@ -150,12 +150,14 @@ def network_observations(book, interfaces, at, include):
     by_name = {}
     for name, counters in interfaces:
         by_name.setdefault(name, counters)
-    for name in _selected_names(list(by_name), include):
+    present = []
+    for name in _selected_names(by_name, include):
         target = f'nic:{name}'
         counters = by_name[name]
         values = _counter_map(counters, NET_KEYS)
         if values is None:
             continue
+        present.append(target)
         pair = book.advance(target, at, values)
         if pair is None:
             continue
@@ -163,7 +165,7 @@ def network_observations(book, interfaces, at, include):
         points.extend(
             Observation(_NET_METRICS[key], delta[key] / elapsed, None, target, name)
             for key in NET_KEYS)
-    book.drop_absent('nic:', [f'nic:{name}' for name in by_name])
+    book.drop_absent('nic:', present)
     return tuple(points)
 
 
@@ -176,7 +178,7 @@ def core_observations(book, samples):
         for index, value in enumerate(percents))
 
 
-def temperature_observations(chips):
+def temperature_observations(chips, *, include_missing=False):
     if not chips:
         return ()
     points = []
@@ -192,6 +194,8 @@ def temperature_observations(chips):
             target = f'temp:{chip}:{suffix}'
             display = f'{chip} {suffix}'.strip()
             if current is None:
+                if include_missing:
+                    points.append(Observation('temperature.celsius', None, 'missing', target, display))
                 continue
             if number is None:
                 points.append(Observation('temperature.celsius', None, 'invalid_reading', target, display))
@@ -251,7 +255,7 @@ def smart_points(payload, fallback_name, target_id=None, display=None):
         media_errors = _finite(nvme.get('media_errors'))
         if health is None:
             warning = _finite(nvme.get('critical_warning'))
-            if warning is not None:
+            if warning is not None and 0 <= warning <= 255 and warning.is_integer():
                 points.append(Observation('smart.passed', 1.0 if warning == 0 else 0.0, None, target, label))
     if reallocated is not None and reallocated >= 0:
         points.append(Observation('smart.reallocated', reallocated, None, target, label))
@@ -296,7 +300,7 @@ def _selected_names(names, include):
         key = name.casefold()
         if key in seen:
             continue
-        if wanted is None and _loopback(name):
+        if wanted is None and is_loopback(name):
             continue
         if wanted is not None and key not in wanted:
             continue
@@ -305,7 +309,7 @@ def _selected_names(names, include):
     return chosen
 
 
-def _loopback(name):
+def is_loopback(name):
     folded = name.casefold()
     return folded in {'lo', 'lo0'} or folded.startswith('loopback')
 

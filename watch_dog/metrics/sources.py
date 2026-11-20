@@ -13,6 +13,7 @@ class Observation:
     target_id: str = 'host'
     display_path: str = 'host'
     mount_points: tuple[str, ...] = ()
+    metadata: dict | None = None
 
 
 @dataclass(frozen=True)

@@ -75,6 +75,150 @@ enabled = false
                     MetricsStore(self.config(text))
                 self.assertFalse(Path(str(self.root / name) + '.lock').exists())
 
+    def test_old_database_keeps_excluded_windows_and_reactivated_target(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from watch_dog.metrics.extended import ExtendedSources
+        from watch_dog.metrics.reader import read_latest
+        from watch_dog.metrics.runner import _poll_extended
+        from watch_dog.metrics.screen import MetricsScreen
+
+        path = self.root / 'metrics.sqlite3'
+        legacy = self.open('[storage]\npath="metrics.sqlite3"\n')
+        metric = 'disk.read_bytes_per_second'
+        legacy.commit_poll('disk', 10, 5, 10, (Observation(metric, 2, None, 'disk:disk0', 'disk0'),))
+        # Recreate the latest table as it was before summaries had metadata.
+        if 'details' in [row['name'] for row in legacy.conn.execute('PRAGMA table_info(latest)')]:
+            legacy.conn.execute('DROP VIEW IF EXISTS metrics_latest_details_v1')
+            legacy.conn.execute('ALTER TABLE latest DROP COLUMN details')
+        legacy.conn.execute(
+            "DELETE FROM series WHERE metric='temperature.max_celsius' OR metric GLOB 'net.group.*'")
+        legacy.conn.commit()
+        legacy.close()
+        opts = '[storage]\npath="metrics.sqlite3"\n[disk]\ninclude = {}\n'
+        config = self.config(opts.format('[]'))
+        log = SimpleNamespace(line=lambda text: None)
+        raw = [('disk0', dict(read_bytes=10, write_bytes=0, read_time=0, write_time=0,
+                              read_count=0, write_count=0))]
+        with patch('watch_dog.metrics.extended._disk_devices', return_value=raw):
+            with MetricsStore(config) as store:
+                _poll_extended(store, config.group('disk'), ExtendedSources(), config, 15, log)
+            latest, = [row for row in read_latest(path) if row['metric'] == metric]
+            self.assertEqual((latest['value'], latest['reason']), (None, 'excluded'))
+            screen = MetricsScreen(path)
+            screen.refresh()
+            self.assertFalse(any(row.get('target_id') == 'disk:disk0' for row in screen.rows))
+            self.assertEqual([row['max'] for row in read_history(path, metric, 'disk:disk0')], [2])
+            config = self.config(opts.format('["disk0"]'))
+            with MetricsStore(config) as store:
+                sources = ExtendedSources()
+                _poll_extended(store, config.group('disk'), sources, config, 20, log)
+                latest, = [row for row in read_latest(path) if row['metric'] == metric]
+                self.assertEqual((latest['value'], latest['reason']), (None, 'unavailable'))
+                raw[0][1]['read_bytes'] = 30
+                _poll_extended(store, config.group('disk'), sources, config, 25, log)
+            self.assertEqual([row['max'] for row in read_history(path, metric, 'disk:disk0')], [2, 4])
+            disabled = self.config('[storage]\npath="metrics.sqlite3"\n[disk]\nenabled=false\n')
+            with MetricsStore(disabled):
+                latest, = [row for row in read_latest(path) if row['metric'] == metric]
+                self.assertEqual((latest['value'], latest['reason']), (None, 'excluded'))
+            with MetricsStore(config) as store:
+                _poll_extended(store, config.group('disk'), ExtendedSources(), config, 30, log)
+                latest, = [row for row in read_latest(path) if row['metric'] == metric]
+                self.assertEqual((latest['value'], latest['reason']), (None, 'unavailable'))
+
+    def test_absent_loopback_becomes_excluded_after_removal_from_include(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from watch_dog.metrics.extended import ExtendedSources
+        from watch_dog.metrics.reader import read_latest
+        from watch_dog.metrics.runner import _poll_extended
+
+        opts = '[storage]\npath="metrics.sqlite3"\n[network]\n'
+        metric = 'net.rx_bytes_per_second'
+        target = 'nic:lo'
+        first = self.config(opts + 'include=["lo"]\n')
+        with MetricsStore(first) as store:
+            store.commit_poll('network', 10, 5, 10, (Observation(metric, 10, None, target, 'lo'),))
+        config = self.config(opts)
+        with MetricsStore(config) as store, patch('watch_dog.metrics.extended._network_devices', return_value=[]):
+            log = SimpleNamespace(line=lambda text: None)
+            _poll_extended(store, config.group('network'), ExtendedSources(), config, 15, log)
+            row, = [row for row in read_latest(config.storage.path) if row['target_id'] == target]
+            self.assertEqual(row['reason'], 'excluded')
+            self.assertEqual(read_history(config.storage.path, metric, target)[0]['max'], 10)
+
+    def test_temperature_max_uses_current_valid_sensors_and_keeps_coverage(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from watch_dog.metrics.extended import ExtendedSources
+        from watch_dog.metrics.reader import read_latest_details
+        from watch_dog.metrics.runner import _poll_extended
+
+        readings = [{'chip': [{'label': 'A', 'current': 90}, {'label': 'B', 'current': 25}]},
+                    {'chip': [{'label': 'B', 'current': 30}]}]
+        with self.open() as store, patch('watch_dog.metrics.extended._temperatures', side_effect=readings):
+            config = store.config
+            sources = ExtendedSources()
+            log = SimpleNamespace(line=lambda text: None)
+            for slot in (30, 60):
+                _poll_extended(store, config.group('temperature'), sources, config, slot, log)
+            path = config.storage.path
+            latest, = [row for row in read_latest_details(path) if row['metric'] == 'temperature.max_celsius']
+            self.assertEqual(latest['value'], 30)
+            self.assertEqual(latest['metadata'],
+                             {'available': 1, 'total': 2, 'sensor': 'chip B', 'sensor_id': 'temp:chip:B'})
+            self.assertEqual([row['max'] for row in read_history(path, 'temperature.max_celsius', 'host')], [90, 30])
+
+    def test_smart_scan_reconciles_old_health_and_optional_diagnostics(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from watch_dog.metrics.extended import ExtendedSources
+        from watch_dog.metrics.reader import read_latest
+        from watch_dog.metrics.runner import _Job, _start_smart
+
+        replies = iter((
+            json.dumps({'devices': [{'name': '/dev/a'}, {'name': '/dev/b'}]}),
+            json.dumps({'smart_status': {'passed': True}, 'ata_smart_attributes': {
+                'table': [{'id': 5, 'raw': {'value': 1}}]}}),
+            json.dumps({'smart_status': {'passed': True}}),
+            json.dumps({'devices': [{'name': '/dev/a'}]}),
+            json.dumps({'smart_status': {'passed': False}}),
+            FileNotFoundError('smartctl'),
+        ))
+
+        def reply(_args):
+            item = next(replies)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with self.open() as store, patch('watch_dog.metrics.extended._smartctl', side_effect=reply):
+            path = store.config.storage.path
+            sources = ExtendedSources()
+            log = SimpleNamespace(line=lambda text: None)
+
+            def poll(slot):
+                job = _Job()
+                self.assertTrue(_start_smart(job, store, store.config, slot, slot, sources, log))
+                job.join(2)
+                return {(row['target_id'], row['metric']): (row['value'], row['reason'])
+                        for row in read_latest(path)}
+
+            health = 'smart.passed'
+            realloc = 'smart.reallocated'
+            self.assertEqual(poll(3600)['smart:/dev/a', health], (1, None))
+            second = poll(7200)
+            self.assertEqual(second['smart:/dev/b', health], (None, 'missing'))
+            self.assertEqual(second['smart:/dev/a', health], (0, None))
+            self.assertEqual(second['smart:/dev/a', realloc], (None, 'unavailable'))
+            third = poll(10800)
+            self.assertEqual(third['smart:/dev/a', health], (None, 'source_error'))
+            self.assertEqual(third['smart:/dev/a', realloc], (None, 'source_error'))
+            self.assertEqual(third['smart:/dev/b', health], (None, 'source_error'))
+            self.assertEqual([row['max'] for row in read_history(path, health, 'smart:/dev/a')], [1, 0])
+
     def test_second_writer_is_rejected(self):
         first = self.open()
         with self.assertRaises(MetricsStorageError):

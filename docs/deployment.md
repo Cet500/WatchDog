@@ -67,6 +67,16 @@ uv run --locked --extra metrics python -m watch_dog.metrics run --config example
 
 Автозапуск на Linux — отдельный unit [watch-dog-metrics.service.example](../deploy/watch-dog-metrics.service.example). Его копируют и правят пути. На Windows предусмотрен ручной запуск. На LabHost `watch-dog-metrics.service` включён отдельно от `watch-dog.service` и работает от пользователя `watchdog`. Конфиг, пакеты и база находятся в `/home/user/WatchDog/metrics`. Для просмотра есть команда `ssh -t lab-host watchdog-metrics-visual`.
 
+Для границы сводок на LabHost после проверки принадлежности мостов Docker задайте в действующей секции `[network]`:
+
+```toml
+[network]
+external = ["eth0"]
+docker = ["br-example1", "br-example2"]
+```
+
+При пересоздании Docker-сети имя моста может смениться. Linux использует `ip -json -details link show` из iproute2 для распознавания veth и связи интерфейсов. При отсутствии данных о типе неизвестный интерфейс остаётся в детальных рядах. `disk.include` и `network.include` при необходимости задают точные списки детальных источников. Имена из сетевых сводок должны входить в `network.include`, если этот список задан.
+
 Чтение для графиков: [metrics reader v1](contracts/metrics-reader-v1.md). Экран в Visual: `python -m watch_dog visual --config watch-dog.toml --metrics data/watch-dog-metrics.sqlite3`, затем клавиша `m`. Без `--metrics` список проверок работает как раньше, а экран метрик сообщает, что база не задана. Срок хранения на существующей базе менять можно. Период ряда и ширины ступеней, если окна этого ряда уже есть, менять нельзя: старый файл оставляют для чтения и начинают новый.
 
 ### Живой просмотр локального компьютера

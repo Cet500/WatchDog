@@ -128,30 +128,64 @@ def _poll_extended(store, group, extended, config, wall, log):
     slot = slot_to_sample(wall, group.interval_seconds, store.cursor(group.name))
     if slot is None:
         return
+    counter_reader = getattr(extended, 'read_counters', None) if group.name in ('disk', 'network') else None
+    targets = {} if counter_reader is not None else None
+    census_ok = True
     try:
-        observations = tuple(extended.read(group.name, config, wall))
+        if counter_reader is None:
+            observations = tuple(extended.read(group.name, config, wall))
+        else:
+            poll = counter_reader(group.name, config, wall)
+            observations, targets = poll.observations, poll.targets
     except Exception:
-        observations = tuple(
-            Observation(metric, None, 'source_error') for metric in SERIES_BY_GROUP[group.name])
+        census_ok = False
+        observations = _extended_errors(group.name)
         log.line(f'watch-dog-metrics: {group.name} sample failed')
     try:
-        store.commit_poll(group.name, slot, group.interval_seconds, int(wall), observations)
+        store.commit_poll(
+            group.name, slot, group.interval_seconds, int(wall), observations,
+            census_ok=census_ok, counter_targets=targets)
     except MetricsStorageError:
         log.line(f'watch-dog-metrics: {group.name} sample was not stored')
+
+
+def _extended_errors(group):
+    if group == 'network':
+        return tuple(
+            Observation(metric, None, 'source_error', f'net-group:{target}', label)
+            for target, label in (('external', 'External'), ('docker', 'Docker'))
+            for metric in SERIES_BY_GROUP[group] if metric.startswith('net.group.'))
+    if group == 'temperature':
+        return ()
+    return tuple(Observation(metric, None, 'source_error') for metric in SERIES_BY_GROUP[group])
 
 
 def _start_smart(job, store, config, slot, wall, extended, log):
     interval = config.group('smart').interval_seconds
 
     def work():
+        targets = None
+        census_ok = True
         try:
-            observations = tuple(extended.read('smart', config, wall))
+            reader = getattr(extended, 'read_smart', None)
+            if reader is None:
+                observations = tuple(extended.read('smart', config, wall))
+            else:
+                poll = reader()
+                observations = poll.observations
+                census_ok = poll.targets is not None
+                targets = poll.targets or frozenset()
         except Exception:
-            observations = tuple(
-                Observation(metric, None, 'source_error') for metric in SERIES_BY_GROUP['smart'])
+            observations = (Observation('smart.passed', None, 'source_error', 'host', 'smartctl'),)
+            targets, census_ok = frozenset(), False
             log.line('watch-dog-metrics: smart sample failed')
+        denied = sum(point.metric == 'smart.passed' and point.reason == 'permission_denied'
+                     for point in observations)
+        if denied:
+            log.line(f'watch-dog-metrics: smart permission_denied on {denied} device(s)')
         try:
-            store.commit_poll('smart', slot, interval, int(wall), observations)
+            store.commit_poll('smart', slot, interval, int(wall), observations,
+                              census_ok=census_ok, smart_targets=targets)
         except MetricsStorageError:
             log.line('watch-dog-metrics: smart sample was not stored')
 

@@ -98,6 +98,11 @@ class MetricsConfigTests(unittest.TestCase):
         network = load_metrics_config(self.write('[network]\ninclude=["lo", "eth0", "Eth0"]\n'))
         self.assertEqual(network.network_include, ('lo', 'eth0'))
         self.assertEqual(load_metrics_config(self.write('[network]\ninclude=[]\n')).network_include, ())
+        selection = load_metrics_config(self.write(
+            '[disk]\ninclude=["sda"]\n[network]\nexternal=["eth0"]\ndocker=[]\n'))
+        self.assertEqual(selection.disk_include, ('sda',))
+        self.assertEqual(selection.network_external, ('eth0',))
+        self.assertEqual(selection.network_docker, ())
         for token in ('data', 'C:relative', '//server/share', '\\\\server\\share', '/../etc'):
             with self.subTest(token=token):
                 with self.assertRaises(MetricsConfigError):

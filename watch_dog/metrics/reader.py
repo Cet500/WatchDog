@@ -1,4 +1,5 @@
 """Read-only queries over the metrics views. The views are the public contract."""
+import json
 import sqlite3
 
 from ..storage import connect_database
@@ -12,6 +13,22 @@ def read_series(path):
 
 def read_latest(path):
     return _rows(path, 'SELECT * FROM metrics_latest_v1 ORDER BY metric, target_id')
+
+
+def read_latest_details(path):
+    """Latest values with optional metadata. Old readers and databases still work."""
+    conn = _open(path)
+    try:
+        view = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='view' AND name='metrics_latest_details_v1'").fetchone()
+        source = 'metrics_latest_details_v1' if view else 'metrics_latest_v1'
+        rows = [dict(row) for row in conn.execute(f'SELECT * FROM {source} ORDER BY metric, target_id')]
+    finally:
+        conn.close()
+    for row in rows:
+        encoded = row.get('metadata')
+        row['metadata'] = json.loads(encoded) if encoded is not None else None
+    return rows
 
 
 # Same predicate as the SQL example in the reader contract. An empty or reversed

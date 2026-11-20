@@ -7,8 +7,9 @@ from ..journal import JournalError
 from ..lock import WriterLock
 from ..storage import connect_database
 from .config import PRODUCT_ID, SCHEMA_VERSION, SERIES_BY_GROUP, UNITS, Stage, effective_stages
+from .rates import is_loopback
 from .retention import BATCH_PARENTS, deletable
-from .sources import KnownVolume
+from .sources import KnownVolume, Observation
 
 
 class MetricsStorageError(RuntimeError):
@@ -39,6 +40,7 @@ _SCHEMA = (
         value REAL,
         reason TEXT,
         display_path TEXT,
+        details TEXT,
         PRIMARY KEY(metric, target_id))''',
     '''CREATE TABLE cursors(
         group_name TEXT PRIMARY KEY,
@@ -51,6 +53,7 @@ _SCHEMA = (
     'CREATE INDEX windows_by_start ON windows(bucket_start)',
 )
 _VIEWS = (
+    'DROP VIEW IF EXISTS metrics_latest_details_v1',
     'DROP VIEW IF EXISTS metrics_series_v1',
     'DROP VIEW IF EXISTS metrics_latest_v1',
     'DROP VIEW IF EXISTS metrics_history_v1',
@@ -67,6 +70,10 @@ _VIEWS = (
                     WHEN l.reason IS NOT NULL THEN 'unavailable'
                     ELSE 'unknown' END AS state
         FROM latest l JOIN series s ON s.metric = l.metric''',
+    '''CREATE VIEW metrics_latest_details_v1 AS
+        SELECT p.*, l.details AS metadata
+        FROM metrics_latest_v1 AS p
+        JOIN latest AS l USING(metric, target_id)''',
     '''CREATE VIEW metrics_history_v1 AS
         SELECT metric, target_id, bucket_start,
                bucket_start + bucket_seconds AS bucket_end, bucket_seconds,
@@ -124,12 +131,18 @@ class MetricsStore:
     def __exit__(self, *args):
         self.close()
 
-    def commit_poll(self, group, slot, interval, observed_at, observations, *, census_ok=True):
+    def commit_poll(self, group, slot, interval, observed_at, observations, *,
+                    census_ok=True, counter_targets=None, smart_targets=None):
         def work():
             if interval <= 0 or slot % interval != 0:
                 raise MetricsStorageError('slot is not aligned to the collection period')
-            for observation in observations:
+            points = self._temperature_poll(observations, census_ok) if group == 'temperature' else observations
+            for observation in points:
                 self._observe(observation, slot, interval, observed_at)
+            if counter_targets is not None:
+                self._reconcile_counters(group, observations, counter_targets, census_ok, observed_at)
+            if smart_targets is not None:
+                self._reconcile_smart(observations, smart_targets, census_ok, observed_at)
             failed = (not census_ok) or any(item.reason == 'enumeration_failed' for item in observations)
             if group == 'volumes' and not failed:
                 self._remember_mounts(observations)
@@ -214,14 +227,20 @@ class MetricsStore:
         elif kind != 'metrics':
             raise MetricsStorageError(_KIND_MESSAGES[kind])
         self.conn.execute('PRAGMA journal_mode=WAL')
-        self._tx(lambda: [self.conn.execute(statement) for statement in _VIEWS])
         self._tx(self._ensure_extras)
+        self._tx(lambda: [self.conn.execute(statement) for statement in _VIEWS])
         self._sync_config()
 
     def _sync_config(self):
         def work():
             for group in self.config.groups:
                 if not group.enabled:
+                    if group.name in ('disk', 'network'):
+                        metrics = SERIES_BY_GROUP[group.name]
+                        binds = ','.join('?' for _ in metrics)
+                        self.conn.execute(
+                            f"UPDATE latest SET value=NULL, reason='excluded', details=NULL "
+                            f"WHERE metric IN ({binds}) AND reason IS NOT 'excluded'", metrics)
                     continue
                 profile = effective_stages(group.interval_seconds, self.config.storage.stages)
                 encoded = json.dumps([[stage.start_age_seconds, stage.bucket_seconds] for stage in profile])
@@ -249,6 +268,83 @@ class MetricsStore:
                    ON CONFLICT(key) DO UPDATE SET value=excluded.value''',
                 (str(self.config.storage.retention_seconds),))
         self._tx(work)
+
+    def _temperature_poll(self, observations, census_ok):
+        points = {point.target_id: point for point in observations if point.metric == 'temperature.celsius'}
+        absent_reason = 'missing' if census_ok else 'source_error'
+        rows = self.conn.execute(
+            "SELECT target_id, display_path FROM latest WHERE metric='temperature.celsius'")
+        for row in rows:
+            target = row['target_id']
+            points.setdefault(target, Observation(
+                'temperature.celsius', None, absent_reason, target, row['display_path']))
+        valid = [point for point in points.values() if point.value is not None]
+        winner = min(valid, key=lambda point: (-point.value, point.target_id), default=None)
+        metadata = {'available': len(valid), 'total': len(points)}
+        value = None
+        reason = 'source_error' if not census_ok else 'unavailable' if points else 'no_sources'
+        if winner is not None:
+            metadata.update(sensor=winner.display_path, sensor_id=winner.target_id)
+            value, reason = winner.value, None
+        summary = Observation(
+            'temperature.max_celsius', value, reason, 'host', 'Maximum temperature', metadata=metadata)
+        return (*points.values(), summary)
+
+    def _reconcile_counters(self, group, observations, targets, census_ok, observed_at):
+        if group == 'disk':
+            prefix, include = 'disk:', self.config.disk_include
+        else:
+            prefix, include = 'nic:', self.config.network_include
+        wanted = None if include is None else {name.casefold() for name in include}
+        observed = {(point.metric, point.target_id) for point in observations}
+        rows = self.conn.execute(
+            """SELECT metric, target_id, reason, display_path, details FROM latest
+               WHERE target_id GLOB ?""", (prefix + '*',)).fetchall()
+        for row in rows:
+            target = row['target_id']
+            if (row['metric'], target) in observed:
+                continue
+            name = target.removeprefix(prefix)
+            if wanted is not None:
+                excluded = name.casefold() not in wanted
+            else:
+                excluded = (targets.get(name) is False
+                            or (group == 'network' and is_loopback(name))
+                            or (name not in targets and row['reason'] == 'excluded' and row['details'] is not None))
+            metadata = None
+            if excluded:
+                reason = 'excluded'
+                if wanted is None:
+                    metadata = {'selection': 'automatic'}
+            elif not census_ok:
+                reason = 'source_error'
+            elif name in targets:
+                reason = 'unavailable'
+            else:
+                reason = 'missing'
+            self._upsert_latest(
+                Observation(row['metric'], None, reason, target, row['display_path'], metadata=metadata),
+                observed_at)
+
+    def _reconcile_smart(self, observations, targets, census_ok, observed_at):
+        observed = {(point.metric, point.target_id) for point in observations}
+        health = {point.target_id: point.reason for point in observations if point.metric == 'smart.passed'}
+        rows = self.conn.execute(
+            "SELECT metric, target_id, display_path FROM latest WHERE metric GLOB 'smart.*'").fetchall()
+        for row in rows:
+            metric, target = row['metric'], row['target_id']
+            if (metric, target) in observed:
+                continue
+            if not census_ok:
+                reason = 'source_error'
+            elif target == 'host':
+                reason = 'excluded'
+            elif target not in targets:
+                reason = 'missing'
+            else:
+                reason = health.get(target) or 'unavailable'
+            self._upsert_latest(
+                Observation(metric, None, reason, target, row['display_path']), observed_at)
 
     def _observe(self, observation, slot, interval, observed_at):
         series = self.conn.execute(
@@ -303,15 +399,19 @@ class MetricsStore:
         if current is not None and current['observed_at'] is not None and observed_at < current['observed_at']:
             return
         self.conn.execute(
-            '''INSERT INTO latest(metric, target_id, observed_at, value, reason, display_path)
-               VALUES(?, ?, ?, ?, ?, ?)
+            '''INSERT INTO latest(metric, target_id, observed_at, value, reason, display_path, details)
+               VALUES(?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(metric, target_id) DO UPDATE SET
                  observed_at=excluded.observed_at, value=excluded.value,
-                 reason=excluded.reason, display_path=excluded.display_path''',
+                 reason=excluded.reason, display_path=excluded.display_path, details=excluded.details''',
             (observation.metric, observation.target_id, observed_at, observation.value,
-             observation.reason, observation.display_path))
+             observation.reason, observation.display_path,
+             json.dumps(observation.metadata, ensure_ascii=False) if observation.metadata is not None else None))
 
     def _ensure_extras(self):
+        columns = {row['name'] for row in self.conn.execute('PRAGMA table_info(latest)')}
+        if 'details' not in columns:
+            self.conn.execute('ALTER TABLE latest ADD COLUMN details TEXT')
         self.conn.execute(
             '''CREATE TABLE IF NOT EXISTS volume_mounts(
                    target_id TEXT NOT NULL,

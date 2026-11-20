@@ -31,9 +31,10 @@ SERIES_BY_GROUP = {
     'network': (
         'net.rx_bytes_per_second', 'net.tx_bytes_per_second',
         'net.rx_errors_per_second', 'net.tx_errors_per_second',
+        'net.group.rx_bytes_per_second', 'net.group.tx_bytes_per_second',
     ),
     'cores': ('cpu.core.utilization',),
-    'temperature': ('temperature.celsius',),
+    'temperature': ('temperature.celsius', 'temperature.max_celsius'),
     'smart': ('smart.passed', 'smart.reallocated', 'smart.pending', 'smart.media_errors'),
 }
 UNITS = {
@@ -55,6 +56,9 @@ UNITS = {
     'net.tx_errors_per_second': 'per_second',
     'cpu.core.utilization': 'percent',
     'temperature.celsius': 'celsius',
+    'temperature.max_celsius': 'celsius',
+    'net.group.rx_bytes_per_second': 'bytes_per_second',
+    'net.group.tx_bytes_per_second': 'bytes_per_second',
     'smart.passed': 'count',
     'smart.reallocated': 'count',
     'smart.pending': 'count',
@@ -76,7 +80,8 @@ DEFAULT_STAGE_PAIRS = (
 )
 _GROUP_FIELDS = {'enabled', 'interval_seconds'}
 _VOLUME_FIELDS = _GROUP_FIELDS | {'include'}
-_NETWORK_FIELDS = _GROUP_FIELDS | {'include'}
+_DISK_FIELDS = _GROUP_FIELDS | {'include'}
+_NETWORK_FIELDS = _GROUP_FIELDS | {'include', 'external', 'docker'}
 _STORAGE_FIELDS = {'path', 'retention_seconds', 'stages'}
 _STAGE_FIELDS = {'start_age_seconds', 'bucket_seconds'}
 _DRIVE = re.compile(r'^([A-Za-z]):(?:[\\/]+(.*))?$')
@@ -109,6 +114,9 @@ class MetricsConfig:
     groups: tuple[GroupSpec, ...]
     volume_include: tuple[str, ...] | None
     network_include: tuple[str, ...] | None
+    disk_include: tuple[str, ...] | None = None
+    network_external: tuple[str, ...] | None = None
+    network_docker: tuple[str, ...] | None = None
 
     def group(self, name):
         for item in self.groups:
@@ -172,6 +180,8 @@ def load_metrics_config(path):
         raw = data.get(name, {})
         if name == 'volumes':
             allowed = _VOLUME_FIELDS
+        elif name == 'disk':
+            allowed = _DISK_FIELDS
         elif name == 'network':
             allowed = _NETWORK_FIELDS
         else:
@@ -184,8 +194,13 @@ def load_metrics_config(path):
         interval = collection_period(raw.get('interval_seconds', DEFAULT_INTERVALS[name]), f'{name}.interval_seconds')
         groups.append(GroupSpec(name, enabled, interval))
     include = _include(data.get('volumes', {}).get('include', None))
-    network = _names(data.get('network', {}).get('include', None), 'network.include')
-    return MetricsConfig(path, storage, tuple(groups), include, network)
+    network = data.get('network', {})
+    disk = _names(data.get('disk', {}).get('include'), 'disk.include')
+    return MetricsConfig(
+        path, storage, tuple(groups), include,
+        _names(network.get('include'), 'network.include'), disk,
+        _names(network.get('external'), 'network.external'),
+        _names(network.get('docker'), 'network.docker'))
 
 
 def _storage(raw, config_path):

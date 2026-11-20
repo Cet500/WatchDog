@@ -116,7 +116,7 @@ class PlotTests(unittest.TestCase):
             sample('volume.available', 'fs:data', '/srv/demo-data', 'count', None, 'unreadable'),
         ])
         titles = [row['title'] if row['header'] else row['name'] for row in rows]
-        self.assertEqual(titles, ['host', 'cpu', 'memory', 'volumes', '/', '/srv/demo-data'])
+        self.assertEqual(titles, ['host', 'CPU total', 'memory', 'volumes', '/', '/srv/demo-data'])
         memory = rows[2]
         self.assertIn('used', memory['value_text'])
         self.assertIn('free', memory['value_text'])
@@ -142,7 +142,7 @@ class PlotTests(unittest.TestCase):
         ])
         titles = [row['title'] if row['header'] else row['name'] for row in rows]
         self.assertEqual(titles, [
-            'host', 'cpu', 'swap in',
+            'host', 'CPU total', 'swap in',
             'disks', 'sda read',
             'network', 'eth0 in',
             'cores', 'cpu0',
@@ -151,6 +151,37 @@ class PlotTests(unittest.TestCase):
         ])
         self.assertEqual(rows[4]['value_text'], '2 KB/s')
         self.assertEqual(rows[10]['value_text'], '42°C')
+
+    def test_summary_order_and_natural_names_leave_excluded_devices_out(self):
+        points = [
+            sample('disk.read_bytes_per_second', 'disk:sda10', 'sda10', 'bytes_per_second', 10),
+            sample('disk.read_bytes_per_second', 'disk:sda2', 'sda2', 'bytes_per_second', 2),
+            sample('disk.read_bytes_per_second', 'disk:loop0', 'loop0', 'bytes_per_second', None, 'excluded'),
+            sample('net.rx_bytes_per_second', 'nic:eth0', 'eth0', 'bytes_per_second', None, 'missing'),
+            {**sample('net.group.rx_bytes_per_second', 'net-group:external', 'External', 'bytes_per_second',
+                      None, 'partial'), 'metadata': {'available': 1, 'total': 2}},
+            sample('cpu.core.utilization', 'cpu:10', 'cpu10', 'percent', 10),
+            sample('cpu.core.utilization', 'cpu:2', 'cpu2', 'percent', 2),
+            sample('temperature.celsius', 'temp:chip:Core 10', 'chip Core 10', 'celsius', 40),
+            sample('temperature.celsius', 'temp:chip:Core 2', 'chip Core 2', 'celsius', 50),
+            {**sample('temperature.max_celsius', 'host', 'Maximum temperature', 'celsius', 50),
+             'metadata': {'available': 2, 'total': 3, 'sensor': 'chip Core 2'}},
+        ]
+        rows = {row['name']: row['value_text'] for row in group_rows(points) if not row['header']}
+        self.assertEqual(list(rows), [
+            'sda2 read', 'sda10 read', 'External RX', 'eth0 in', 'cpu2', 'cpu10',
+            'Maximum temperature', 'chip Core 2', 'chip Core 10'])
+        self.assertIn('1/2', rows['External RX'])
+        self.assertIn('2/3', rows['Maximum temperature'])
+        self.assertIn('chip Core 2', rows['Maximum temperature'])
+        self.assertEqual(rows['eth0 in'], 'missing')
+        health = group_rows([
+            sample('smart.passed', 'smart:/dev/a', '/dev/a', 'count', None, 'permission_denied'),
+            sample('smart.passed', 'smart:/dev/b', '/dev/b', 'count', 0),
+            sample('smart.passed', 'smart:/dev/c', '/dev/c', 'count', 1),
+        ])
+        self.assertEqual([(row['value_text'], row['value_color']) for row in health[1:]],
+                         [('permission denied', 'yellow'), ('failed', 'red'), ('passed', 'green')])
 
     def test_nvme_media_errors_are_not_labeled_reallocated(self):
         rows = group_rows([
