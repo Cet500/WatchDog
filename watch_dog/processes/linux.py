@@ -1,0 +1,113 @@
+"""Linux cgroup helpers and systemd service generations.
+
+A running generation is ActiveState active or reloading plus InvocationID.
+That id separates two activations in the same second. ActiveEnterTimestamp
+alone has one-second resolution and is not the generation. A stopped unit is
+confirmed down. Active without an id, or output that is not a service record,
+is an unavailable lookup and does not close a run.
+"""
+from datetime import datetime, timezone
+import subprocess
+
+
+def unit_from_cgroup(text):
+    unit = None
+    for line in (text or '').splitlines():
+        payload = line.split(':', 2)[-1]
+        for part in payload.split('/'):
+            if part.endswith('.service'):
+                unit = part
+    return unit
+
+
+_DOWN_STATES = frozenset({'inactive', 'failed', 'dead'})
+_RUNNING_STATES = frozenset({'active', 'reloading'})
+
+
+def parse_service_show(text):
+    """Return ('running', invocation_id), ('down', None), or ('invalid', None)."""
+    fields = {}
+    for line in (text or '').splitlines():
+        if '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        fields[key.strip()] = value.strip()
+    state = fields.get('ActiveState')
+    if not state:
+        return 'invalid', None
+    if state in _DOWN_STATES:
+        return 'down', None
+    if state in _RUNNING_STATES and _invocation_id(fields.get('InvocationID', '')):
+        return 'running', _invocation_id(fields.get('InvocationID', ''))
+    return 'invalid', None
+
+
+def _invocation_id(value):
+    token = (value or '').strip()
+    compact = token.replace('-', '')
+    if len(compact) != 32 or any(character not in '0123456789abcdefABCDEF' for character in compact):
+        return None
+    if compact.strip('0') == '':
+        return None
+    return token.lower()
+
+
+def parse_active_enter(text):
+    """Parse an ActiveEnterTimestamp value under LC_ALL=C and TZ=UTC."""
+    raw = (text or '').strip()
+    if not raw or raw.lower() in {'n/a', '0'}:
+        return None
+    parts = raw.split()
+    if len(parts) < 4 or parts[-1] != 'UTC':
+        return None
+    try:
+        parsed = datetime.strptime(' '.join(parts[1:3]), '%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        return None
+    return int(parsed.replace(tzinfo=timezone.utc).timestamp() * 1_000_000)
+
+
+class SystemctlServices:
+    def lookup(self, units, timeout):
+        from .sources import ServiceReport
+        starts = {}
+        invalid = False
+        per_call = max(timeout, 1)
+        for unit in units:
+            try:
+                completed = subprocess.run(
+                    ['systemctl', 'show', unit, '-p', 'ActiveState', '-p', 'InvocationID',
+                     '-p', 'ActiveEnterTimestamp'],
+                    capture_output=True, text=True, timeout=per_call, check=False,
+                    env=_utc_env())
+            except (OSError, subprocess.TimeoutExpired):
+                return ServiceReport('unavailable', {}, 'service_lookup_failed')
+            if completed.returncode != 0 and not completed.stdout.strip():
+                return ServiceReport('unavailable', {}, 'service_lookup_failed')
+            kind, token = parse_service_show(completed.stdout)
+            if kind == 'invalid':
+                invalid = True
+                continue
+            if kind == 'down':
+                starts[unit] = None
+            else:
+                starts[unit] = (token, parse_active_enter(_field(completed.stdout, 'ActiveEnterTimestamp')))
+        if invalid:
+            state = 'partial' if starts else 'unavailable'
+            return ServiceReport(state, starts, 'service_lookup_invalid')
+        return ServiceReport('ok', starts, None)
+
+
+def _field(text, name):
+    for line in (text or '').splitlines():
+        if line.startswith(name + '='):
+            return line.split('=', 1)[1].strip()
+    return ''
+
+
+def _utc_env():
+    import os
+    env = os.environ.copy()
+    env['LC_ALL'] = 'C'
+    env['TZ'] = 'UTC'
+    return env

@@ -12,7 +12,7 @@ _NET_METRICS = {
     'rx_errors': 'net.rx_errors_per_second',
     'tx_errors': 'net.tx_errors_per_second',
 }
-_GUEST_FIELDS = frozenset({'guest', 'guest_nice'})
+_NON_BUSY_FIELDS = frozenset({'guest', 'guest_nice', 'idle', 'iowait'})
 
 
 class RateBook:
@@ -99,9 +99,9 @@ def split_cpu_time(times):
     if isinstance(times, (tuple, list)) and not hasattr(times, '_fields'):
         return float(times[0]), float(times[1])
     fields = times._asdict() if hasattr(times, '_asdict') else dict(times)
+    busy = sum(float(value or 0) for key, value in fields.items() if key not in _NON_BUSY_FIELDS)
     idle = float(fields.get('idle') or 0) + float(fields.get('iowait') or 0)
-    total = sum(float(value or 0) for key, value in fields.items() if key not in _GUEST_FIELDS)
-    return total - idle, total
+    return busy, busy + idle
 
 
 def disk_observations(book, devices, at):

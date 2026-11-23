@@ -122,6 +122,19 @@ class RateTests(unittest.TestCase):
         })
         self.assertEqual((busy, total), (15, 100))
 
+    def test_idle_core_rounding_does_not_drop_the_snapshot(self):
+        idle_core = {
+            'user': 519.84, 'nice': 0, 'system': 547.24, 'idle': 3776.87,
+            'iowait': 234.99, 'irq': 0, 'softirq': 120.36, 'steal': 0,
+            'guest': 0, 'guest_nice': 0,
+        }
+        book = CoreBook()
+        self.assertEqual(core_observations(book, [split_cpu_time(idle_core), (10, 50)]), ())
+
+        idle_core['idle'] = 3780.98
+        points = core_observations(book, [split_cpu_time(idle_core), (12, 55)])
+        self.assertEqual([point.value for point in points], [0.0, 40.0])
+
     def test_iowait_is_not_counted_as_core_busy(self):
         def sample(user, idle, iowait):
             return {

@@ -1,0 +1,35 @@
+# Separate database from the service journal and the metrics database.
+# Paths are relative to this file. Docker is included unless enabled is false.
+# An enabled rule needs systemd_unit on Linux and an absolute executable on Windows.
+# The nginx rule is the same mechanism and stays off until the host should watch it.
+
+project_id = "example"
+host_id = "localhost"
+
+[storage]
+path = "data/watch-dog-processes.sqlite3"
+snapshot_retention_seconds = 2592000
+event_retention_seconds = 7776000
+sample_retention_seconds = 7776000
+
+[tracked]
+enabled = true
+interval_seconds = 60
+timeout_seconds = 20
+
+[census]
+enabled = true
+interval_seconds = 600
+timeout_seconds = 30
+
+[docker]
+enabled = true
+interval_seconds = 30
+timeout_seconds = 10
+max_inflight = 4
+
+[[rules]]
+id = "nginx"
+enabled = false
+systemd_unit = "nginx.service"
+executable = "/usr/sbin/nginx"

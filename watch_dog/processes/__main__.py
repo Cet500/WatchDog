@@ -1,0 +1,73 @@
+import argparse
+import signal
+import sqlite3
+import sys
+import threading
+from pathlib import Path
+
+from .config import ProcessesConfigError, default_processes_config_path, load_processes_config
+from .docker import EngineClient
+from .runner import SystemClock, run_processes
+from .sources import PsutilHost, require_psutil
+from .storage import ProcessesStorageError, ProcessesStore
+
+
+class _DockerAdapter:
+    def __init__(self, client):
+        self.client = client
+
+    def collect(self, timeout, max_inflight):
+        from .docker import collect_docker
+        return collect_docker(self.client, timeout, max_inflight)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='watch-dog-processes', description='Process and container collector')
+    commands = parser.add_subparsers(dest='command', required=True)
+    run = commands.add_parser('run')
+    run.add_argument('--config', type=Path)
+    args = parser.parse_args(argv)
+    try:
+        path = args.config if args.config is not None else default_processes_config_path()
+        config = load_processes_config(path)
+        require_psutil(config)
+        services = _services(config)
+        stop = threading.Event()
+
+        def request_stop(signum, _frame):
+            stop.set()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, request_stop)
+            except (ValueError, OSError):
+                pass
+        with ProcessesStore(config) as store:
+            run_processes(
+                config, stop, host=PsutilHost(), services=services,
+                docker=_DockerAdapter(EngineClient(timeout=config.docker.timeout_seconds)),
+                clock=SystemClock(), store=store)
+        return 0
+    except ProcessesConfigError as exc:
+        print(f'configuration/input error: {exc}', file=sys.stderr)
+        return 2
+    except (ProcessesStorageError, sqlite3.Error, OSError):
+        print('storage error: processes database unavailable or another writer is active', file=sys.stderr)
+        return 3
+
+
+def _services(config):
+    if config.platform == 'linux':
+        from .linux import SystemctlServices
+        return SystemctlServices()
+
+    class _NoServices:
+        def lookup(self, units, timeout):
+            from .sources import ServiceReport
+            return ServiceReport('ok', {}, None)
+
+    return _NoServices()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

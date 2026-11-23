@@ -1,0 +1,35 @@
+# Example unit for the process and container collector. It is not installed by this repository.
+# Copy and edit paths before enabling. Do not point it at the service-check journal or the
+# metrics database, and do not replace watch-dog.service or watch-dog-metrics.service.
+# The metrics extra supplies psutil, which this collector needs.
+
+[Unit]
+Description=WatchDog process and container collector
+After=local-fs.target
+
+[Service]
+Type=exec
+User=watchdog
+Group=watchdog
+WorkingDirectory=/opt/watch-dog
+ExecStart=/opt/watch-dog/.venv/bin/python -m watch_dog.processes run --config /etc/watch-dog/watch-dog-processes.toml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+KillMode=control-group
+UMask=0027
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/watch-dog
+NoNewPrivileges=yes
+
+# Dense layout, the one chosen for LabHost. Not enabled here:
+# User=user
+# Group=user
+# WorkingDirectory=/home/user/WatchDog
+# ExecStart=/home/user/WatchDog/.venv/bin/python -m watch_dog.processes run --config /home/user/WatchDog/watch-dog-processes.toml
+# ProtectHome=no
+# ReadWritePaths=/home/user/WatchDog/data
+
+[Install]
+WantedBy=multi-user.target
