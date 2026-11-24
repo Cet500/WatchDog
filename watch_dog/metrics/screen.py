@@ -6,7 +6,7 @@ from ..model import parse_stamp
 from .storage import MetricsStorageError
 
 
-HINT_METRICS = 'left right pan  + - scale  Esc back  q quit'
+HINT_METRICS = 'up down  left right  + - scale  Esc  q'
 LABEL_WIDTH = 8
 NAME_WIDTH = 28
 HISTORY_PAGE = 10000
@@ -71,6 +71,35 @@ REASON_COLOR = {
     'enumeration_failed': 'yellow',
     'missing': 'red',
 }
+
+
+def _empty_chart(width, height, message):
+    """The usual chart frame, with the reason in the middle instead of bars."""
+    from ..visual import Painted
+    width, height = int(width), int(height)
+    if height < 2:
+        return []
+    gutter = LABEL_WIDTH
+    plot_width = width - gutter - 1
+    if plot_width < 4:
+        return []
+    note = (message or 'no history').strip() or 'no history'
+    if len(note) > plot_width:
+        note = note[:max(0, plot_width - 1)] + '…'
+    mid = height // 2
+    lines = []
+    for index in range(height):
+        if index == mid:
+            spare = plot_width - len(note)
+            left = spare // 2
+            body = f'{" " * left}{note}{" " * (spare - left)}'
+            text = f'{" " * gutter}|{body}'
+            start = gutter + 1 + left
+            lines.append(Painted(text, ((start, start + len(note), 'gray'),)))
+        else:
+            lines.append(f'{" " * gutter}|{" " * plot_width}')
+    lines.append(' ' * (gutter + 1))
+    return lines
 
 
 def column_chart(windows, width, height, unit='percent', scale=None, now=None, column_seconds=None):
@@ -369,7 +398,10 @@ class MetricsScreen:
 
     def _chart(self, row, height):
         if self.now is None or (not self.history and not self.elsewhere):
-            return [], 'no history'
+            note = row.get('value_text') or ''
+            if not note or note == '-' or any(char.isdigit() for char in note):
+                note = 'no history'
+            return _empty_chart(self.cols, height, note), 'no history'
         _start, end, column = self._viewport(row)
         chart, caption = column_chart(
             self.history, self.cols, height, row['unit'] or '', row.get('scale'), end, column)

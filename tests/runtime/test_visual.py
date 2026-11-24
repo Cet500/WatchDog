@@ -25,9 +25,10 @@ class VisualEntrypointTests(unittest.TestCase):
                 'password_env="VISUAL_TEST_SECRET"\n',
                 encoding='utf-8')
             outputs = []
+            processes = install / 'data' / 'processes.sqlite3'
             for entry in entries:
                 result = subprocess.run(
-                    [sys.executable, *entry, 'visual', '--config', str(config)],
+                    [sys.executable, *entry, 'visual', '--config', str(config), '--processes', str(processes)],
                     cwd=elsewhere, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
                 outputs.append(result)
                 self.assertEqual(result.returncode, 2, result.stderr)
@@ -38,6 +39,7 @@ class VisualEntrypointTests(unittest.TestCase):
                 self.assertNotIn('\x1b', result.stderr)
             self.assertEqual(outputs[0].stderr, outputs[1].stderr)
             self.assertFalse((install / 'data' / 'watch-dog.sqlite3').exists())
+            self.assertFalse(processes.exists())
             self.assertFalse((install / 'logs').exists())
             status = subprocess.run(
                 [sys.executable, '-m', 'watch_dog', 'status', '--config', str(config), '--json'],

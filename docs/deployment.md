@@ -112,7 +112,7 @@ uv run --locked --extra metrics python -m watch_dog.processes run --config examp
 
 На Linux правило указывает `systemd_unit`. На Windows — абсолютный `executable`. Одно и то же правило может содержать оба поля; для текущей ОС используется её поле. Пример правила Nginx выключен. Движок Docker добавляется сам, когда на хосте однозначно видна служба `docker.service` или один процесс `dockerd` / `dockerd.exe` / `com.docker.service`.
 
-Чтение: [processes reader v1](contracts/processes-reader-v1.md). Экран Visual для этой базы в эту поставку не входит.
+Чтение: [processes reader v1](contracts/processes-reader-v1.md). Экран в Visual: `python -m watch_dog visual --config watch-dog.toml --processes data/watch-dog-processes.sqlite3`, затем клавиша `p`. Без `--processes` список проверок работает как раньше, а экран процессов сообщает, что база не задана. `Esc` закрывает карточку объекта и возвращает к проверкам. Клавиша `m` по-прежнему открывает метрики.
 
 Автозапуск на Linux — отдельный unit [watch-dog-processes.service.example](../deploy/watch-dog-processes.service.example). Его копируют и правят пути. Он не подменяет `watch-dog.service` и `watch-dog-metrics.service`. На Windows предусмотрен ручной запуск.
 

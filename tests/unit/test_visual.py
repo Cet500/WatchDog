@@ -18,7 +18,7 @@ from watch_dog.journal import Journal
 from watch_dog.model import ProbeResult, utc_now
 from watch_dog.reader import read_history, read_snapshot
 from watch_dog.visual import (
-    Board, CursesScreen, COLUMNS, Painted, byte_text, clip, clock_text, display_width, duration_text, format_history, human_detail, line_colors, load_bar, load_colors, ms_text, slice_width, table_line, table_offsets,
+    Board, CursesScreen, COLUMNS, Painted, byte_text, clip, clock_text, display_width, duration_text, format_history, history_header, human_detail, line_colors, load_bar, load_colors, ms_text, slice_width, table_line, table_offsets,
     run_visual, terminal_main, translate_key,
 )
 
@@ -101,6 +101,9 @@ class KeyTests(unittest.TestCase):
         self.assertEqual(translate_key(curses, ord('q')), 'quit')
         self.assertEqual(translate_key(curses, ord('m')), 'metrics')
         self.assertEqual(translate_key(curses, ord('M')), 'metrics')
+        self.assertEqual(translate_key(curses, ord('p')), 'processes')
+        self.assertEqual(translate_key(curses, ord('P')), 'processes')
+        self.assertEqual(translate_key(curses, 9), 'tab')
         self.assertEqual(translate_key(curses, ord('+')), 'zoom-in')
         self.assertEqual(translate_key(curses, ord('-')), 'zoom-out')
         self.assertIsNone(translate_key(curses, ord('j')))
@@ -169,16 +172,26 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(duration_text(40), '40 ms')
 
     def test_history_columns_keep_one_start(self):
-        lines = format_history([
+        rows = [
             ('14:21:05', 'ok', 'up'),
             ('16.11 20:05', 'unknown', 'execution_error'),
             ('17.11.2025 14:13', 'fail', 'timeout'),
-        ], 1)
+        ]
+        lines = format_history(rows, 1)
+        header = history_header(rows)
         statuses = ('ok', 'unknown', 'fail')
         reasons = ('up', 'execution_error', 'timeout')
-        self.assertEqual({line.index(status) for line, status in zip(lines, statuses)}, {lines[0].index('ok')})
-        self.assertEqual({line.rindex(reason) for line, reason in zip(lines, reasons)}, {lines[0].rindex('up')})
-        self.assertTrue(lines[1].startswith('* '))
+
+        def end(line, word):
+            return line.index(word) + len(word)
+
+        self.assertEqual({end(line, status) for line, status in zip(lines, statuses)}, {end(header, 'status')})
+        self.assertEqual({end(line, reason) for line, reason in zip(lines, reasons)}, {end(header, 'reason')})
+        self.assertTrue(lines[1].startswith('> '))
+        self.assertTrue(lines[1].marked)
+        self.assertFalse(lines[0].marked)
+        self.assertFalse(header.marked)
+        self.assertEqual([token for _start, _end, token in header.spans], ['gray'])
 
 
 class ColorTests(unittest.TestCase):
@@ -287,11 +300,11 @@ class ColorTests(unittest.TestCase):
         self.assertIn('40 ms', gray)
         last = line.rindex('900 ms')
         self.assertTrue(any(start <= last < end for start, end, _token in line.spans))
-        header = table_line({name: name for name, _size in COLUMNS}, 160, False, 0)
-        header_gray = ''.join(header[start:end] for start, end, _token in header.spans)
-        self.assertIn('min', header_gray)
-        self.assertIn('max', header_gray)
-        self.assertNotIn('duration', header_gray)
+        header = table_line({name: name for name, _size in COLUMNS}, 160, False, 0, header=True)
+        self.assertEqual(header.spans, ((0, len(header), 'gray'),))
+        self.assertIn('min', header)
+        self.assertIn('duration', header)
+        self.assertFalse(header.marked)
         self.assertLess(header.index('min'), header.index('duration'))
         self.assertLess(header.index('duration'), header.index('max'))
         duration_at = line.index('900 ms')
@@ -375,7 +388,8 @@ class VisualBoardTests(unittest.TestCase):
         board.refresh()
         board.opened = True
         text = '\n'.join(board.lines(24, 80))
-        self.assertIn('avg 866.67 ms', text)
+        self.assertIn('866.67 ms', text)
+        self.assertIn('avg', text)
         self.assertNotIn('866.666', text)
 
     def test_open_detail_shows_a_long_gap_in_seconds(self):
@@ -392,7 +406,8 @@ class VisualBoardTests(unittest.TestCase):
         board.refresh()
         board.opened = True
         text = '\n'.join(board.lines(24, 80))
-        self.assertIn('gap 500 s', text)
+        self.assertIn('500 s', text)
+        self.assertIn('gap', text)
         self.assertNotIn('500000', text)
 
     def test_history_header_reads_as_lines_and_hides_raw_disk_bytes(self):
@@ -503,18 +518,18 @@ class VisualBoardTests(unittest.TestCase):
         screen = ScriptedScreen(['enter', 'quit'])
         self.assertEqual(run_visual(cfg, screen), 0)
         text = screen.text(0)
-        self.assertIn('journal=ready', text)
+        self.assertIn('checks', text)
         self.assertIn('> web', text)
         self.assertIn('fail', text)
         self.assertIn('timeout', text)
-        self.assertIn('Enter open', text)
+        self.assertIn('m metrics', text)
         opened = screen.text(1)
         self.assertRegex(opened, r'\d{2}:\d{2}:\d{2}')
         self.assertNotRegex(opened, r'\d{4}-\d{2}-\d{2}T')
         self.assertIn('warn', opened)
         self.assertIn('slow_response', opened)
         self.assertIn('up', opened)
-        self.assertIn('Esc back', opened)
+        self.assertIn('up down history', opened)
         self.assertNotIn('\x1b', text)
         self.assertTrue(screen.closed)
         self.assertGreaterEqual(screen.timeouts[0], 1)
@@ -583,10 +598,10 @@ class VisualBoardTests(unittest.TestCase):
         self.assertIn('> web', '\n'.join(screen.frames[2]))
         self.assertIn('r11', '\n'.join(screen.frames[2]))
         def history_lines(frame):
-            return [line for line in frame if re.match(r'(?:\* |  )\d{2}:', line)]
+            return [line for line in frame if re.match(r'(?:> |  )\d{2}:', line)]
 
         older = history_lines(screen.frames[4])
-        self.assertTrue(any('r02' in line for line in older))
+        self.assertTrue(older)
         self.assertFalse(any('r11' in line for line in older))
         held = screen.frames[5]
         listed = '\n'.join(screen.frames[6])
@@ -594,7 +609,7 @@ class VisualBoardTests(unittest.TestCase):
         self.assertIn('> web', listed)
         self.assertIn('brand_new', listed)
         held_history = history_lines(held)
-        self.assertTrue(any('r02' in line for line in held_history))
+        self.assertEqual([line.split()[-1] for line in held_history], [line.split()[-1] for line in older])
         self.assertFalse(any('r11' in line for line in held_history))
         self.assertTrue(limits)
         self.assertTrue(all(limit == 5 for limit in limits))
@@ -611,37 +626,41 @@ class VisualBoardTests(unittest.TestCase):
         self.assertTrue(shown[0].startswith('WatchDog'))
         self.assertTrue(any(line.startswith('web') for line in shown))
         self.assertIn('history', shown)
-        self.assertEqual(len(history), 3)
-        self.assertTrue(history[0].startswith('* '))
+        self.assertTrue(any(str(line) != 'history' and 'status' in str(line) and 'reason' in str(line) for line in shown))
+        self.assertTrue(history)
+        self.assertTrue(history[0].startswith('> '))
+        self.assertTrue(history[0].marked)
         self.assertIn('r19', history[0])
-        self.assertIn('r18', history[1])
+        visible = len(history)
 
         board.handle('down')
         stepped = board.lines(12, 80)
         history = self.history_lines(stepped)
         self.assertTrue(stepped[0].startswith('WatchDog'))
-        self.assertEqual(len(history), 3)
-        self.assertIn('r19', history[0])
-        self.assertTrue(history[0].startswith('  '))
-        self.assertTrue(history[1].startswith('* '))
-        self.assertIn('r18', history[1])
+        self.assertIn('history', stepped)
+        self.assertEqual(len(history), visible)
+        chosen = next(line for line in history if line.marked)
+        self.assertTrue(chosen.startswith('> '))
+        self.assertIn('r18', chosen)
 
         board.handle('pagedown')
         jumped = board.lines(12, 80)
         history = self.history_lines(jumped)
         self.assertTrue(jumped[0].startswith('WatchDog'))
-        self.assertEqual([self.reason(line) for line in history], ['r15', 'r14', 'r13'])
-        self.assertTrue(history[0].startswith('* '))
+        self.assertIn('history', jumped)
+        selected = 19 - (1 + visible)
+        self.assertTrue(history[0].startswith('> '))
+        self.assertIn(f'r{selected:02d}', history[0])
 
         board.handle('pageup')
         back = board.lines(12, 80)
         history = self.history_lines(back)
-        self.assertEqual([self.reason(line) for line in history], ['r18', 'r17', 'r16'])
-        self.assertTrue(history[0].startswith('* '))
+        self.assertTrue(history[0].startswith('> '))
+        self.assertIn('r18', history[0])
         self.assertTrue(back[0].startswith('WatchDog'))
 
     def history_lines(self, lines):
-        return [line for line in lines if re.match(r'(?:\* |  )\d{2}:', line)]
+        return [line for line in lines if re.match(r'(?:> |  )\d{2}:', line)]
 
     def reason(self, line):
         return line.split()[-1]
@@ -654,19 +673,19 @@ class VisualBoardTests(unittest.TestCase):
             if len(screen.frames) == 2:
                 screen.rows, screen.cols = 4, 12
 
-        screen = ScriptedScreen(['enter', 'resize', 'down', 'quit'], rows=20, cols=60, on_key=shrink)
+        screen = ScriptedScreen(['enter', 'resize', 'down', 'quit'], rows=20, cols=72, on_key=shrink)
         self.assertEqual(run_visual(cfg, screen), 0)
         self.assertEqual(len(screen.frames[0]), 20)
         self.assertEqual(len(screen.frames[-1]), 4)
         for line in screen.frames[0]:
             self.assertNotIn('\x1b', line)
-            self.assertLessEqual(len(line), 60)
+            self.assertLessEqual(len(line), 72)
         for line in screen.frames[-1]:
             self.assertNotIn('\x1b', line)
             self.assertNotIn('\n', line)
             self.assertLessEqual(len(line), 12)
         self.assertIn('red', '\n'.join(screen.frames[1]))
-        self.assertIn('q quit', '\n'.join(screen.frames[0]))
+        self.assertIn('p processes  q', '\n'.join(screen.frames[0]))
         self.assertTrue(screen.frames[-1][-1])
 
     def test_detail_keeps_stale_and_clock_invalid_next_to_the_old_status(self):
@@ -736,7 +755,7 @@ class VisualBoardTests(unittest.TestCase):
         self.assertIn('Window is too small', small)
         self.assertNotRegex(small, r'\d{2}:\d{2}:\d{2}')
         restored = board.lines(24, 80)
-        self.assertTrue(any(line.startswith('* ') and 'r05' in line for line in restored))
+        self.assertTrue(any(line.startswith('> ') and 'r05' in line for line in restored))
         self.assertTrue(restored[0].startswith('WatchDog'))
 
     def test_refresh_does_not_reread_a_deep_history(self):

@@ -12,8 +12,8 @@ from .reader import read_history, read_snapshot
 
 PAGE = 40  # journal rows read at a time; the screen height is separate
 REFRESH_SECONDS = 2.0
-HINT_LIST = 'up down select  left right  Enter open  m metrics  q quit'
-HINT_DETAIL = 'arrows history    PgUp PgDn    Esc back    q quit'
+HINT_LIST = 'up down  left right  Enter  m metrics  p processes  q'
+HINT_DETAIL = 'up down history  Esc  q'
 # check fits the longer installed ids. duration/min/max fit "999.99 ms".
 # A narrow window scrolls this row; it does not drop columns.
 COLUMNS = (
@@ -233,11 +233,14 @@ def quiet_spans(body, pan, room, marker):
     return spans
 
 
-def table_line(values, width, selected, pan=0):
+def table_line(values, width, selected, pan=0, *, header=False):
     marker = '> ' if selected else '  '
     body = table_body(values)
     room = max(0, width - display_width(marker))
     text = marker + slice_width(body, pan, room)
+    if header:
+        # The column names are a header, the same gray line as the other tables.
+        return Painted(text, ((0, len(text), 'gray'),), False)
     # The selected list row keeps a dark gray bar. The marker stays.
     return Painted(text, quiet_spans(body, pan, room, marker), selected)
 
@@ -271,6 +274,10 @@ def translate_key(curses, key):
         return 'refresh'
     if key in (ord('m'), ord('M')):
         return 'metrics'
+    if key in (ord('p'), ord('P')):
+        return 'processes'
+    if key in (9, getattr(curses, 'KEY_TAB', -1)):
+        return 'tab'
     if key in (ord('+'), ord('=')):
         return 'zoom-in'
     if key == ord('-'):
@@ -300,14 +307,73 @@ def pad_width(text, width):
     return text + ' ' * gap
 
 
+def _gray(text):
+    return Painted(text, ((0, len(text), 'gray'),), False)
+
+
+def _history_widths(rows):
+    time_w = max((display_width(moment) for moment, _status, _reason in rows), default=0)
+    status_w = max(
+        [display_width('status'), *(display_width(status) for _moment, status, _reason in rows)],
+        default=0)
+    reason_w = max(
+        [display_width('reason'), *(display_width(reason) for _moment, _status, reason in rows)],
+        default=0)
+    return time_w, status_w, reason_w
+
+
+def history_header(rows):
+    """Gray column names. The clock has no name; status and reason are right-aligned."""
+    time_w, status_w, reason_w = _history_widths(rows)
+    head = ' ' * time_w + '  ' + f'{"status":>{status_w}}  {"reason":>{reason_w}}'
+    return _gray('  ' + head)
+
+
 def format_history(rows, selected):
-    time_width = max((display_width(moment) for moment, _status, _reason in rows), default=0)
-    status_width = max((display_width(status) for _moment, status, _reason in rows), default=0)
+    """One history table: a clock, then status and reason. The chosen row is marked."""
+    time_w, status_w, reason_w = _history_widths(rows)
     lines = []
     for index, (moment, status, reason) in enumerate(rows):
-        mark = '* ' if index == selected else '  '
-        lines.append(f'{mark}{pad_width(moment, time_width)}  {pad_width(status, status_width)}  {reason}')
+        mark = '> ' if index == selected else '  '
+        text = f'{mark}{pad_width(moment, time_w)}  {status:>{status_w}}  {reason:>{reason_w}}'
+        lines.append(Painted(text, (), index == selected))
     return lines
+
+
+def duration_lines(last):
+    """now/min/max for the check, with avg and gap when the journal has them.
+
+    The header is gray. now stays plain; the other numbers are quiet.
+    The probe count is its own line: it is not a duration.
+    """
+    count = last.get('samples_count')
+    if not isinstance(count, int) or count <= 0:
+        return []
+    cells = [('now', '-' if last.get('duration_ms') is None else duration_text(last['duration_ms']))]
+    minimum, maximum = last.get('duration_min_ms'), last.get('duration_max_ms')
+    if minimum is not None and maximum is not None:
+        cells.append(('min', duration_text(minimum)))
+        cells.append(('max', duration_text(maximum)))
+    if last.get('duration_avg_ms') is not None:
+        cells.append(('avg', duration_text(last['duration_avg_ms'])))
+    if last.get('max_gap_ms') is not None:
+        cells.append(('gap', duration_text(last['max_gap_ms'])))
+    label = 'duration'
+    widths = [max(len(name), display_width(value)) for name, value in cells]
+    row = f'  {label:<{len(label)}} '
+    header = ' ' * len(row)
+    spans = []
+    for index, ((name, value), width) in enumerate(zip(cells, widths)):
+        if index:
+            row += '  '
+            header += '  '
+        shown = f'{value:>{width}}'
+        if name != 'now':
+            spans.append((len(row), len(row) + len(shown), 'gray'))
+        row += shown
+        header += f'{name:>{width}}'
+    probe = f'{count} probe' if count == 1 else f'{count} probes'
+    return [_gray(header), Painted(row, tuple(spans), False), f'  {probe}']
 
 
 def byte_text(value):
@@ -556,11 +622,13 @@ def paint(header, items, scroll, hint, rows, cols):
 
 
 class Board:
-    def __init__(self, config, *, page=PAGE, metrics_path=None):
+    def __init__(self, config, *, page=PAGE, metrics_path=None, processes_path=None):
         self.config = config
         self.page = page if isinstance(page, int) and 1 <= page <= 10000 else PAGE
         from .metrics.screen import MetricsScreen
+        from .processes.screen import ProcessesScreen
         self.metrics = MetricsScreen(metrics_path)
+        self.processes = ProcessesScreen(processes_path)
         self.mode = 'checks'
         self.selected = config.checks[0].id if config.checks else None
         self.row = 0
@@ -603,6 +671,8 @@ class Board:
             if self.mode == 'metrics':
                 self.metrics.cols = self.screen_cols
                 self.metrics.refresh(moment)
+            elif self.mode == 'processes':
+                self.processes.refresh(moment)
 
     def handle(self, key):
         checks = [item['check_id'] for item in (self.snapshot or {}).get('checks', [])]
@@ -610,12 +680,27 @@ class Board:
             if key == 'back':
                 self.mode = 'checks'
                 return
+            if key == 'processes':
+                self._open_processes()
+                return
             self.metrics.handle(key)
             return
+        if self.mode == 'processes':
+            if key == 'back' and self.processes.close_detail():
+                return
+            if key == 'back':
+                self.mode = 'checks'
+                return
+            if key == 'metrics':
+                self._open_metrics()
+                return
+            self.processes.handle(key)
+            return
         if key == 'metrics':
-            self.mode = 'metrics'
-            self.metrics.cols = self.screen_cols
-            self.metrics.refresh(utc_now())
+            self._open_metrics()
+            return
+        if key == 'processes':
+            self._open_processes()
             return
         if self.opened:
             if key == 'up':
@@ -648,6 +733,9 @@ class Board:
         if self.mode == 'metrics':
             header, items, scroll, hint = self.metrics.view(rows, cols, self.config.project_id)
             return paint(header, items, scroll, hint, rows, cols)
+        if self.mode == 'processes':
+            header, items, scroll, hint = self.processes.view(rows, cols, self.config.project_id)
+            return paint(header, items, scroll, hint, rows, cols)
         snap = self.snapshot or self._closed('unread')
         state = snap.get('journal_state', 'unread')
         if state != 'ready':
@@ -656,6 +744,15 @@ class Board:
         if self.opened:
             return self._opened_lines(rows)
         return self._list_lines(rows, cols)
+
+    def _open_metrics(self):
+        self.mode = 'metrics'
+        self.metrics.cols = self.screen_cols
+        self.metrics.refresh(utc_now())
+
+    def _open_processes(self):
+        self.mode = 'processes'
+        self.processes.refresh(utc_now())
 
     def _values(self, item):
         last = item.get('last_result') or {}
@@ -690,7 +787,7 @@ class Board:
         visible = max(0, cols - 2)
         self.list_pan = min(self.list_pan, max(0, width - visible))
         names = {name: name for name, _size in COLUMNS}
-        header = [self._title(), '', table_line(names, cols, False, self.list_pan), '']
+        header = [self._title(), '', table_line(names, cols, False, self.list_pan, header=True), '']
         checks = (self.snapshot or {}).get('checks', [])
         items = []
         selected = 0
@@ -708,11 +805,17 @@ class Board:
         if visible <= 0:
             return paint([self._title(), '', 'Window is too small'], [], 0, HINT_DETAIL, rows, self.screen_cols)
         self._fill_history(visible)
+        pairs = self._history_pairs()
         if self.history_state != 'ready':
-            header.append(f'history {self.history_state}')
-        elif not self.intervals:
-            header.append('no history')
-        return paint(header, self._history_rows(), self.scroll, HINT_DETAIL, rows, self.screen_cols)
+            header[-1] = f'  {self.history_state}'
+            items = []
+        elif not pairs:
+            header[-1] = '  no history'
+            items = []
+        else:
+            header[-1] = history_header(pairs)
+            items = format_history(pairs, self.row)
+        return paint(header, items, self.scroll, HINT_DETAIL, rows, self.screen_cols)
 
     def _detail_header(self):
         lines = [self._title(), '']
@@ -726,12 +829,8 @@ class Board:
             detail = human_detail(last.get('detail'))
             if detail:
                 lines.append(detail)
-            interval = self._interval_line(last)
-            if interval:
-                lines.append(interval)
-        else:
-            lines.append('no history')
-        lines.extend(['', 'history', ''])
+            lines.extend(duration_lines(last))
+        lines.extend(['', _gray('history'), ''])
         return lines
 
     def _summary_line(self, selected, last, width):
@@ -759,32 +858,12 @@ class Board:
                 return line
         return fit_tail(name, freshness, width)
 
-    def _interval_line(self, last):
-        count = last.get('samples_count')
-        if not isinstance(count, int) or count <= 0:
-            return ''
-        parts = [f'{count} probe' if count == 1 else f'{count} probes']
-        minimum, maximum = last.get('duration_min_ms'), last.get('duration_max_ms')
-        average = last.get('duration_avg_ms')
-        if minimum is not None and maximum is not None and minimum != maximum:
-            parts.append(f'{duration_text(minimum)}–{duration_text(maximum)}')
-            if average is not None:
-                parts.append(f'avg {duration_text(average)}')
-        elif last.get('duration_ms') is not None:
-            parts.append(duration_text(last['duration_ms']))
-        elif average is not None:
-            parts.append(f'avg {duration_text(average)}')
-        if last.get('max_gap_ms') is not None:
-            parts.append(f'gap {duration_text(last["max_gap_ms"])}')
-        return ', '.join(parts)
-
-    def _history_rows(self):
+    def _history_pairs(self):
         when = self._now()
-        rows = [
+        return [
             (clock_text(interval.get('last_checked_at'), when), interval.get('status') or '', interval.get('reason_code') or '')
             for interval in self.intervals
         ]
-        return format_history(rows, self.row)
 
     def _fill_history(self, visible):
         self._restore()
@@ -948,7 +1027,7 @@ class Board:
 
     def _title(self):
         snap = self.snapshot or self._closed('unread')
-        return f"WatchDog  {snap.get('project_id', '')}    journal={snap.get('journal_state', 'unread')}"
+        return f"WatchDog  {snap.get('project_id', '')}    checks"
 
     def _now(self):
         generated = (self.snapshot or {}).get('generated_at')
@@ -981,7 +1060,7 @@ class VisualClosed(BaseException):
     """Stop the viewer and let curses restore the terminal."""
 
 
-def run_visual(config, screen=None, *, refresh=REFRESH_SECONDS, page=PAGE, metrics_path=None):
+def run_visual(config, screen=None, *, refresh=REFRESH_SECONDS, page=PAGE, metrics_path=None, processes_path=None):
     if not isinstance(refresh, (int, float)) or refresh < 1:
         refresh = REFRESH_SECONDS
     if screen is None:
@@ -995,10 +1074,10 @@ def run_visual(config, screen=None, *, refresh=REFRESH_SECONDS, page=PAGE, metri
             print(f'visual: terminal interface is unavailable.{extra} Use status or history', file=sys.stderr)
             return 2
         return terminal_main(lambda window: _loop(
-            config, CursesScreen(window, load_curses()), refresh, page, metrics_path,
+            config, CursesScreen(window, load_curses()), refresh, page, metrics_path, processes_path,
         ))
     try:
-        return _loop(config, screen, refresh, page, metrics_path)
+        return _loop(config, screen, refresh, page, metrics_path, processes_path)
     except KeyboardInterrupt:
         return 0
 
@@ -1026,8 +1105,8 @@ def terminal_main(func):
             signal.signal(sig, handler)
 
 
-def _loop(config, screen, refresh, page, metrics_path=None):
-    board = Board(config, page=page, metrics_path=metrics_path)
+def _loop(config, screen, refresh, page, metrics_path=None, processes_path=None):
+    board = Board(config, page=page, metrics_path=metrics_path, processes_path=processes_path)
     try:
         board.refresh()
         # A key resets the wait, not the deadline. Held arrows cannot postpone a read forever.

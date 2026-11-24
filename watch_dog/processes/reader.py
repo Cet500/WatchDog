@@ -3,7 +3,7 @@ import sqlite3
 
 from ..storage import connect_database
 from .config import PRODUCT_ID, SCHEMA_VERSION
-from .storage import ProcessesStorageError, _kind
+from .storage import ProcessesStorageError, _KIND_MESSAGES, _kind
 
 
 def read_latest(path, limit=1000):
@@ -58,7 +58,7 @@ def open_reader(path):
         raise ProcessesStorageError('cannot open processes database for reading') from exc
     if kind != 'processes':
         conn.close()
-        raise ProcessesStorageError('not a processes database')
+        raise ProcessesStorageError(_KIND_MESSAGES.get(kind, 'not a processes database'))
     meta = dict(conn.execute('SELECT key, value FROM metadata'))
     if meta.get('product_id') != PRODUCT_ID or meta.get('schema_version') != SCHEMA_VERSION:
         conn.close()

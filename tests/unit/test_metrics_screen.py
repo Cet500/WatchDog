@@ -320,6 +320,57 @@ class ScreenTests(unittest.TestCase):
         self.assertIn('source_error', shown)
         self.assertNotIn('0%', shown)
         self.assertIn('no history', shown)
+        empty_header = screen.view(24, 80, 'demo')[0]
+        filled = MetricsScreen(self.database())
+        filled.refresh(NOW)
+        filled_header = filled.view(24, 80, 'demo')[0]
+        filled_plot = [line for line in filled_header if '|' in str(line)]
+        empty_plot = [line for line in empty_header if '|' in str(line)]
+        self.assertEqual(len(empty_header), len(filled_header))
+        self.assertEqual(len(empty_plot), len(filled_plot))
+        self.assertNotIn('█', '\n'.join(str(line) for line in empty_plot))
+        holder = next(line for line in empty_plot if 'source_error' in str(line))
+        body = str(holder).split('|', 1)[1]
+        left = body.index('source_error')
+        right = len(body) - left - len('source_error')
+        self.assertLessEqual(abs(left - right), 1)
+        self.assertEqual(empty_plot.index(holder), len(empty_plot) // 2)
+
+    def test_a_series_with_no_sources_keeps_a_chart_and_centers_the_reason(self):
+        toml = self.root / 'watch-dog-metrics.toml'
+        quiet = ''.join(
+            f'[{name}]\nenabled = false\n'
+            for name in ('memory', 'swap', 'volumes', 'disk', 'swap_activity', 'network', 'cores', 'smart'))
+        toml.write_text(
+            '[storage]\npath = "metrics.sqlite3"\n'
+            '[cpu]\ninterval_seconds = 5\n'
+            '[temperature]\ninterval_seconds = 5\n' + quiet,
+            encoding='utf-8')
+        store = MetricsStore(load_metrics_config(toml))
+        try:
+            store.commit_poll('cpu', BASE, 5, BASE + 8, (Observation('cpu.utilization', 12.5, None),))
+            store.commit_poll('temperature', BASE, 5, BASE + 8, ())
+        finally:
+            store.close()
+        screen = MetricsScreen(self.root / 'metrics.sqlite3')
+        screen.refresh(NOW)
+        cpu = screen.view(24, 80, 'demo')[0]
+        phrase = 'no sources configured or detected'
+        screen.selected = next(
+            index for index, row in enumerate(screen.rows) if row.get('value_text') == phrase)
+        screen._load_history()
+        blank = screen.view(24, 80, 'demo')[0]
+        self.assertEqual(len(blank), len(cpu))
+        plot = [line for line in blank if '|' in str(line)]
+        self.assertEqual(len(plot), len([line for line in cpu if '|' in str(line)]))
+        holder = next(line for line in plot if phrase in str(line))
+        body = str(holder).split('|', 1)[1]
+        left = body.index(phrase)
+        right = len(body) - left - len(phrase)
+        self.assertLessEqual(abs(left - right), 1)
+        self.assertEqual(plot.index(holder), len(plot) // 2)
+        self.assertIn('gray', [token for _start, _end, token in holder.spans])
+        self.assertNotIn('█', '\n'.join(str(line) for line in plot))
 
     def test_visual_opens_metrics_and_returns_without_writing(self):
         path = self.database()
