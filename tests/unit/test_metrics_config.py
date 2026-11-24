@@ -103,6 +103,21 @@ class MetricsConfigTests(unittest.TestCase):
         self.assertEqual(selection.disk_include, ('sda',))
         self.assertEqual(selection.network_external, ('eth0',))
         self.assertEqual(selection.network_docker, ())
+        absent = load_metrics_config(self.write('[temperature]\nenabled=true\n'))
+        self.assertEqual(absent.temperature_exclude, ())
+        empty = load_metrics_config(self.write('[temperature]\nexclude=[]\n'))
+        self.assertEqual(empty.temperature_exclude, ())
+        chosen = load_metrics_config(self.write(
+            '[temperature]\nexclude=["temp:nouveau:0", "temp:nouveau:0", " temp:k10temp:Tctl "]\n'))
+        self.assertEqual(chosen.temperature_exclude, ('temp:nouveau:0', 'temp:k10temp:Tctl'))
+        for text in (
+            '[temperature]\nexclude="temp:nouveau:0"\n',
+            '[temperature]\nexclude=[""]\n',
+            '[temperature]\nexclude=[" "]\n',
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(MetricsConfigError):
+                    load_metrics_config(self.write(text))
         for token in ('data', 'C:relative', '//server/share', '\\\\server\\share', '/../etc'):
             with self.subTest(token=token):
                 with self.assertRaises(MetricsConfigError):

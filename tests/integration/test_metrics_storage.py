@@ -170,6 +170,113 @@ enabled = false
                              {'available': 1, 'total': 2, 'sensor': 'chip B', 'sensor_id': 'temp:chip:B'})
             self.assertEqual([row['max'] for row in read_history(path, 'temperature.max_celsius', 'host')], [90, 30])
 
+    def _temperature_text(self, exclude=None):
+        line = '' if exclude is None else f'exclude = {exclude!r}\n'
+        return f'''
+[storage]
+path = "metrics.sqlite3"
+retention_seconds = 100000
+[cpu]
+enabled = false
+[memory]
+enabled = false
+[swap]
+enabled = false
+[volumes]
+enabled = false
+[temperature]
+interval_seconds = 30
+{line}'''
+
+    def _poll_temperature(self, store, readings, wall):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from watch_dog.metrics.extended import ExtendedSources
+        from watch_dog.metrics.runner import _poll_extended
+
+        chips = []
+        for reading in readings:
+            chips.append({chip: [{'label': label, 'current': current}]
+                          for chip, label, current in reading})
+        with patch('watch_dog.metrics.extended._temperatures', side_effect=chips):
+            sources = ExtendedSources()
+            log = SimpleNamespace(line=lambda text: None)
+            for moment in wall:
+                _poll_extended(store, store.config.group('temperature'), sources, store.config, moment, log)
+
+    def test_temperature_exclude_drops_the_sensor_from_the_maximum_and_keeps_its_history(self):
+        from watch_dog.metrics.reader import read_latest_details
+
+        gpu = ('nouveau', '0', 70)
+        cpu = ('coretemp', 'Package', 36)
+        store = self.open(self._temperature_text())
+        self._poll_temperature(store, [(gpu, cpu)], (30,))
+        path = store.config.storage.path
+        store.close()
+
+        again = self.open(self._temperature_text(['temp:nouveau:0']))
+        self._poll_temperature(again, [(('nouveau', '0', 70), ('coretemp', 'Package', 38))], (60,))
+        details = {row['target_id']: row for row in read_latest_details(path)
+                   if row['metric'] == 'temperature.celsius'}
+        summary, = [row for row in read_latest_details(path) if row['metric'] == 'temperature.max_celsius']
+        self.assertIsNone(details['temp:nouveau:0']['value'])
+        self.assertEqual(details['temp:nouveau:0']['reason'], 'excluded')
+        self.assertEqual(details['temp:coretemp:Package']['value'], 38)
+        self.assertEqual(summary['value'], 38)
+        self.assertEqual(summary['metadata'],
+                         {'available': 1, 'total': 1, 'sensor': 'coretemp Package',
+                          'sensor_id': 'temp:coretemp:Package'})
+        self.assertEqual([row['max'] for row in read_history(path, 'temperature.celsius', 'temp:nouveau:0')], [70])
+
+        self._poll_temperature(again, [(('coretemp', 'Package', 37),)], (90,))
+        details = {row['target_id']: row for row in read_latest_details(path)
+                   if row['metric'] == 'temperature.celsius'}
+        summary, = [row for row in read_latest_details(path) if row['metric'] == 'temperature.max_celsius']
+        self.assertEqual(details['temp:nouveau:0']['reason'], 'excluded')
+        self.assertEqual(summary['metadata']['available'], 1)
+        self.assertEqual(summary['metadata']['total'], 1)
+        again.close()
+
+        cleared = self.open(self._temperature_text([]))
+        self._poll_temperature(cleared, [(('coretemp', 'Package', 36),)], (120,))
+        details = {row['target_id']: row for row in read_latest_details(path)
+                   if row['metric'] == 'temperature.celsius'}
+        summary, = [row for row in read_latest_details(path) if row['metric'] == 'temperature.max_celsius']
+        self.assertEqual(details['temp:nouveau:0']['reason'], 'missing')
+        self.assertEqual(summary['value'], 36)
+        self.assertEqual(summary['metadata'],
+                         {'available': 1, 'total': 2, 'sensor': 'coretemp Package',
+                          'sensor_id': 'temp:coretemp:Package'})
+        self.assertEqual([row['max'] for row in read_history(path, 'temperature.celsius', 'temp:nouveau:0')], [70])
+        cleared.close()
+
+        restored = self.open(self._temperature_text())
+        self._poll_temperature(
+            restored, [(('nouveau', '0', 42), ('coretemp', 'Package', 36))], (150,))
+        details = {row['target_id']: row for row in read_latest_details(path)
+                   if row['metric'] == 'temperature.celsius'}
+        summary, = [row for row in read_latest_details(path) if row['metric'] == 'temperature.max_celsius']
+        self.assertEqual(details['temp:nouveau:0']['value'], 42)
+        self.assertIsNone(details['temp:nouveau:0']['reason'])
+        self.assertEqual(summary['value'], 42)
+        self.assertEqual(summary['metadata']['available'], 2)
+        self.assertEqual(summary['metadata']['total'], 2)
+        self.assertEqual(
+            [row['max'] for row in read_history(path, 'temperature.celsius', 'temp:nouveau:0')], [70, 42])
+
+    def test_temperature_exclude_of_every_known_sensor_leaves_coverage_empty(self):
+        from watch_dog.metrics.reader import read_latest_details
+
+        store = self.open(self._temperature_text(['temp:nouveau:0', 'temp:coretemp:Package']))
+        self._poll_temperature(store, [(('nouveau', '0', 70), ('coretemp', 'Package', 36))], (30,))
+        path = store.config.storage.path
+        summary, = [row for row in read_latest_details(path) if row['metric'] == 'temperature.max_celsius']
+        self.assertIsNone(summary['value'])
+        self.assertEqual(summary['reason'], 'no_sources')
+        self.assertEqual(summary['metadata'], {'available': 0, 'total': 0})
+        self.assertEqual(read_history(path, 'temperature.celsius', 'temp:nouveau:0'), [])
+        self.assertEqual(read_history(path, 'temperature.max_celsius', 'host'), [])
+
     def test_smart_scan_reconciles_old_health_and_optional_diagnostics(self):
         import json
         from types import SimpleNamespace

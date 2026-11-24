@@ -317,6 +317,61 @@ class CoreTests(unittest.TestCase):
         self.assertNotEqual(found['lost']['observation_state'], 'missing')
         self.assertNotEqual(found['lost']['last_result']['status'], 'disabled')
 
+    def test_shutdown_gap_keeps_old_results_and_a_separate_early_fail(self):
+        from watch_dog.model import ProbeResult
+        from watch_dog.reader import read_history
+        from watch_dog.visual import duration_lines, format_history
+
+        paused = datetime(2026, 11, 24, 11, 7, 27, tzinfo=UTC)
+        failed = datetime(2026, 11, 24, 12, 57, 31, tzinfo=UTC)
+        recovered = datetime(2026, 11, 24, 12, 58, 32, tzinfo=UTC)
+        cfg = self.config(checks='''
+[[checks]]
+id = "steady"
+kind = "http"
+url = "http://127.0.0.1:1"
+[[checks]]
+id = "dependent"
+kind = "http"
+url = "http://127.0.0.1:2"
+''')
+        steady, dependent = cfg.checks
+        journal = self.journal(cfg)
+        journal.record(steady, ProbeResult('ok', 'reachable', 'up'), paused, 10)
+        journal.record(dependent, ProbeResult('ok', 'reachable', 'up'), paused, 12)
+        journal.close()
+        journal = self.journal(cfg)
+        journal.record(steady, ProbeResult('ok', 'reachable', 'up'), failed, 11)
+        journal.record(dependent, ProbeResult('fail', 'dependency_down', 'not ready'), failed, 20)
+        journal.record(steady, ProbeResult('ok', 'reachable', 'up'), recovered, 9)
+        journal.record(dependent, ProbeResult('ok', 'reachable', 'up'), recovered, 8)
+        history = read_history(cfg.journal_path)
+        by_check = {}
+        for row in history['intervals']:
+            by_check.setdefault(row['check_id'], []).append(row)
+        steady_rows = list(reversed(by_check['steady']))
+        dependent_rows = list(reversed(by_check['dependent']))
+        self.assertEqual([row['status'] for row in steady_rows], ['ok', 'ok'])
+        self.assertEqual([row['status'] for row in dependent_rows], ['ok', 'fail', 'ok'])
+        self.assertEqual(dependent_rows[1]['reason_code'], 'dependency_down')
+        self.assertEqual(dependent_rows[1]['max_gap_ms'], 6_604_000)
+        self.assertEqual(steady_rows[1]['max_gap_ms'], 6_604_000)
+        self.assertEqual(dependent_rows[2]['max_gap_ms'], 61_000)
+        stamps = [row['first_checked_at'] for row in history['intervals']]
+        self.assertTrue(all('T11:07:27' in stamp or 'T12:57:31' in stamp or 'T12:58:32' in stamp
+                            for stamp in stamps))
+        fail_line = str(format_history([
+            ('11:07:27', 'ok', 'reachable'),
+            ('12:57:31', 'fail', 'dependency_down'),
+            ('12:58:32', 'ok', 'reachable'),
+        ], 1)[1])
+        self.assertIn('fail', fail_line)
+        self.assertIn('dependency_down', fail_line)
+        gap_line = ' '.join(str(line) for line in duration_lines(dependent_rows[1]))
+        self.assertIn('gap', gap_line)
+        self.assertIn('6604 s', gap_line)
+        self.assertNotIn('dependency_down', gap_line)
+
     def test_missing_disabled_identity_and_schema(self):
         from watch_dog.reader import read_snapshot
         cfg=self.config()

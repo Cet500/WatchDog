@@ -82,6 +82,7 @@ _GROUP_FIELDS = {'enabled', 'interval_seconds'}
 _VOLUME_FIELDS = _GROUP_FIELDS | {'include'}
 _DISK_FIELDS = _GROUP_FIELDS | {'include'}
 _NETWORK_FIELDS = _GROUP_FIELDS | {'include', 'external', 'docker'}
+_TEMPERATURE_FIELDS = _GROUP_FIELDS | {'exclude'}
 _STORAGE_FIELDS = {'path', 'retention_seconds', 'stages'}
 _STAGE_FIELDS = {'start_age_seconds', 'bucket_seconds'}
 _DRIVE = re.compile(r'^([A-Za-z]):(?:[\\/]+(.*))?$')
@@ -117,6 +118,7 @@ class MetricsConfig:
     disk_include: tuple[str, ...] | None = None
     network_external: tuple[str, ...] | None = None
     network_docker: tuple[str, ...] | None = None
+    temperature_exclude: tuple[str, ...] = ()
 
     def group(self, name):
         for item in self.groups:
@@ -184,6 +186,8 @@ def load_metrics_config(path):
             allowed = _DISK_FIELDS
         elif name == 'network':
             allowed = _NETWORK_FIELDS
+        elif name == 'temperature':
+            allowed = _TEMPERATURE_FIELDS
         else:
             allowed = _GROUP_FIELDS
         if not isinstance(raw, dict) or set(raw) - allowed:
@@ -196,11 +200,13 @@ def load_metrics_config(path):
     include = _include(data.get('volumes', {}).get('include', None))
     network = data.get('network', {})
     disk = _names(data.get('disk', {}).get('include'), 'disk.include')
+    excluded = _names(data.get('temperature', {}).get('exclude'), 'temperature.exclude')
     return MetricsConfig(
         path, storage, tuple(groups), include,
         _names(network.get('include'), 'network.include'), disk,
         _names(network.get('external'), 'network.external'),
-        _names(network.get('docker'), 'network.docker'))
+        _names(network.get('docker'), 'network.docker'),
+        () if excluded is None else excluded)
 
 
 def _storage(raw, config_path):

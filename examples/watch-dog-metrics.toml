@@ -68,6 +68,7 @@ interval_seconds = 5
 [temperature]
 enabled = true
 interval_seconds = 30
+# exclude = ["temp:nouveau:0"]
 
 [smart]
 enabled = true

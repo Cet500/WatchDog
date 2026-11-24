@@ -449,6 +449,188 @@ class RateTests(unittest.TestCase):
             self.assertEqual((rx.value, rx.reason, rx.metadata),
                              (None, 'partial', {'available': 1, 'total': 2}))
 
+    def test_renamed_nic_starts_a_new_series_and_auto_follows_one_physical_link(self):
+        import shutil
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from watch_dog.metrics.extended import ExtendedSources
+        from watch_dog.metrics.reader import read_history
+        from watch_dog.metrics.sources import Observation
+
+        bridges = ('br-a', 'br-b')
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        net = root / 'net'
+
+        def layout(*physical):
+            if net.exists():
+                shutil.rmtree(net)
+            for name in physical:
+                (net / name / 'device').mkdir(parents=True)
+            for name in bridges:
+                (net / name / 'bridge').mkdir(parents=True)
+            (net / 'veth0').mkdir(parents=True)
+
+        def link(name, kind=None):
+            item = {'ifname': name}
+            if kind:
+                item['linkinfo'] = {'info_kind': kind}
+            return item
+
+        links = []
+        devices = []
+
+        def run_ip(*_args, **_kwargs):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(links))
+
+        def nic_points(poll):
+            return {point.target_id: point for point in poll.observations
+                    if point.metric == 'net.rx_bytes_per_second'}
+
+        def group_point(poll, group, metric):
+            target = f'net-group:{group}'
+            return next(point for point in poll.observations
+                        if point.target_id == target and point.metric == metric)
+
+        layout('enp6s0')
+        links[:] = [link('enp6s0'), link('br-a', 'bridge'), link('br-b', 'bridge'), link('veth0', 'veth')]
+        devices.append([
+            ('enp6s0', _nic(1000, 500)),
+            ('br-a', _nic(0, 0)), ('br-b', _nic(0, 0)), ('veth0', _nic(9, 9)),
+        ])
+        fixed = SimpleNamespace(
+            network_include=('enp6s0', 'br-a', 'br-b'),
+            network_external=('enp6s0',),
+            network_docker=bridges)
+        sources = ExtendedSources()
+        with patch.object(__import__('sys'), 'platform', 'linux'), \
+                patch('watch_dog.metrics.extended._SYS_NETWORK', net), \
+                patch('watch_dog.metrics.extended._network_devices', side_effect=lambda: devices[-1]), \
+                patch('subprocess.run', side_effect=run_ip):
+            sources.read_counters('network', fixed, 0)
+            devices.append([
+                ('enp5s0', _nic(50, 30)),
+                ('br-a', _nic(0, 0)), ('br-b', _nic(0, 0)), ('veth0', _nic(9, 9)),
+            ])
+            links[:] = [link('enp5s0'), link('br-a', 'bridge'), link('br-b', 'bridge'), link('veth0', 'veth')]
+            renamed = sources.read_counters('network', fixed, 10)
+            names = nic_points(renamed)
+            self.assertNotIn('nic:enp6s0', names)
+            self.assertNotIn('nic:enp5s0', names)
+            self.assertNotIn('nic:veth0', names)
+            external = group_point(renamed, 'external', 'net.group.rx_bytes_per_second')
+            self.assertIsNone(external.value)
+            self.assertEqual((external.reason, external.metadata), ('partial', {'available': 0, 'total': 1}))
+            docker = group_point(renamed, 'docker', 'net.group.rx_bytes_per_second')
+            self.assertEqual((docker.value, docker.reason, docker.metadata),
+                             (0.0, None, {'available': 2, 'total': 2}))
+            fixed.network_include = ('enp5s0', 'br-a', 'br-b')
+            fixed.network_external = ('enp5s0',)
+            baseline = sources.read_counters('network', fixed, 15)
+            self.assertNotIn('nic:enp5s0', nic_points(baseline))
+            devices.append([
+                ('enp5s0', _nic(550, 280)),
+                ('br-a', _nic(0, 0)), ('br-b', _nic(0, 0)), ('veth0', _nic(9, 9)),
+            ])
+            rated = sources.read_counters('network', fixed, 20)
+            rx = nic_points(rated)['nic:enp5s0']
+            tx = next(point for point in rated.observations
+                      if point.target_id == 'nic:enp5s0' and point.metric == 'net.tx_bytes_per_second')
+            self.assertEqual((rx.value, tx.value), (100.0, 50.0))
+            external = group_point(rated, 'external', 'net.group.rx_bytes_per_second')
+            external_tx = group_point(rated, 'external', 'net.group.tx_bytes_per_second')
+            self.assertEqual((external.value, external.reason), (100.0, None))
+            self.assertEqual(external_tx.value, 50.0)
+            self.assertEqual(group_point(rated, 'docker', 'net.group.rx_bytes_per_second').value, 0.0)
+
+            layout('enp6s0')
+            links[:] = [link('enp6s0'), link('br-a', 'bridge'), link('br-b', 'bridge'), link('veth0', 'veth')]
+            devices.append([
+                ('enp6s0', _nic(1000, 500)),
+                ('br-a', _nic(0, 0)), ('br-b', _nic(0, 0)), ('veth0', _nic(40, 40)),
+            ])
+            auto = SimpleNamespace(network_include=None, network_external=None, network_docker=bridges)
+            detected = ExtendedSources()
+            detected.read_counters('network', auto, 0)
+            layout('enp5s0')
+            links[:] = [link('enp5s0'), link('br-a', 'bridge'), link('br-b', 'bridge'), link('veth0', 'veth')]
+            devices.append([
+                ('enp5s0', _nic(50, 30)),
+                ('br-a', _nic(0, 0)), ('br-b', _nic(0, 0)), ('veth0', _nic(80, 80)),
+            ])
+            first = detected.read_counters('network', auto, 5)
+            self.assertNotIn('nic:enp6s0', nic_points(first))
+            self.assertNotIn('nic:enp5s0', nic_points(first))
+            self.assertNotIn('nic:veth0', nic_points(first))
+            waiting = group_point(first, 'external', 'net.group.rx_bytes_per_second')
+            self.assertEqual((waiting.value, waiting.reason, waiting.metadata),
+                             (None, 'partial', {'available': 0, 'total': 1}))
+            devices.append([
+                ('enp5s0', _nic(550, 280)),
+                ('br-a', _nic(0, 0)), ('br-b', _nic(0, 0)), ('veth0', _nic(80, 80)),
+            ])
+            followed = detected.read_counters('network', auto, 10)
+            self.assertEqual(nic_points(followed)['nic:enp5s0'].value, 100.0)
+            followed_tx = next(point for point in followed.observations
+                               if point.target_id == 'nic:enp5s0' and point.metric == 'net.tx_bytes_per_second')
+            self.assertEqual(followed_tx.value, 50.0)
+            external = group_point(followed, 'external', 'net.group.rx_bytes_per_second')
+            self.assertEqual((external.value, external.reason, external.metadata),
+                             (100.0, None, {'available': 1, 'total': 1}))
+            self.assertEqual(group_point(followed, 'docker', 'net.group.rx_bytes_per_second').value, 0.0)
+            self.assertNotIn('nic:veth0', nic_points(followed))
+
+        path = root / 'watch-dog-metrics.toml'
+        path.write_text('[storage]\npath = "metrics.sqlite3"\n[network]\ninterval_seconds = 5\n', encoding='utf-8')
+        store = MetricsStore(load_metrics_config(path))
+        self.addCleanup(store.close)
+        store.commit_poll('network', 1000, 5, 1000, (
+            Observation('net.rx_bytes_per_second', 10, None, 'nic:enp6s0', 'enp6s0'),))
+        store.commit_poll('network', 1005, 5, 1005, (
+            Observation('net.rx_bytes_per_second', 100, None, 'nic:enp5s0', 'enp5s0'),),
+            counter_targets={'enp5s0': True, 'br-a': True, 'br-b': True})
+        database = store.config.storage.path
+        self.assertEqual([row['max'] for row in read_history(database, 'net.rx_bytes_per_second', 'nic:enp6s0')], [10])
+        self.assertEqual([row['max'] for row in read_history(database, 'net.rx_bytes_per_second', 'nic:enp5s0')], [100])
+        old = next(row for row in read_latest(database) if row['target_id'] == 'nic:enp6s0')
+        self.assertEqual(old['reason'], 'missing')
+
+    def test_auto_external_also_counts_a_second_standalone_nic(self):
+        import shutil
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from watch_dog.metrics.extended import ExtendedSources
+
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        net = root / 'net'
+        for name in ('enp5s0', 'enp7s0'):
+            (net / name / 'device').mkdir(parents=True)
+        links = [
+            {'ifname': 'enp5s0'},
+            {'ifname': 'enp7s0'},
+        ]
+        stages = [
+            [('enp5s0', _nic(50, 30)), ('enp7s0', _nic(0, 0))],
+            [('enp5s0', _nic(550, 280)), ('enp7s0', _nic(100, 0))],
+        ]
+        cfg = SimpleNamespace(network_include=None, network_external=None, network_docker=None)
+        sources = ExtendedSources()
+        with patch.object(__import__('sys'), 'platform', 'linux'), \
+                patch('watch_dog.metrics.extended._SYS_NETWORK', net), \
+                patch('watch_dog.metrics.extended._network_devices', side_effect=stages), \
+                patch('subprocess.run', return_value=SimpleNamespace(returncode=0, stdout=json.dumps(links))):
+            sources.read_counters('network', cfg, 0)
+            poll = sources.read_counters('network', cfg, 5)
+        external = next(point for point in poll.observations
+                        if point.target_id == 'net-group:external'
+                        and point.metric == 'net.group.rx_bytes_per_second')
+        self.assertEqual((external.value, external.reason, external.metadata),
+                         (120.0, None, {'available': 2, 'total': 2}))
+        nics = {point.target_id: point.value for point in poll.observations
+                if point.metric == 'net.rx_bytes_per_second'}
+        self.assertEqual(nics, {'nic:enp5s0': 100.0, 'nic:enp7s0': 20.0})
+
     def test_missing_smartctl_is_a_source_error(self):
         def run(_args):
             raise FileNotFoundError('smartctl')

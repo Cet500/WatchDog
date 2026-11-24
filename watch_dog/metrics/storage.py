@@ -270,6 +270,7 @@ class MetricsStore:
         self._tx(work)
 
     def _temperature_poll(self, observations, census_ok):
+        excluded = set(self.config.temperature_exclude)
         points = {point.target_id: point for point in observations if point.metric == 'temperature.celsius'}
         absent_reason = 'missing' if census_ok else 'source_error'
         rows = self.conn.execute(
@@ -278,17 +279,25 @@ class MetricsStore:
             target = row['target_id']
             points.setdefault(target, Observation(
                 'temperature.celsius', None, absent_reason, target, row['display_path']))
-        valid = [point for point in points.values() if point.value is not None]
+        published = []
+        for point in points.values():
+            if point.target_id in excluded:
+                published.append(Observation(
+                    'temperature.celsius', None, 'excluded', point.target_id, point.display_path))
+            else:
+                published.append(point)
+        included = [point for point in published if point.reason != 'excluded']
+        valid = [point for point in included if point.value is not None]
         winner = min(valid, key=lambda point: (-point.value, point.target_id), default=None)
-        metadata = {'available': len(valid), 'total': len(points)}
+        metadata = {'available': len(valid), 'total': len(included)}
         value = None
-        reason = 'source_error' if not census_ok else 'unavailable' if points else 'no_sources'
+        reason = 'source_error' if not census_ok else 'unavailable' if included else 'no_sources'
         if winner is not None:
             metadata.update(sensor=winner.display_path, sensor_id=winner.target_id)
             value, reason = winner.value, None
         summary = Observation(
             'temperature.max_celsius', value, reason, 'host', 'Maximum temperature', metadata=metadata)
-        return (*points.values(), summary)
+        return (*published, summary)
 
     def _reconcile_counters(self, group, observations, targets, census_ok, observed_at):
         if group == 'disk':

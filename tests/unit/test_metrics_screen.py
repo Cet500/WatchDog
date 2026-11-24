@@ -175,6 +175,15 @@ class PlotTests(unittest.TestCase):
         self.assertIn('2/3', rows['Maximum temperature'])
         self.assertIn('chip Core 2', rows['Maximum temperature'])
         self.assertEqual(rows['eth0 in'], 'missing')
+        hidden = group_rows([
+            sample('temperature.celsius', 'temp:nouveau:0', 'nouveau 0', 'celsius', None, 'excluded'),
+            sample('temperature.celsius', 'temp:coretemp:Package', 'coretemp Package', 'celsius', None, 'missing'),
+            {**sample('temperature.max_celsius', 'host', 'Maximum temperature', 'celsius', 36),
+             'metadata': {'available': 1, 'total': 1, 'sensor': 'coretemp Package'}},
+        ])
+        names = {row['name']: row['value_text'] for row in hidden if not row['header']}
+        self.assertNotIn('nouveau 0', names)
+        self.assertEqual(names['coretemp Package'], 'missing')
         health = group_rows([
             sample('smart.passed', 'smart:/dev/a', '/dev/a', 'count', None, 'permission_denied'),
             sample('smart.passed', 'smart:/dev/b', '/dev/b', 'count', 0),
