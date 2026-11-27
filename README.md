@@ -51,6 +51,7 @@ uv run --locked --no-dev python -m watch_dog history --config examples/watch-dog
 | `clickhouse` | `url`, `username`, `password_env`; HTTP `SELECT 1` с проверкой результата |
 | `elasticsearch` | `url`, `index`, `username`, `password_env`; состояние кластера и доступность счётчика индекса |
 | `command` | `argv` массив, `cwd`, `env` список имён переменных; проектная функциональная проверка |
+| `datasaver` | `path` публичного health JSON DataSaver, ожидаемые `project_id` и `instance_id`; политики свежести, destinations, integrity и restore включаются явно. Битый или чужой документ не продлевает зелёный интервал |
 
 У каждой проверки обязательны уникальный `id` и `kind`; есть `enabled`, `timeout_seconds`, `warn_after_ms`. Превышение `warn_after_ms` для успешной пробы даёт `warn/slow_response`; таймаут — `fail/timeout`. `warn` и `fail` не смешиваются. Отсутствующая/устаревшая проба не считается успешной.
 
@@ -80,6 +81,15 @@ Redis по умолчанию только PING. `roundtrip=true` явно ра�
 - История по умолчанию выдаёт последние 1000 интервалов; `--limit` до 10000 и `--before-id` позволяют пройти её страницами. `--since`, `--until` принимают aware ISO timestamps, верхняя граница exclusive; пересекающий окно интервал выдаётся целиком.
 
 Схема чтения, пример Django и адаптер: [reader v1](docs/contracts/reader-v1.md), [adapter v1](docs/contracts/adapter-v1.md).
+
+Разовый экспорт истории для DataSaver — отдельная команда, не часть цикла проверок. Поколение задаётся явно, готовый каталог не перезаписывается, псевдоним `latest` не создаётся. Период в `[export]` только записывает внешний ритм владельца. Свежесть копии этой командой не подтверждается. Инструкция выбора поколения: [export v1](docs/integrations/export-selection.md).
+
+```powershell
+uv run --locked --no-dev python -m watch_dog export --config PATH --generation 20261126T031500Z
+uv run --locked --no-dev python -m watch_dog export-remove --output EXPORT_ROOT --generation 20261126T031500Z
+uv run --locked --no-dev python -m watch_dog.metrics export --database METRICS.sqlite3 --output EXPORT_ROOT --generation 20261126T031500Z --project PROJECT --instance metrics
+uv run --locked --no-dev python -m watch_dog.processes export --database PROCESSES.sqlite3 --output EXPORT_ROOT --generation 20261126T031500Z --project PROJECT --instance processes
+```
 
 ## Старая история
 

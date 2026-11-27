@@ -54,3 +54,24 @@ enabled = false
 url = "http://127.0.0.1:9200"
 index = "site"
 
+[[checks]]
+id = "datasaver"
+kind = "datasaver"
+enabled = false
+path = "/var/lib/watch-dog/datasaver-health.json"
+project_id = "example"
+instance_id = "backup"
+clock_skew_seconds = 300
+stale_export_seconds = 0
+stale_backup_seconds = 86400
+destinations = ["offsite"]
+integrity_methods = ["restic"]
+restore_methods = ["restic-restore"]
+require_usable = true
+require_complete = false
+
+[export]
+instance_id = "checks"
+root = "/var/lib/watch-dog/exports"
+period_seconds = 86400
+

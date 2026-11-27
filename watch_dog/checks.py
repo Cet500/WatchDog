@@ -115,6 +115,9 @@ def probe(kind,options,timeout=5):
         pct=100*usage.free/usage.total if usage.total else 0
         warn=usage.free < options.get('min_free_bytes',0) or pct < options.get('min_free_pct',10)
         return ProbeResult('warn' if warn else 'ok','low_space' if warn else 'space_ok',f'free_bytes={usage.free}; free_pct={pct:.1f}')
+    if kind=='datasaver':
+        from .datasaver import assess_health
+        return assess_health(options['path'], options)
     if kind in ('file','heartbeat'):
         p=Path(options['path'])
         if not p.is_file():

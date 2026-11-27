@@ -27,6 +27,11 @@ KINDS = {
     'file': {'path'},
     'heartbeat': {'path', 'max_age_seconds'},
     'command': {'argv', 'env', 'cwd'},
+    'datasaver': {
+        'path', 'project_id', 'instance_id', 'clock_skew_seconds',
+        'stale_export_seconds', 'stale_backup_seconds', 'destinations',
+        'integrity_methods', 'restore_methods', 'require_usable', 'require_complete',
+    },
 }
 
 
@@ -42,6 +47,13 @@ class CheckSpec:
 
 
 @dataclass(frozen=True)
+class ExportSpec:
+    instance_id: str | None
+    root: Path | None
+    period_seconds: float | None
+
+
+@dataclass(frozen=True)
 class Config:
     project_id: str
     journal_path: Path
@@ -49,6 +61,7 @@ class Config:
     gap_seconds: float
     checks: tuple[CheckSpec, ...]
     log_path: Path | None = None
+    export: ExportSpec | None = None
 
 
 def number(value, field, minimum=0, *, zero=False):
@@ -146,6 +159,29 @@ def reserved_log_paths(config_file, journal):
     )
 
 
+def _name_list(value, field):
+    if not isinstance(value, list) or len(value) > 16:
+        raise ConfigError(f'{field}: at most 16 names')
+    if field != 'destinations' and not value:
+        raise ConfigError(f'{field}: nonempty list required')
+    if any(not isinstance(item, str) or not item.strip() or item != item.strip() or len(item) > 200 for item in value):
+        raise ConfigError(f'{field}: nonempty names required')
+    if len(set(value)) != len(value):
+        raise ConfigError(f'{field}: duplicate name')
+    return value
+
+
+def _export_spec(raw, config_path):
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - {'instance_id', 'root', 'period_seconds'}:
+        raise ConfigError('unknown export field')
+    instance = text(raw['instance_id'], 'export.instance_id') if 'instance_id' in raw else None
+    root = (config_path.parent / text(raw['root'], 'export.root')).resolve() if 'root' in raw else None
+    period = number(raw['period_seconds'], 'export.period_seconds') if 'period_seconds' in raw else None
+    return ExportSpec(instance, root, period)
+
+
 def load_config(path, *, require_runtime=True):
     path = Path(path).resolve()
     try:
@@ -153,7 +189,7 @@ def load_config(path, *, require_runtime=True):
             data = tomllib.load(f)
     except (OSError, ValueError):
         raise ConfigError('cannot read configuration or invalid TOML') from None
-    if set(data) - {'project_id', 'journal_path', 'interval_seconds', 'gap_seconds', 'timeout_seconds', 'checks', 'log_path'}:
+    if set(data) - {'project_id', 'journal_path', 'interval_seconds', 'gap_seconds', 'timeout_seconds', 'checks', 'log_path', 'export'}:
         raise ConfigError('unknown configuration field')
     project = text(data.get('project_id'), 'project_id')
     interval = timer(data.get('interval_seconds', 300), 'interval_seconds')
@@ -187,9 +223,23 @@ def load_config(path, *, require_runtime=True):
             if warn / 1000 > deadline:
                 raise ConfigError(f'check {cid}: warn_after_ms must not exceed timeout_seconds * 1000')
         options = {k: v for k, v in raw.items() if k in KINDS[kind]}
-        if kind in ('disk', 'file', 'heartbeat'):
+        if kind in ('disk', 'file', 'heartbeat', 'datasaver'):
             p = options.get('path', '.') if kind == 'disk' else options.get('path')
             options['path'] = str((path.parent / text(p, 'check.path')).resolve())
+        if kind == 'datasaver':
+            text(options.get('project_id'), 'check.project_id')
+            text(options.get('instance_id'), 'check.instance_id')
+            if 'clock_skew_seconds' in options:
+                number(options['clock_skew_seconds'], 'clock_skew_seconds', zero=True)
+            for field in ('stale_export_seconds', 'stale_backup_seconds'):
+                if field in options:
+                    number(options[field], field, zero=True)
+            for field in ('destinations', 'integrity_methods', 'restore_methods'):
+                if field in options:
+                    options[field] = _name_list(options[field], field)
+            for field in ('require_usable', 'require_complete'):
+                if field in options and not isinstance(options[field], bool):
+                    raise ConfigError(f'{field} must be boolean')
         if kind == 'command':
             argv = options.get('argv')
             if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x and '\x00' not in x for x in argv):
@@ -243,7 +293,7 @@ def load_config(path, *, require_runtime=True):
         identity = {'check': raw, 'options': options, 'interval': interval, 'gap': gap, 'timeout': deadline}
         definition = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
         checks.append(CheckSpec(cid, kind, enabled, deadline, warn, definition, options))
-    config = Config(project, journal.resolve(), interval, gap, tuple(checks), log_path)
+    config = Config(project, journal.resolve(), interval, gap, tuple(checks), log_path, _export_spec(data.get('export'), path))
     if config.log_path is not None and any(same_path(config.log_path, item) for item in reserved_log_paths(path, config.journal_path)):
         raise ConfigError('log_path: overlaps the journal, its sidecars, lock, or configuration')
     if require_runtime:

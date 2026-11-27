@@ -21,12 +21,29 @@ class _DockerAdapter:
         return collect_docker(self.client, timeout, max_inflight)
 
 
+def _export(args):
+    import json
+    from ..export import perform
+    result, code = perform('processes', args.database, args.output, args.generation, args.project, args.instance)
+    print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
+    return code
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='watch-dog-processes', description='Process and container collector')
     commands = parser.add_subparsers(dest='command', required=True)
     run = commands.add_parser('run')
     run.add_argument('--config', type=Path)
+    export = commands.add_parser('export')
+    export.add_argument('--database', type=Path, required=True)
+    export.add_argument('--output', type=Path, required=True)
+    export.add_argument('--generation', required=True)
+    export.add_argument('--project', required=True)
+    export.add_argument('--instance', required=True)
+    export.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
+    if args.command == 'export':
+        return _export(args)
     try:
         path = args.config if args.config is not None else default_processes_config_path()
         config = load_processes_config(path)

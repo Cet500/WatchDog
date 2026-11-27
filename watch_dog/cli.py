@@ -35,7 +35,7 @@ def default_config_path():
 def main(argv=None):
     parser=argparse.ArgumentParser(prog='watch-dog',description='Independent service observer')
     subs=parser.add_subparsers(dest='command',required=True)
-    for name in ('config-check','once','run','status','history','visual'):
+    for name in ('config-check','once','run','status','history','visual','export'):
         p=subs.add_parser(name)
         p.add_argument('--config', type=Path, help='TOML path (default: .watch-dog-config or watch-dog.toml in the current directory)')
         p.add_argument('--json',action='store_true')
@@ -45,12 +45,20 @@ def main(argv=None):
         if name=='visual':
             p.add_argument('--metrics', type=Path, help='read-only metrics SQLite; open it with m')
             p.add_argument('--processes', type=Path, help='read-only processes SQLite; open it with p')
+        if name=='export':
+            p.add_argument('--generation', required=True)
+            p.add_argument('--output', type=Path)
+            p.add_argument('--instance')
     p=subs.add_parser('import-legacy')
     for field in ('source','target','project','source-id'):
         p.add_argument('--'+field,required=True)
     p.add_argument('--interval-seconds',type=float,default=300)
     p.add_argument('--gap-seconds',type=float,default=600)
     p.add_argument('--dry-run',action='store_true'); p.add_argument('--json',action='store_true')
+    p=subs.add_parser('export-remove')
+    p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--generation', required=True)
+    p.add_argument('--json', action='store_true')
     args=parser.parse_args(argv)
     try:
         if args.command=='import-legacy':
@@ -59,8 +67,13 @@ def main(argv=None):
                               interval_seconds=args.interval_seconds,gap_seconds=args.gap_seconds,dry_run=args.dry_run)
             print(json.dumps(out,ensure_ascii=False,allow_nan=False,indent=None if args.json else 2))
             return 4 if out['rejected'] or out['conflicts'] else 0
+        if args.command=='export-remove':
+            from .export import perform_remove
+            out, code = perform_remove(args.output, args.generation)
+            print(json.dumps(out, ensure_ascii=False, allow_nan=False, indent=None if args.json else 2))
+            return code
         config_path = args.config if args.config is not None else default_config_path()
-        config=load_config(config_path,require_runtime=args.command not in ('status','history','visual'))
+        config=load_config(config_path,require_runtime=args.command not in ('status','history','visual','export'))
         log=ObserverLog(config.log_path if args.command in ('once','run') else None)
         exitcode=0
         if args.command=='config-check':
@@ -79,6 +92,16 @@ def main(argv=None):
         elif args.command=='once':
             from .runner import run_once
             out={'kind':'watch_dog.run','version':1,'results':run_once(config)}
+        elif args.command=='export':
+            from .export import perform
+            spec=config.export
+            instance=args.instance or (spec.instance_id if spec else None)
+            root=args.output or (spec.root if spec else None)
+            if not instance or root is None:
+                raise ConfigError('export requires instance_id and root, in [export] or on the command')
+            out, exitcode = perform(
+                'checks', config.journal_path, root, args.generation, config.project_id, instance,
+                period_seconds=spec.period_seconds if spec else None)
         else:
             from .runner import run_daemon
             stop=threading.Event()

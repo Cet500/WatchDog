@@ -11,12 +11,29 @@ from .sources import PsutilHost, read_volumes, require_psutil
 from .storage import MetricsStorageError, MetricsStore
 
 
+def _export(args, database):
+    import json
+    from ..export import perform
+    result, code = perform(database, args.database, args.output, args.generation, args.project, args.instance)
+    print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
+    return code
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='watch-dog-metrics', description='Host metrics collector')
     commands = parser.add_subparsers(dest='command', required=True)
     run = commands.add_parser('run')
     run.add_argument('--config', type=Path)
+    export = commands.add_parser('export')
+    export.add_argument('--database', type=Path, required=True)
+    export.add_argument('--output', type=Path, required=True)
+    export.add_argument('--generation', required=True)
+    export.add_argument('--project', required=True)
+    export.add_argument('--instance', required=True)
+    export.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
+    if args.command == 'export':
+        return _export(args, 'metrics')
     try:
         path = args.config if args.config is not None else default_metrics_config_path()
         config = load_metrics_config(path)
