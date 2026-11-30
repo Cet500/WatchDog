@@ -22,7 +22,7 @@ ProtectHome=yes
 ReadWritePaths=/var/lib/watch-dog
 NoNewPrivileges=yes
 
-# Dense layout, the one chosen for LabHost. Not enabled here:
+# Compact layout example:
 # User=user
 # Group=user
 # WorkingDirectory=/home/user/WatchDog
