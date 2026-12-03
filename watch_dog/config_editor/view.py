@@ -1,0 +1,352 @@
+"""Rows the editor can show. Field names come from the module loaders."""
+
+from dataclasses import dataclass
+import json
+
+from ..config import CHECK_FIELDS, CONFIG_FIELDS, EXPORT_FIELDS, KINDS
+from ..metrics.config import GROUP_FIELDS, GROUPS, STAGE_FIELDS, STORAGE_FIELDS
+from ..processes.config import (
+    CONFIG_FIELDS as PROCESS_FIELDS, DOCKER_FIELDS, RULE_FIELDS, SCHEDULE_FIELDS, STORAGE_FIELDS as PROCESS_STORAGE,
+)
+from .document import _plain
+
+
+_BOOLEANS = {'enabled', 'tls', 'roundtrip', 'require_usable', 'require_complete'}
+_SEQUENCES = {
+    'argv', 'env', 'destinations', 'integrity_methods', 'restore_methods',
+    'include', 'exclude', 'external', 'docker',
+}
+_CORE_INTS = {'port', 'db'}
+_ROOT_ORDER = (
+    'project_id', 'journal_path', 'interval_seconds', 'gap_seconds', 'timeout_seconds', 'log_path',
+)
+_PROCESS_ROOT = ('project_id', 'host_id')
+_LOCKED = {'id', 'kind', 'project_id'}
+
+
+@dataclass(frozen=True)
+class Row:
+    key: str
+    label: str
+    action: str
+    pointer: tuple = ()
+    value_kind: str = ''
+    deletable: bool = False
+    detail: str = ''
+
+
+def overview_rows(session):
+    if session.module == 'core':
+        return _core_overview(session)
+    if session.module == 'metrics':
+        return _metrics_overview(session)
+    return _process_overview(session)
+
+
+def section_rows(session, spec):
+    kind = spec[0]
+    if kind == 'check':
+        return _check_rows(session, spec[1])
+    if kind == 'export':
+        return _table_fields(session, 'export', EXPORT_FIELDS, ('instance_id', 'root', 'period_seconds'))
+    if kind == 'group':
+        return _table_fields(session, spec[1], GROUP_FIELDS[spec[1]], ('enabled', 'interval_seconds'))
+    if kind == 'storage':
+        fields = STORAGE_FIELDS - {'stages'} if session.module == 'metrics' else PROCESS_STORAGE
+        order = ('path', 'retention_seconds') if session.module == 'metrics' else (
+            'path', 'snapshot_retention_seconds', 'event_retention_seconds', 'sample_retention_seconds')
+        return _table_fields(session, 'storage', fields, order)
+    if kind == 'stage':
+        return _indexed_fields(session, ('storage', 'stages', spec[1]), STAGE_FIELDS, ('start_age_seconds', 'bucket_seconds'))
+    if kind == 'schedule':
+        return _table_fields(session, spec[1], SCHEDULE_FIELDS, ('enabled', 'interval_seconds', 'timeout_seconds'))
+    if kind == 'docker':
+        return _table_fields(session, 'docker', DOCKER_FIELDS, ('enabled', 'interval_seconds', 'timeout_seconds', 'max_inflight'))
+    if kind == 'rule':
+        return _indexed_fields(session, ('rules', spec[1]), RULE_FIELDS, ('id', 'enabled', 'systemd_unit', 'executable'))
+    return []
+
+
+def add_rows(session):
+    doc = session.doc
+    if session.module == 'core':
+        rows = [Row(f'kind:{name}', f'Check {name}', 'add-kind', ('kind', name)) for name in sorted(KINDS)]
+        if 'export' in doc:
+            rows.append(Row('open:export', 'Open export', 'open-existing', ('section', 'export')))
+        else:
+            rows.append(Row('add:export', 'Add export', 'add-section', ('section-name', 'export')))
+        return rows
+    if session.module == 'metrics':
+        rows = [Row('add:stage', 'Storage stage', 'add-stage', ('stage',))]
+        for name in GROUPS:
+            if name in doc:
+                rows.append(Row(f'open:{name}', f'Open {name}', 'open-existing', ('section', 'group', name)))
+            else:
+                rows.append(Row(f'add:{name}', f'Add {name}', 'add-group', ('group', name)))
+        return rows
+    rows = [Row('add:rule', 'New rule', 'add-rule', ('rule',))]
+    for name in ('storage', 'tracked', 'census', 'docker'):
+        if name in doc:
+            origin = ('section', 'docker') if name == 'docker' else (
+                ('section', 'storage') if name == 'storage' else ('section', 'schedule', name))
+            rows.append(Row(f'open:{name}', f'Open {name}', 'open-existing', origin))
+        else:
+            rows.append(Row(f'add:{name}', f'Add {name}', 'add-section', ('section-name', name)))
+    return rows
+
+
+_ENV_FIELDS = frozenset({'password_env', 'env'})
+_HINTS = {
+    'project_id': ('Name stored with the observations.', 'Имя, которое сохраняется вместе с наблюдениями.'),
+    'journal_path': ('SQLite file for check results.', 'Файл SQLite с результатами проверок.'),
+    'interval_seconds': ('How often Core runs the checks.', 'Как часто Core запускает проверки.'),
+    'gap_seconds': ('After this long a result is stale.', 'Через сколько секунд результат считается устаревшим.'),
+    'timeout_seconds': ('Maximum time for one check.', 'Максимальное время одной проверки.'),
+    'log_path': ('Optional text log.', 'Необязательный текстовый журнал.'),
+    'id': ('Unique name of this block.', 'Уникальное имя этого блока.'),
+    'kind': ('Chosen when the check is added and cannot be changed.', 'Выбирается при добавлении проверки и больше не меняется.'),
+    'enabled': ('Turn this block on or off.', 'Включить или выключить этот блок.'),
+    'warn_after_ms': ('Warn when a check is slower than this, in milliseconds.', 'Предупреждать, если проверка медленнее, в миллисекундах.'),
+    'url': ('Address to request.', 'Адрес запроса.'),
+    'expected': ('Text the response must contain.', 'Текст, который должен быть в ответе.'),
+    'username': ('Account name. The password stays in the environment.', 'Имя учётной записи. Пароль остаётся в окружении.'),
+    'password_env': ('Name of the environment variable that holds the password.', 'Имя переменной окружения, в которой лежит пароль.'),
+    'ca_file': ('Certificates used to verify the server.', 'Сертификаты для проверки сервера.'),
+    'host': ('Server address.', 'Адрес сервера.'),
+    'port': ('Server port.', 'Порт сервера.'),
+    'user': ('Account name.', 'Имя учётной записи.'),
+    'database': ('Database name.', 'Имя базы.'),
+    'db': ('Redis database number.', 'Номер базы Redis.'),
+    'tls': ('Use TLS for the connection.', 'Использовать TLS для соединения.'),
+    'roundtrip': ('Also write and read a temporary key.', 'Дополнительно записать и прочитать временный ключ.'),
+    'index': ('Elasticsearch index or pattern.', 'Индекс или шаблон Elasticsearch.'),
+    'path': ('File or directory to watch.', 'Файл или каталог для наблюдения.'),
+    'min_free_bytes': ('Warn when fewer bytes are free.', 'Предупреждать, когда свободно меньше байтов.'),
+    'min_free_pct': ('Warn when the free share falls below this percent.', 'Предупреждать, когда свободная доля ниже этого процента.'),
+    'max_age_seconds': ('Warn when the heartbeat file is older than this.', 'Предупреждать, когда файл heartbeat старше этого.'),
+    'argv': ('Program and arguments, one on each line.', 'Программа и аргументы, по одному на строку.'),
+    'env': ('Names of environment variables to pass through.', 'Имена переменных окружения, которые нужно передать.'),
+    'cwd': ('Working directory for the command.', 'Рабочий каталог команды.'),
+    'instance_id': ('Export identity.', 'Идентификатор экспорта.'),
+    'root': ('Directory that contains the export.', 'Каталог, в котором лежит экспорт.'),
+    'period_seconds': ('How often the export is expected.', 'Как часто ожидается экспорт.'),
+    'clock_skew_seconds': ('Allowed clock difference.', 'Допустимая разница часов.'),
+    'stale_export_seconds': ('Warn when the export is older than this.', 'Предупреждать, когда экспорт старше этого.'),
+    'stale_backup_seconds': ('Warn when the backup is older than this.', 'Предупреждать, когда резервная копия старше этого.'),
+    'destinations': ('Backup destinations, one on each line.', 'Назначения резервных копий, по одному на строку.'),
+    'host_id': ('Name of this machine in process history.', 'Имя этой машины в истории процессов.'),
+    'retention_seconds': ('How long metrics are kept.', 'Сколько хранить метрики.'),
+    'start_age_seconds': ('Age at which this coarser bucket begins.', 'Возраст, с которого начинается этот более крупный интервал.'),
+    'bucket_seconds': ('Width of one bucket in this stage.', 'Ширина одного интервала на этой ступени.'),
+    'snapshot_retention_seconds': ('How long process snapshots are kept.', 'Сколько хранить снимки процессов.'),
+    'event_retention_seconds': ('How long process events are kept.', 'Сколько хранить события процессов.'),
+    'sample_retention_seconds': ('How long process samples are kept.', 'Сколько хранить выборки процессов.'),
+    'max_inflight': ('How many Docker requests may run at once.', 'Сколько запросов к Docker может идти сразу.'),
+    'systemd_unit': ('systemd unit to track.', 'Модуль systemd для наблюдения.'),
+    'executable': ('Executable path to track.', 'Путь к программе для наблюдения.'),
+}
+
+
+def field_hint(name, lang='en'):
+    pair = _HINTS.get(str(name))
+    if not pair:
+        return ''
+    return pair[1] if lang == 'ru' else pair[0]
+
+
+def value_style(name, shown):
+    if shown == '(not set)':
+        return 'missing'
+    if str(name) in _BOOLEANS and shown == 'yes':
+        return 'add'
+    if str(name) in _BOOLEANS and shown == 'no':
+        return 'remove'
+    if str(name) in _ENV_FIELDS:
+        return 'env'
+    return 'value'
+
+
+def value_kind(module, key):
+    if key in _BOOLEANS:
+        return 'bool'
+    if key in _SEQUENCES:
+        return 'toml'
+    if module == 'core' and key in _CORE_INTS:
+        return 'int'
+    if module != 'core' and (key.endswith('_seconds') or key == 'max_inflight'):
+        return 'int'
+    if module == 'core' and (
+        key.endswith('_seconds') or key.endswith('_ms') or key in ('min_free_pct', 'min_free_bytes')
+    ):
+        return 'number'
+    return 'str'
+
+
+def scalar_items(value):
+    """Scalar list items, without JSON brackets or quotes."""
+    plain = _plain(value)
+    if isinstance(plain, bool) or not isinstance(plain, list):
+        return None
+    if any(isinstance(item, (list, dict)) for item in plain):
+        return None
+    return [describe_value(item) for item in plain]
+
+
+def describe_value(value):
+    plain = _plain(value)
+    if isinstance(plain, bool):
+        return 'yes' if plain else 'no'
+    if isinstance(plain, (list, dict)):
+        return json.dumps(plain, ensure_ascii=False)
+    return '' if plain is None else str(plain)
+
+
+def _header(rows, key, title):
+    if rows:
+        rows.append(Row(f'{key}:gap', '', 'gap'))
+    rows.append(Row(key, title, 'header'))
+
+
+def _core_overview(session):
+    rows = []
+    _header(rows, 'h:root', 'General')
+    rows.extend(_root_fields(session, [name for name in _ROOT_ORDER if name in CONFIG_FIELDS]))
+    _header(rows, 'h:checks', 'Checks')
+    checks = session.doc.get('checks') or []
+    for index, item in enumerate(checks):
+        ident = describe_value(item.get('id', ''))
+        kind = describe_value(item.get('kind', ''))
+        disabled = 'enabled' in item and _plain(item.get('enabled')) is False
+        label = f'[{kind}]  {ident}'
+        if disabled:
+            label = f'{label}  off'
+        rows.append(Row(
+            f'check:{index}:{ident}', label, 'open',
+            ('item', 'checks', index), deletable=True, detail=label,
+        ))
+    if 'export' in session.doc:
+        _header(rows, 'h:export', 'Export')
+        rows.append(Row('export', 'export', 'open', ('table', 'export'), deletable=True, detail='export'))
+    return rows
+
+
+def _metrics_overview(session):
+    rows = []
+    _header(rows, 'h:storage', 'Storage')
+    if 'storage' in session.doc:
+        rows.append(Row('storage', 'storage', 'open', ('table', 'storage'), deletable=True, detail='storage'))
+        stages = session.doc['storage'].get('stages') or []
+        for index, item in enumerate(stages):
+            age = describe_value(item.get('start_age_seconds', ''))
+            width = describe_value(item.get('bucket_seconds', ''))
+            label = f'stage {index + 1}  {age}s / {width}s'
+            rows.append(Row(
+                f'stage:{index}', label, 'open', ('item', 'storage', 'stages', index),
+                deletable=True, detail=label,
+            ))
+    else:
+        rows.append(Row('storage:missing', 'storage  (not set)', 'header'))
+    _header(rows, 'h:groups', 'Groups')
+    for name in GROUPS:
+        if name not in session.doc:
+            continue
+        interval = session.doc[name].get('interval_seconds', '')
+        label = f'{name}  {describe_value(interval)}s'
+        rows.append(Row(f'group:{name}', label, 'open', ('table', name), deletable=True, detail=label))
+    return rows
+
+
+def _process_overview(session):
+    rows = []
+    _header(rows, 'h:root', 'General')
+    rows.extend(_root_fields(session, [name for name in _PROCESS_ROOT if name in PROCESS_FIELDS]))
+    _header(rows, 'h:storage', 'Storage')
+    if 'storage' in session.doc:
+        rows.append(Row('storage', 'storage', 'open', ('table', 'storage'), deletable=True, detail='storage'))
+    _header(rows, 'h:schedules', 'Schedules')
+    for name in ('tracked', 'census'):
+        if name in session.doc:
+            rows.append(Row(f'schedule:{name}', name, 'open', ('table', name), deletable=True, detail=name))
+    _header(rows, 'h:docker', 'Docker')
+    if 'docker' in session.doc:
+        rows.append(Row('docker', 'docker', 'open', ('table', 'docker'), deletable=True, detail='docker'))
+    _header(rows, 'h:rules', 'Rules')
+    for index, item in enumerate(session.doc.get('rules') or []):
+        ident = describe_value(item.get('id', ''))
+        rows.append(Row(
+            f'rule:{index}:{ident}', ident, 'open', ('item', 'rules', index),
+            deletable=True, detail=ident,
+        ))
+    return rows
+
+
+def _root_fields(session, names):
+    rows = []
+    for name in names:
+        present = name in session.doc
+        value = session.doc.get(name) if present else None
+        rows.append(_field_row(session.module, (name,), name, value, present, locked=name in _LOCKED))
+    return rows
+
+
+def _table_fields(session, table, fields, order):
+    container = session.doc.get(table, {})
+    names = [name for name in order if name in fields]
+    names.extend(sorted(fields - set(names) - {'stages'}))
+    return [
+        _field_row(session.module, (table, name), name, container.get(name), name in container, locked=name in _LOCKED)
+        for name in names
+    ]
+
+
+def _indexed_fields(session, prefix, fields, order):
+    container = session.doc
+    for part in prefix:
+        container = container[part]
+    names = [name for name in order if name in fields]
+    names.extend(sorted(set(fields) - set(names)))
+    rows = []
+    for name in names:
+        present = name in container
+        locked = name in _LOCKED or prefix[0] == 'storage'
+        rows.append(_field_row(
+            session.module, prefix + (name,), name, container.get(name) if present else None, present, locked=locked,
+        ))
+    return rows
+
+
+def _check_rows(session, index):
+    item = session.doc['checks'][index]
+    kind = str(item.get('kind', ''))
+    fields = set(CHECK_FIELDS) | set(KINDS.get(kind, ()))
+    order = ('id', 'kind', 'enabled', 'timeout_seconds', 'warn_after_ms')
+    names = [name for name in order if name in fields]
+    names.extend(sorted(fields - set(names)))
+    return [
+        _field_row(
+            'core', ('checks', index, name), name,
+            item.get(name) if name in item else None, name in item, locked=name in _LOCKED,
+        )
+        for name in names
+    ]
+
+
+def _field_row(module, parts, name, value, present, *, locked):
+    items = scalar_items(value) if present else None
+    if items is not None:
+        shown = ', '.join(items)
+        label = name
+    else:
+        shown = describe_value(value) if present else '(not set)'
+        label = f'{name}  {shown}'
+    pointer = ('field', *parts)
+    fixed = name == 'kind' and parts[:1] == ('checks',)
+    return Row(
+        key='field:' + '.'.join(str(part) for part in parts),
+        label=label,
+        action='fixed' if fixed else 'edit',
+        pointer=pointer,
+        value_kind=value_kind(module, name),
+        deletable=present and not locked,
+        detail=name if items is None else f'{name}  {shown}',
+    )

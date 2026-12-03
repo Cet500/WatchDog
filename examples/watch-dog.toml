@@ -13,10 +13,11 @@ min_free_pct = 10
 min_free_bytes = 1073741824
 
 # Enable and configure this in the owning project.
+enabled = true
 [[checks]]
-id = "site"
+id = "website"
 kind = "http"
-enabled = false
+enabled = true
 url = "http://127.0.0.1:8000"
 warn_after_ms = 2000
 

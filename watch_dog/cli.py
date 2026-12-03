@@ -32,10 +32,48 @@ def default_config_path():
     return config
 
 
+def edit_config_path(module, explicit):
+    if explicit is not None:
+        if not explicit.is_file():
+            raise ConfigError(
+                f'configuration not found: {explicit}. Pass --config PATH to an existing file')
+        return explicit
+    if module == 'metrics':
+        from .metrics.config import MetricsConfigError, default_metrics_config_path
+        try:
+            return default_metrics_config_path()
+        except MetricsConfigError as exc:
+            raise ConfigError(str(exc)) from None
+    if module == 'processes':
+        from .processes.config import ProcessesConfigError, default_processes_config_path
+        try:
+            return default_processes_config_path()
+        except ProcessesConfigError as exc:
+            raise ConfigError(str(exc)) from None
+    return default_config_path()
+
+
+def edit_command(module, explicit):
+    path = edit_config_path(module, explicit)
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print(f'config-edit: not a terminal: {path}', file=sys.stderr)
+        return 2
+    from .config_editor import ConfigEditError, run_config_edit
+    try:
+        return run_config_edit(path, module)
+    except ConfigEditError as exc:
+        print(f'configuration/input error: {exc}', file=sys.stderr)
+        return 2
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(prog='watch-dog',description='Independent service observer')
     subs=parser.add_subparsers(dest='command',required=True)
     subs.add_parser('config-catalog', help='list supported TOML settings as JSON')
+    edit = subs.add_parser('config-edit', help='edit an existing TOML configuration in the terminal')
+    edit.add_argument('module', nargs='?', choices=('core', 'metrics', 'processes'), default='core',
+                      help='core, metrics, or processes (default: core)')
+    edit.add_argument('--config', type=Path, help='existing TOML file')
     for name in ('config-check','once','run','status','history','visual','export'):
         p=subs.add_parser(name)
         p.add_argument('--config', type=Path, help='TOML path (default: .watch-dog-config or watch-dog.toml in the current directory)')
@@ -65,6 +103,12 @@ def main(argv=None):
         from .config_catalog import configuration_catalog
         print(json.dumps(configuration_catalog(), indent=2))
         return 0
+    if args.command == 'config-edit':
+        try:
+            return edit_command(args.module, args.config)
+        except ConfigError as exc:
+            print(f'configuration/input error: {exc}', file=sys.stderr)
+            return 2
     try:
         if args.command=='import-legacy':
             from .legacy import import_legacy

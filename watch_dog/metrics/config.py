@@ -182,6 +182,12 @@ def load_metrics_config(path):
             data = tomllib.load(handle)
     except (OSError, UnicodeError, tomllib.TOMLDecodeError):
         raise MetricsConfigError('cannot read configuration or invalid TOML') from None
+    return metrics_from_mapping(data, path)
+
+
+def metrics_from_mapping(data, path):
+    """Validate a parsed document. `path` is the logical configuration file."""
+    path = Path(path).resolve()
     if not isinstance(data, dict) or set(data) - CONFIG_FIELDS:
         raise MetricsConfigError('unknown configuration field')
     storage = _storage(data.get('storage', {}), path)

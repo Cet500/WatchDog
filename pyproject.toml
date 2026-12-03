@@ -9,6 +9,10 @@ mysql = ["pymysql[rsa]>=1.1,<2"]
 redis = ["redis>=5,<9"]
 visual = ["windows-curses>=2.4.2,<3 ; sys_platform == 'win32'"]
 metrics = ["psutil>=7,<8"]
+config-editor = [
+    "tomlkit>=0.13,<1",
+    "windows-curses>=2.4.2,<3 ; sys_platform == 'win32'",
+]
 
 [project.scripts]
 watch-dog = "watch_dog.cli:main"

@@ -117,6 +117,13 @@ def load_processes_config(path, *, platform=None):
             data = tomllib.load(handle)
     except (OSError, UnicodeError, tomllib.TOMLDecodeError):
         raise ProcessesConfigError('cannot read configuration or invalid TOML') from None
+    return processes_from_mapping(data, path, platform=platform)
+
+
+def processes_from_mapping(data, path, *, platform=None):
+    """Validate a parsed document. `path` is the logical configuration file."""
+    path = Path(path).resolve()
+    platform = sys.platform if platform is None else platform
     if not isinstance(data, dict) or set(data) - CONFIG_FIELDS:
         raise ProcessesConfigError('unknown configuration field')
     project_id = text(data.get('project_id'), 'project_id')

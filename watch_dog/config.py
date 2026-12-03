@@ -193,10 +193,16 @@ def _export_spec(raw, config_path):
 def load_config(path, *, require_runtime=True):
     path = Path(path).resolve()
     try:
-        with path.open('rb') as f:
-            data = tomllib.load(f)
+        with path.open('rb') as handle:
+            data = tomllib.load(handle)
     except (OSError, ValueError):
         raise ConfigError('cannot read configuration or invalid TOML') from None
+    return config_from_mapping(data, path, require_runtime=require_runtime)
+
+
+def config_from_mapping(data, path, *, require_runtime=True):
+    """Validate a parsed document. `path` is the logical configuration file."""
+    path = Path(path).resolve()
     if set(data) - CONFIG_FIELDS:
         raise ConfigError('unknown configuration field')
     project = text(data.get('project_id'), 'project_id')
