@@ -10,6 +10,29 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class EntrypointTests(unittest.TestCase):
+    def test_config_catalog_without_local_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, str(ROOT / 'main.py'), 'config-catalog'],
+                cwd=tmp, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+        catalog = json.loads(result.stdout)
+        self.assertEqual(catalog['version'], 1)
+        modules = catalog['modules']
+        self.assertEqual(set(modules), {'core', 'metrics', 'processes'})
+        self.assertEqual(modules['core']['default_file'], 'watch-dog.toml')
+        self.assertIn('password_env', modules['core']['check_kinds']['mysql'])
+        self.assertIn('warn_after_ms', modules['core']['tables']['checks'])
+        self.assertEqual(modules['metrics']['default_file'], 'watch-dog-metrics.toml')
+        self.assertEqual(
+            modules['metrics']['tables']['network'],
+            ['docker', 'enabled', 'external', 'include', 'interval_seconds'],
+        )
+        self.assertEqual(modules['processes']['default_file'], 'watch-dog-processes.toml')
+        self.assertIn('systemd_unit', modules['processes']['tables']['rules'])
+
     def test_default_config_and_explicit_override(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

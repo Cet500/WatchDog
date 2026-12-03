@@ -17,6 +17,14 @@ class ConfigError(ValueError):
     pass
 
 
+CONFIG_FILENAME = 'watch-dog.toml'
+CONFIG_FIELDS = {
+    'project_id', 'journal_path', 'interval_seconds', 'gap_seconds',
+    'timeout_seconds', 'checks', 'log_path', 'export',
+}
+CHECK_FIELDS = {'id', 'kind', 'enabled', 'timeout_seconds', 'warn_after_ms'}
+EXPORT_FIELDS = {'instance_id', 'root', 'period_seconds'}
+
 KINDS = {
     'http': {'url', 'expected', 'username', 'password_env', 'ca_file'},
     'mysql': {'host', 'port', 'user', 'database', 'password_env', 'ca_file'},
@@ -174,7 +182,7 @@ def _name_list(value, field):
 def _export_spec(raw, config_path):
     if raw is None:
         return None
-    if not isinstance(raw, dict) or set(raw) - {'instance_id', 'root', 'period_seconds'}:
+    if not isinstance(raw, dict) or set(raw) - EXPORT_FIELDS:
         raise ConfigError('unknown export field')
     instance = text(raw['instance_id'], 'export.instance_id') if 'instance_id' in raw else None
     root = (config_path.parent / text(raw['root'], 'export.root')).resolve() if 'root' in raw else None
@@ -189,7 +197,7 @@ def load_config(path, *, require_runtime=True):
             data = tomllib.load(f)
     except (OSError, ValueError):
         raise ConfigError('cannot read configuration or invalid TOML') from None
-    if set(data) - {'project_id', 'journal_path', 'interval_seconds', 'gap_seconds', 'timeout_seconds', 'checks', 'log_path', 'export'}:
+    if set(data) - CONFIG_FIELDS:
         raise ConfigError('unknown configuration field')
     project = text(data.get('project_id'), 'project_id')
     interval = timer(data.get('interval_seconds', 300), 'interval_seconds')
@@ -211,7 +219,7 @@ def load_config(path, *, require_runtime=True):
         if cid in ids or not isinstance(kind,str) or kind not in KINDS:
             raise ConfigError('duplicate check id or unknown kind')
         ids.add(cid)
-        if set(raw) - KINDS[kind] - {'id', 'kind', 'enabled', 'timeout_seconds', 'warn_after_ms'}:
+        if set(raw) - KINDS[kind] - CHECK_FIELDS:
             raise ConfigError(f'check {cid}: unknown field')
         enabled = raw.get('enabled', True)
         if not isinstance(enabled, bool):

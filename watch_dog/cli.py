@@ -5,7 +5,7 @@ import signal
 import sqlite3
 import sys
 import threading
-from .config import load_config, ConfigError
+from .config import CONFIG_FILENAME, load_config, ConfigError
 from .journal import JournalError
 from .log import ObserverLog
 from .reader import read_snapshot, read_history
@@ -18,7 +18,7 @@ def default_config_path():
     try:
         target = pointer.read_text(encoding='utf-8-sig').strip()
     except FileNotFoundError:
-        config = directory / 'watch-dog.toml'
+        config = directory / CONFIG_FILENAME
         if config.is_file():
             return config
         raise ConfigError(f'default configuration not found: {config}. Create it or pass --config PATH') from None
@@ -35,6 +35,7 @@ def default_config_path():
 def main(argv=None):
     parser=argparse.ArgumentParser(prog='watch-dog',description='Independent service observer')
     subs=parser.add_subparsers(dest='command',required=True)
+    subs.add_parser('config-catalog', help='list supported TOML settings as JSON')
     for name in ('config-check','once','run','status','history','visual','export'):
         p=subs.add_parser(name)
         p.add_argument('--config', type=Path, help='TOML path (default: .watch-dog-config or watch-dog.toml in the current directory)')
@@ -60,6 +61,10 @@ def main(argv=None):
     p.add_argument('--generation', required=True)
     p.add_argument('--json', action='store_true')
     args=parser.parse_args(argv)
+    if args.command == 'config-catalog':
+        from .config_catalog import configuration_catalog
+        print(json.dumps(configuration_catalog(), indent=2))
+        return 0
     try:
         if args.command=='import-legacy':
             from .legacy import import_legacy

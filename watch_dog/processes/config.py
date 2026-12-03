@@ -15,6 +15,7 @@ class ProcessesConfigError(ValueError):
 
 PRODUCT_ID = 'watch-dog-processes'
 SCHEMA_VERSION = '1'
+CONFIG_FILENAME = 'watch-dog-processes.toml'
 DEFAULT_TRACKED_SECONDS = 60
 DEFAULT_CENSUS_SECONDS = 600
 DEFAULT_DOCKER_SECONDS = 30
@@ -25,13 +26,13 @@ DEFAULT_TRACKED_TIMEOUT = 20
 DEFAULT_CENSUS_TIMEOUT = 30
 DEFAULT_DOCKER_TIMEOUT = 10
 DEFAULT_MAX_INFLIGHT = 4
-_TOP_FIELDS = {'project_id', 'host_id', 'storage', 'tracked', 'census', 'docker', 'rules'}
-_STORAGE_FIELDS = {
+CONFIG_FIELDS = {'project_id', 'host_id', 'storage', 'tracked', 'census', 'docker', 'rules'}
+STORAGE_FIELDS = {
     'path', 'snapshot_retention_seconds', 'event_retention_seconds', 'sample_retention_seconds',
 }
-_SCHEDULE_FIELDS = {'enabled', 'interval_seconds', 'timeout_seconds'}
-_DOCKER_FIELDS = _SCHEDULE_FIELDS | {'max_inflight'}
-_RULE_FIELDS = {'id', 'enabled', 'systemd_unit', 'executable'}
+SCHEDULE_FIELDS = {'enabled', 'interval_seconds', 'timeout_seconds'}
+DOCKER_FIELDS = SCHEDULE_FIELDS | {'max_inflight'}
+RULE_FIELDS = {'id', 'enabled', 'systemd_unit', 'executable'}
 _UNIT = re.compile(r'^[A-Za-z0-9:_@.+\-]+\.service$')
 _RULE_ID = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
 
@@ -101,7 +102,7 @@ def text(value, field):
 
 
 def default_processes_config_path():
-    path = Path.cwd() / 'watch-dog-processes.toml'
+    path = Path.cwd() / CONFIG_FILENAME
     if not path.is_file():
         raise ProcessesConfigError(
             f'default configuration not found: {path}. Create it or pass --config PATH')
@@ -116,7 +117,7 @@ def load_processes_config(path, *, platform=None):
             data = tomllib.load(handle)
     except (OSError, UnicodeError, tomllib.TOMLDecodeError):
         raise ProcessesConfigError('cannot read configuration or invalid TOML') from None
-    if not isinstance(data, dict) or set(data) - _TOP_FIELDS:
+    if not isinstance(data, dict) or set(data) - CONFIG_FIELDS:
         raise ProcessesConfigError('unknown configuration field')
     project_id = text(data.get('project_id'), 'project_id')
     host_raw = data.get('host_id')
@@ -139,7 +140,7 @@ def _hostname():
 
 
 def _storage(raw, config_path):
-    if not isinstance(raw, dict) or set(raw) - _STORAGE_FIELDS:
+    if not isinstance(raw, dict) or set(raw) - STORAGE_FIELDS:
         raise ProcessesConfigError('storage: unknown field')
     relative = text(raw.get('path', 'data/watch-dog-processes.sqlite3'), 'storage.path')
     target = Path(relative)
@@ -156,7 +157,7 @@ def _storage(raw, config_path):
 
 
 def _schedule(raw, name, default_interval, default_timeout):
-    if not isinstance(raw, dict) or set(raw) - _SCHEDULE_FIELDS:
+    if not isinstance(raw, dict) or set(raw) - SCHEDULE_FIELDS:
         raise ProcessesConfigError(f'{name}: unknown field')
     enabled = _bool(raw.get('enabled', True), f'{name}.enabled')
     return ScheduleSpec(
@@ -167,7 +168,7 @@ def _schedule(raw, name, default_interval, default_timeout):
 
 
 def _docker(raw):
-    if not isinstance(raw, dict) or set(raw) - _DOCKER_FIELDS:
+    if not isinstance(raw, dict) or set(raw) - DOCKER_FIELDS:
         raise ProcessesConfigError('docker: unknown field')
     enabled = _bool(raw.get('enabled', True), 'docker.enabled')
     inflight = raw.get('max_inflight', DEFAULT_MAX_INFLIGHT)
@@ -187,7 +188,7 @@ def _rules(raw, platform):
     rules = []
     seen = set()
     for index, item in enumerate(raw):
-        if not isinstance(item, dict) or set(item) - _RULE_FIELDS:
+        if not isinstance(item, dict) or set(item) - RULE_FIELDS:
             raise ProcessesConfigError(f'rules[{index}]: unknown field')
         rule_id = text(item.get('id'), f'rules[{index}].id')
         if not _RULE_ID.fullmatch(rule_id):

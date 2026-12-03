@@ -13,6 +13,7 @@ class MetricsConfigError(ValueError):
 
 PRODUCT_ID = 'watch-dog-metrics'
 SCHEMA_VERSION = '1'
+CONFIG_FILENAME = 'watch-dog-metrics.toml'
 HOST_TARGET = 'host'
 GROUPS = (
     'cpu', 'memory', 'swap', 'volumes',
@@ -78,13 +79,20 @@ DEFAULT_STAGE_PAIRS = (
     (1296000, 300),
     (2592000, 1800),
 )
-_GROUP_FIELDS = {'enabled', 'interval_seconds'}
-_VOLUME_FIELDS = _GROUP_FIELDS | {'include'}
-_DISK_FIELDS = _GROUP_FIELDS | {'include'}
-_NETWORK_FIELDS = _GROUP_FIELDS | {'include', 'external', 'docker'}
-_TEMPERATURE_FIELDS = _GROUP_FIELDS | {'exclude'}
-_STORAGE_FIELDS = {'path', 'retention_seconds', 'stages'}
-_STAGE_FIELDS = {'start_age_seconds', 'bucket_seconds'}
+_COMMON_GROUP_FIELDS = {'enabled', 'interval_seconds'}
+_EXTRA_GROUP_FIELDS = {
+    'volumes': {'include'},
+    'disk': {'include'},
+    'network': {'include', 'external', 'docker'},
+    'temperature': {'exclude'},
+}
+GROUP_FIELDS = {
+    name: _COMMON_GROUP_FIELDS | _EXTRA_GROUP_FIELDS.get(name, set())
+    for name in GROUPS
+}
+CONFIG_FIELDS = {'storage', *GROUPS}
+STORAGE_FIELDS = {'path', 'retention_seconds', 'stages'}
+STAGE_FIELDS = {'start_age_seconds', 'bucket_seconds'}
 _DRIVE = re.compile(r'^([A-Za-z]):(?:[\\/]+(.*))?$')
 
 
@@ -160,7 +168,7 @@ def effective_stages(interval_seconds, stages):
 
 
 def default_metrics_config_path():
-    path = Path.cwd() / 'watch-dog-metrics.toml'
+    path = Path.cwd() / CONFIG_FILENAME
     if not path.is_file():
         raise MetricsConfigError(
             f'default configuration not found: {path}. Create it or pass --config PATH')
@@ -174,23 +182,13 @@ def load_metrics_config(path):
             data = tomllib.load(handle)
     except (OSError, UnicodeError, tomllib.TOMLDecodeError):
         raise MetricsConfigError('cannot read configuration or invalid TOML') from None
-    if not isinstance(data, dict) or set(data) - {'storage', *GROUPS}:
+    if not isinstance(data, dict) or set(data) - CONFIG_FIELDS:
         raise MetricsConfigError('unknown configuration field')
     storage = _storage(data.get('storage', {}), path)
     groups = []
     for name in GROUPS:
         raw = data.get(name, {})
-        if name == 'volumes':
-            allowed = _VOLUME_FIELDS
-        elif name == 'disk':
-            allowed = _DISK_FIELDS
-        elif name == 'network':
-            allowed = _NETWORK_FIELDS
-        elif name == 'temperature':
-            allowed = _TEMPERATURE_FIELDS
-        else:
-            allowed = _GROUP_FIELDS
-        if not isinstance(raw, dict) or set(raw) - allowed:
+        if not isinstance(raw, dict) or set(raw) - GROUP_FIELDS[name]:
             raise MetricsConfigError(f'{name}: unknown field')
         enabled = raw.get('enabled', True)
         if not isinstance(enabled, bool):
@@ -210,7 +208,7 @@ def load_metrics_config(path):
 
 
 def _storage(raw, config_path):
-    if not isinstance(raw, dict) or set(raw) - _STORAGE_FIELDS:
+    if not isinstance(raw, dict) or set(raw) - STORAGE_FIELDS:
         raise MetricsConfigError('storage: unknown field')
     relative = raw.get('path', 'data/watch-dog-metrics.sqlite3')
     if not isinstance(relative, str) or not relative.strip() or '\x00' in relative or len(relative) > 1000:
@@ -231,7 +229,7 @@ def _stages(raw):
         raise MetricsConfigError('storage.stages: array required')
     stages = []
     for item in raw:
-        if not isinstance(item, dict) or set(item) - _STAGE_FIELDS:
+        if not isinstance(item, dict) or set(item) - STAGE_FIELDS:
             raise MetricsConfigError('storage.stages: unknown field')
         age = whole_seconds(item.get('start_age_seconds'), 'storage.stages.start_age_seconds', minimum=0)
         width = whole_seconds(item.get('bucket_seconds'), 'storage.stages.bucket_seconds', minimum=1)
