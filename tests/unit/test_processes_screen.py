@@ -13,7 +13,7 @@ from watch_dog.processes.reader import open_reader
 from watch_dog.processes.screen import ProcessesScreen, _metric_table, _sample_table
 from watch_dog.processes.sources import GroupDraft, ProcessFact, process_identity
 from watch_dog.processes.storage import ProcessesStore
-from watch_dog.visual import Board, run_visual
+from watch_dog.visual import Board, CursesScreen, display_width, run_visual
 
 
 def _worker(pid, started, cpu, read_bytes=50):
@@ -55,10 +55,10 @@ class ScriptedScreen:
     def size(self):
         return self.rows, self.cols
 
-    def draw(self, lines):
+    def draw(self, lines, caret=None):
         self.frames.append(list(lines))
 
-    def get_key(self, _timeout):
+    def get_key(self, _timeout, mode=None):
         if not self.keys:
             return 'quit'
         return self.keys.pop(0)
@@ -449,6 +449,400 @@ class ProcessesScreenTests(unittest.TestCase):
         self.assertEqual(run_visual(config, script, processes_path=path, refresh=60), 0)
         self.assertIn('gap', script.text())
         self.assertFalse(journal.exists())
+
+    def test_find_matches_the_start_of_a_name(self):
+        screen = ProcessesScreen(self._search_db())
+        screen.refresh()
+        _header, items, _scroll, hint = screen.view(24, 160, 'demo')
+        self.assertIn('f find', hint)
+        self.assertIn('nginx', _names(screen))
+        self.assertIn('my-daemon', _names(screen))
+        screen.handle('find')
+        screen.handle(('text', 'd'))
+        self.assertEqual(_names(screen), [
+            'docker-proxy', 'daemon-tools', 'Daemon-Tools', 'database', 'dbus', 'docker'])
+        self.assertNotIn('my-daemon', _names(screen))
+        self.assertNotIn('nginx', _names(screen))
+        self.assertNotIn('web', _names(screen))
+        screen.handle(('text', 'a'))
+        self.assertEqual(_names(screen), ['daemon-tools', 'Daemon-Tools', 'database'])
+        self.assertNotIn('docker', _headers(screen))
+        self.assertNotIn('dbus', _names(screen))
+        self.assertEqual(_headers(screen), ['processes', 'tracked', 'census'])
+        screen.handle('backspace')
+        self.assertEqual(screen.draft, 'd')
+        self.assertIn('dbus', _names(screen))
+        self.assertIn('docker', _headers(screen))
+        screen.handle(('text', 'A'))
+        self.assertIn('Daemon-Tools', _names(screen))
+        self.assertNotIn('my-daemon', _names(screen))
+        screen.handle('backspace')
+        screen.handle('backspace')
+        self.assertEqual(screen.draft, '')
+        self.assertIn('nginx', _names(screen))
+        self.assertIn('web', _names(screen))
+        self.assertIn('docker', _headers(screen))
+        self.assertIn('processes', _headers(screen))
+        screen.handle(('text', 'd'))
+        screen.handle(('text', 'b'))
+        self.assertEqual(_names(screen), ['dbus'])
+        self.assertEqual(_headers(screen), ['processes', 'census'])
+        screen.handle('backspace')
+        screen.handle('backspace')
+        for char in 'zzz':
+            screen.handle(('text', char))
+        _header, items, _scroll, hint = screen.view(24, 160, 'demo')
+        self.assertEqual(items, ['No matches'])
+        self.assertIn('sources', '\n'.join(str(line) for line in _header))
+        self.assertNotIn('processes', '\n'.join(str(line) for line in items))
+        screen.handle('enter')
+        self.assertFalse(screen.finding)
+        self.assertFalse(screen.opened)
+        screen.handle('enter')
+        self.assertFalse(screen.opened)
+        screen.handle('find')
+        self.assertEqual(screen.draft, 'zzz')
+        self.assertEqual(screen.caret, 3)
+        for _ in range(3):
+            screen.handle('backspace')
+        screen.handle(('text', '7'))
+        self.assertEqual(items_text(screen), ['No matches'])
+        broken = ProcessesScreen(self.root / 'missing.sqlite3')
+        broken.refresh()
+        self.assertIn('cannot open', broken.message)
+        shown = '\n'.join(broken.view(24, 80, 'demo')[0])
+        self.assertIn('Processes unavailable.', shown)
+        self.assertIn(broken.message, shown)
+
+    def test_find_follows_identity_through_refresh_cancel_and_the_card(self):
+        path = self._search_db()
+        screen = ProcessesScreen(path)
+        screen.refresh()
+        self._type(screen, 'da')
+        screen.handle('enter')
+        while screen.rows[screen.selected]['name'] != 'database':
+            screen.handle('down')
+        chosen = screen.selected_key
+        self._add_group('daemon')
+        screen.refresh()
+        self.assertTrue(screen.query == 'da')
+        self.assertEqual(screen.selected_key, chosen)
+        self.assertEqual(screen.rows[screen.selected]['name'], 'database')
+        self.assertIn('daemon', _names(screen))
+        screen.handle('enter')
+        header, _items, _scroll, _hint = screen.view(30, 160, 'demo')
+        self.assertTrue(screen.opened)
+        self.assertIn('database', '\n'.join(str(line) for line in header))
+        self.assertTrue(screen.close_detail())
+        self.assertFalse(screen.opened)
+        self.assertEqual(screen.query, 'da')
+        self.assertEqual(screen.rows[screen.selected]['name'], 'database')
+        journal = self.root / 'journal.sqlite3'
+        config = Config('demo', journal, 300, 600, (CheckSpec('web', 'http', True, 5, None, 'web', {}),))
+        board = Board(config, processes_path=path)
+        board.refresh()
+        board.handle('processes')
+        board.processes.handle('find')
+        board.processes.handle(('text', 'd'))
+        board.handle('back')
+        self.assertEqual(board.mode, 'processes')
+        self.assertFalse(board.processes.finding)
+        self.assertEqual(board.processes.query, '')
+        self.assertIn('nginx', _names(board.processes))
+        board.processes.handle('find')
+        board.processes.handle(('text', 'd'))
+        board.processes.handle('enter')
+        board.processes.handle('find')
+        board.processes.handle(('text', 'a'))
+        board.handle('back')
+        self.assertEqual(board.mode, 'processes')
+        self.assertEqual(board.processes.query, 'd')
+        self.assertIn('dbus', _names(board.processes))
+        self.assertNotIn('nginx', _names(board.processes))
+        while board.processes.rows[board.processes.selected]['name'] != 'database':
+            board.processes.handle('down')
+        board.processes.handle('enter')
+        board.handle('back')
+        self.assertFalse(board.processes.opened)
+        self.assertEqual(board.processes.query, 'd')
+        self.assertEqual(board.processes.rows[board.processes.selected]['name'], 'database')
+        board.handle('back')
+        self.assertEqual(board.processes.query, '')
+        self.assertEqual(board.mode, 'processes')
+        board.handle('back')
+        self.assertEqual(board.mode, 'checks')
+        self._replace_census('dbus', 'nginx', 'docker')
+        screen.refresh()
+        self.assertNotIn('database', _names(screen))
+        self.assertEqual(screen.rows[screen.selected]['name'], _names(screen)[0])
+        self.assertFalse(screen.opened)
+        screen.handle('enter')
+        self.assertTrue(screen.opened)
+        screen.close_detail()
+
+    def test_find_filters_hundreds_of_rows_without_another_read(self):
+        store = ProcessesStore(_config(self.root))
+        try:
+            facts = [
+                ProcessFact(index + 1, index + 1, f'proc-{index:03d}', '/bin/p', 1, 1, 1.0, 1, None, None, False)
+                for index in range(300)]
+            facts.append(ProcessFact(900, 900, 'daemon-tools', '/bin/daemon-tools', 1, 1, 1.0, 1, None, None, False))
+            facts.append(ProcessFact(901, 901, 'Daemon-Tools', '/bin/Daemon-Tools', 1, 1, 1.0, 1, None, None, False))
+            store.publish_census(10, 10, 'ok', facts)
+        finally:
+            store.close()
+        screen = ProcessesScreen(self.root / 'processes.sqlite3')
+        screen.refresh()
+        self.assertGreaterEqual(len(_names(screen)), 300)
+        with patch('watch_dog.processes.screen.open_reader') as screen_open, \
+                patch('watch_dog.processes.reader.open_reader') as reader_open:
+            screen.handle('find')
+            screen.handle(('text', 'd'))
+            screen.handle(('text', 'a'))
+            screen.handle('backspace')
+            screen_open.assert_not_called()
+            reader_open.assert_not_called()
+        self.assertEqual(_names(screen), ['daemon-tools', 'Daemon-Tools'])
+        screen.handle(('text', 'a'))
+        self.assertEqual(_names(screen), ['daemon-tools', 'Daemon-Tools'])
+
+    def test_find_keeps_the_caret_inside_a_narrow_field(self):
+        path = self._search_db()
+        journal = self.root / 'journal.sqlite3'
+        config = Config('demo', journal, 300, 600, (CheckSpec('web', 'http', True, 5, None, 'web', {}),))
+        board = Board(config, processes_path=path)
+        board.refresh()
+        board.handle('processes')
+        board.processes.handle('find')
+        for char in 'dab':
+            board.processes.handle(('text', char))
+        board.processes.handle('left')
+        board.processes.handle('delete')
+        self.assertEqual(board.processes.draft, 'da')
+        board.processes.handle('home')
+        board.processes.handle(('text', 'x'))
+        board.processes.handle('end')
+        board.processes.handle(('text', 'z'))
+        self.assertEqual(board.processes.draft, 'xdaz')
+        board.processes.draft = 'daemon-tools-extra'
+        board.processes.caret = 8
+        wide = board.lines(24, 80)
+        self.assertEqual(wide[-1], 'Find: daemon-tools-extra')
+        self.assertEqual(board.caret, (len(wide) - 1, len('Find: ') + 8))
+        narrow = board.lines(12, 16)
+        self.assertEqual(board.processes.draft, 'daemon-tools-extra')
+        self.assertEqual(board.processes.caret, 8)
+        self.assertLessEqual(display_width(narrow[-1]), 15)
+        y, x = board.caret
+        self.assertEqual(y, len(narrow) - 1)
+        self.assertLess(x, 16)
+        self.assertGreaterEqual(x, len('Find: '))
+        self.assertEqual(narrow[-1][x], 'o')
+        board.processes.caret = len(board.processes.draft)
+        squeezed = board.lines(8, 12)
+        self.assertEqual(board.processes.draft, 'daemon-tools-extra')
+        self.assertLess(board.caret[1], 12)
+        self.assertLessEqual(display_width(squeezed[-1]), 11)
+        self.assertIn(board.processes.draft[-1], squeezed[-1])
+
+    def test_find_keys_reach_the_query_through_visual(self):
+        path = self._search_db()
+        journal = self.root / 'journal.sqlite3'
+        config = Config('demo', journal, 300, 600, (CheckSpec('web', 'http', True, 5, None, 'web', {}),))
+        reads = []
+        from watch_dog.processes import screen as screen_module
+        screen_open = screen_module.open_reader
+
+        def count_screen(target):
+            reads.append('screen')
+            return screen_open(target)
+
+        def count_reader(target):
+            reads.append('reader')
+            return open_reader(target)
+
+        curses = _find_curses()
+        raw = [ord('p'), ord('F'), ord('q'), ord('m'), ord('p'), ord('f'), 'idle', 27, ord('q')]
+        relay = _RelayScreen(raw, curses, on_idle=lambda: self._add_group('delta'), counter=lambda: len(reads))
+        with patch('watch_dog.processes.screen.open_reader', count_screen), \
+                patch('watch_dog.processes.reader.open_reader', count_reader):
+            self.assertEqual(run_visual(config, relay, processes_path=path, refresh=60), 0)
+        find_line = 'Find: qmpf'
+        found = next(index for index, frame in enumerate(relay.frames) if any(line == find_line for line in frame))
+        self.assertIsNotNone(relay.carets[found])
+        y, x = relay.carets[found]
+        self.assertEqual(relay.frames[found][y][x - 1], 'f')
+        self.assertTrue(any(line == find_line for line in relay.frames[found + 1]))
+        restored = relay.frames[relay.keys.index('back') + 1]
+        self.assertIn('nginx', '\n'.join(restored))
+        self.assertFalse(any(line.startswith('Find:') for line in restored))
+        typed = [count for key, count in zip(relay.keys, relay.reads) if isinstance(key, tuple)]
+        self.assertEqual(typed, [typed[0]] * 4)
+        idle_at = relay.keys.index(None)
+        self.assertEqual(relay.modes[idle_at], 'find')
+        self.assertGreater(relay.reads[idle_at + 1], relay.reads[idle_at])
+        self.assertTrue(any(line == find_line for line in relay.frames[idle_at + 1]))
+
+    def _search_db(self):
+        store = ProcessesStore(_config(self.root))
+        try:
+            daemon = ProcessFact(10, 1, 'daemon-tools', '/bin/daemon-tools', 1, 1, 1.0, 10, 1, 1, True)
+            draft = GroupDraft(
+                'daemon-tools', 'group:host-a:daemon-tools:root:10:1', 'daemon-tools',
+                1, 10, (process_identity('host-a', daemon),), False)
+            store.publish_tracked(
+                60, 60, 'ok', 'ok', (daemon,), (draft,), ('daemon-tools',), ('daemon-tools',), False, 60)
+            store.publish_census(600, 600, 'ok', (
+                ProcessFact(1, 1, 'database', '/bin/database', 1, 1, 1.0, 1, None, None, False),
+                ProcessFact(2, 2, 'dbus', '/bin/dbus', 1, 1, 1.0, 1, None, None, False),
+                ProcessFact(3, 3, 'docker', '/bin/docker', 1, 1, 1.0, 1, None, None, False),
+                ProcessFact(5, 5, 'my-daemon', '/bin/my-daemon', 1, 1, 1.0, 1, None, None, False),
+                ProcessFact(6, 6, 'Daemon-Tools', '/bin/Daemon-Tools', 1, 1, 1.0, 1, None, None, False),
+                ProcessFact(7, 7, 'nginx', '/bin/nginx', 1, 1, 1.0, 1, None, None, False),
+            ))
+            started = '2026-11-23T01:00:00.000000000Z'
+            store.publish_docker(30, 30, DockerPoll('ok', (
+                ContainerObservation('c1', 'web', started, True, 1.0, 4096, 10, 10, None, None),
+                ContainerObservation('c2', 'docker-proxy', started, True, 1.0, 4096, 10, 10, None, None),
+            ), None, True), 30)
+        finally:
+            store.close()
+        return self.root / 'processes.sqlite3'
+
+    def _add_group(self, name):
+        store = ProcessesStore(_config(self.root))
+        try:
+            fact = ProcessFact(40, 40, name, '/bin/' + name, 1, 1, 1.0, 10, None, None, False)
+            draft = GroupDraft(
+                name, f'group:host-a:{name}:root:40:40', name, 40, 40,
+                (process_identity('host-a', fact),), True)
+            store.publish_tracked(
+                180, 180, 'ok', 'ok', (fact,), (draft,), (name,), ('daemon-tools', name), False, 60)
+        finally:
+            store.close()
+
+    def _replace_census(self, *names):
+        store = ProcessesStore(_config(self.root))
+        try:
+            facts = tuple(
+                ProcessFact(index + 1, index + 1, name, '/bin/' + name, 1, 1, 1.0, 1, None, None, False)
+                for index, name in enumerate(names))
+            store.publish_census(900, 900, 'ok', facts)
+        finally:
+            store.close()
+
+    def _type(self, screen, text):
+        screen.handle('find')
+        for char in text:
+            screen.handle(('text', char))
+
+
+def _names(screen):
+    return [row['name'] for row in screen.rows if not row['header']]
+
+
+def _headers(screen):
+    return [row['line'] for row in screen.rows if row['header']]
+
+
+def items_text(screen):
+    _header, items, _scroll, _hint = screen.view(24, 160, 'demo')
+    return [str(line) for line in items]
+
+
+class _RelayScreen:
+    def __init__(self, raw, curses, on_idle=None, counter=None):
+        self.inner = CursesScreen(_KeyWindow(raw), curses)
+        self.frames = []
+        self.carets = []
+        self.modes = []
+        self.keys = []
+        self.reads = []
+        self.on_idle = on_idle
+        self.counter = counter or (lambda: 0)
+        self.rows = 24
+        self.cols = 120
+
+    def size(self):
+        return self.rows, self.cols
+
+    def draw(self, lines, caret=None):
+        self.frames.append([str(line) for line in lines])
+        self.carets.append(caret)
+
+    def get_key(self, timeout, mode=None):
+        self.modes.append(mode)
+        self.reads.append(self.counter())
+        pending = self.inner.window.pending
+        if pending and pending[0] == 'idle':
+            pending.pop(0)
+            self.keys.append(None)
+            if self.on_idle is not None:
+                hook = self.on_idle
+                self.on_idle = None
+                hook()
+            return None
+        # A lone Esc waits for a sequence. Hide the following key until that wait ends.
+        if pending and pending[0] == 27:
+            rest = pending[1:]
+            del pending[1:]
+            key = self.inner.get_key(timeout, mode)
+            pending.extend(rest)
+            self.keys.append(key)
+            return key
+        key = self.inner.get_key(timeout, mode)
+        self.keys.append(key)
+        return key
+
+    def close(self):
+        self.inner.close()
+
+
+class _KeyWindow:
+    def __init__(self, pending):
+        self.pending = list(pending)
+
+    def timeout(self, _ms):
+        return None
+
+    def getch(self):
+        if not self.pending:
+            return -1
+        return self.pending.pop(0)
+
+    def keypad(self, _on):
+        return None
+
+
+def _find_curses():
+    class Curses:
+        KEY_UP = 259
+        KEY_DOWN = 258
+        KEY_LEFT = 260
+        KEY_RIGHT = 261
+        KEY_ENTER = 343
+        KEY_BACKSPACE = 263
+        KEY_PPAGE = 339
+        KEY_NPAGE = 338
+        KEY_RESIZE = 410
+        KEY_A2 = 450
+        KEY_C2 = 456
+        KEY_B1 = 452
+        KEY_B3 = 454
+        KEY_A3 = 451
+        KEY_C3 = 457
+        KEY_HOME = 262
+        KEY_END = 360
+        KEY_DC = 330
+        error = Exception
+
+        def curs_set(self, _value):
+            return 0
+
+        def has_colors(self):
+            return False
+
+    return Curses()
 
 
 def _yellow(line):

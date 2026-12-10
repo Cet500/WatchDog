@@ -17,6 +17,7 @@ from watch_dog.config import CheckSpec, Config, load_config
 from watch_dog.journal import Journal
 from watch_dog.model import ProbeResult, utc_now
 from watch_dog.reader import read_history, read_snapshot
+from watch_dog.terminal_output import WindowsOutput
 from watch_dog.visual import (
     Board, CursesScreen, COLUMNS, Painted, byte_text, clip, clock_text, display_width, duration_text, format_history, history_header, human_detail, line_colors, load_bar, load_colors, ms_text, slice_width, table_line, table_offsets,
     run_visual, terminal_main, translate_key,
@@ -36,10 +37,10 @@ class ScriptedScreen:
     def size(self):
         return self.rows, self.cols
 
-    def draw(self, lines):
+    def draw(self, lines, caret=None):
         self.frames.append(list(lines))
 
-    def get_key(self, timeout):
+    def get_key(self, timeout, mode=None):
         self.timeouts.append(timeout)
         if self.on_key:
             self.on_key(self)
@@ -106,8 +107,34 @@ class KeyTests(unittest.TestCase):
         self.assertEqual(translate_key(curses, 9), 'tab')
         self.assertEqual(translate_key(curses, ord('+')), 'zoom-in')
         self.assertEqual(translate_key(curses, ord('-')), 'zoom-out')
+        self.assertEqual(translate_key(curses, ord('f')), 'find')
+        self.assertEqual(translate_key(curses, ord('F')), 'find')
+        self.assertEqual(translate_key(curses, ord('q'), 'find'), ('text', 'q'))
+        self.assertEqual(translate_key(curses, ord('m'), 'find'), ('text', 'm'))
+        self.assertEqual(translate_key(curses, ord('p'), 'find'), ('text', 'p'))
+        self.assertEqual(translate_key(curses, ord('f'), 'find'), ('text', 'f'))
+        self.assertEqual(translate_key(curses, ord(' '), 'find'), ('text', ' '))
+        self.assertEqual(translate_key(curses, 10, 'find'), 'enter')
+        self.assertEqual(translate_key(curses, 127, 'find'), 'backspace')
+        self.assertEqual(translate_key(curses, 8, 'find'), 'backspace')
+        self.assertEqual(translate_key(curses, 8), 'back')
         self.assertIsNone(translate_key(curses, ord('j')))
         self.assertIsNone(translate_key(curses, ord('k')))
+        self.assertEqual(self.screen(curses, [ord('q')]).get_key(2, 'find'), ('text', 'q'))
+        self.assertEqual(self.screen(curses, [ord('m')]).get_key(2, 'find'), ('text', 'm'))
+        self.assertEqual(self.screen(curses, [ord('p')]).get_key(2, 'find'), ('text', 'p'))
+        self.assertEqual(self.screen(curses, [ord('f')]).get_key(2, 'find'), ('text', 'f'))
+        self.assertEqual(self.screen(curses, [27]).get_key(2, 'find'), 'back')
+        self.assertEqual(self.screen(curses, [27, ord('['), ord('H')]).get_key(2, 'find'), 'home')
+        self.assertEqual(self.screen(curses, [27, ord('['), ord('F')]).get_key(2, 'find'), 'end')
+        self.assertEqual(self.screen(curses, [27, ord('['), ord('3'), ord('~')]).get_key(2, 'find'), 'delete')
+        self.assertEqual(self.screen(curses, [27, ord('['), ord('1'), ord('~')]).get_key(2, 'find'), 'home')
+        self.assertEqual(self.screen(curses, [27, ord('['), ord('4'), ord('~')]).get_key(2, 'find'), 'end')
+        self.assertEqual(self.screen(curses, [224, 71]).get_key(2, 'find'), 'home')
+        self.assertEqual(self.screen(curses, [224, 79]).get_key(2, 'find'), 'end')
+        self.assertEqual(self.screen(curses, [0, 83]).get_key(2, 'find'), 'delete')
+        self.assertEqual(self.screen(curses, [27, ord('['), ord('A')]).get_key(2, 'find'), 'up')
+        self.assertIsNone(self.screen(curses, [224, 71]).get_key(2))
         self.assertEqual(self.screen(curses, [27, ord('['), ord('A')]).get_key(2), 'up')
         self.assertEqual(self.screen(curses, [27, ord('['), ord('B')]).get_key(2), 'down')
         self.assertEqual(self.screen(curses, [27, -1, -1, ord('['), ord('A')]).get_key(2), 'up')
@@ -122,6 +149,68 @@ class KeyTests(unittest.TestCase):
         self.assertEqual(self.screen(curses, [224, 73]).get_key(2), 'pageup')
         self.assertEqual(self.screen(curses, [224, 75]).get_key(2), 'left')
         self.assertEqual(self.screen(curses, [224, 77]).get_key(2), 'right')
+
+    def test_find_field_places_the_terminal_cursor(self):
+        moved = []
+        shown = []
+
+        class Window:
+            def keypad(self, _on):
+                return None
+
+            def getmaxyx(self):
+                return 8, 40
+
+            def erase(self):
+                return None
+
+            def addnstr(self, y, x, text, n, attr=0):
+                shown.append((y, x, text[:n]))
+
+            def noutrefresh(self):
+                return None
+
+            def move(self, y, x):
+                moved.append((y, x))
+
+            def leaveok(self, _flag):
+                return None
+
+        class Curses:
+            error = Exception
+
+            def curs_set(self, value):
+                shown.append(('cursor', value))
+                return 0
+
+            def doupdate(self):
+                return None
+
+            def has_colors(self):
+                return False
+
+        screen = CursesScreen(Window(), Curses())
+        screen.draw(['Find: da'], (7, 8))
+        self.assertEqual(moved, [(7, 8)])
+        self.assertTrue(screen.cursor_visible)
+        self.assertIn(('cursor', 1), shown)
+        screen.draw(['list'], None)
+        self.assertFalse(screen.cursor_visible)
+        screen.close()
+
+    def test_windows_find_repaints_text_before_positioning_the_cursor(self):
+        screen = self.screen(type('Curses', (), {'error': Exception}), [])
+        screen.size = lambda: (2, 40)
+        stream = io.StringIO()
+        screen.windows_output = WindowsOutput(stream, lambda: None, {})
+        screen.draw(['processes', 'Find: da'], (1, 7))
+        frame = stream.getvalue()
+        self.assertIn('Find: da', frame)
+        self.assertTrue(frame.endswith('\x1b[2;8H\x1b[?25h'))
+        screen.draw(['processes', 'Find: d'], (1, 6))
+        after_delete = stream.getvalue()[len(frame):]
+        self.assertIn('Find: d', after_delete)
+        self.assertTrue(after_delete.endswith('\x1b[2;7H\x1b[?25h'))
 
     def screen(self, curses, keys):
         class Keys:
@@ -1050,7 +1139,7 @@ class VisualBoardTests(unittest.TestCase):
         thread.start()
         screen = ScriptedScreen([None])
 
-        def explode(timeout):
+        def explode(timeout, mode=None):
             screen.timeouts.append(timeout)
             raise RuntimeError('visual display failed')
 

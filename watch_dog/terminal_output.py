@@ -1,24 +1,23 @@
 """Render Windows frames and their cursor together through the terminal."""
 
 import sys
-
-from .model import _char_width
+import unicodedata
+from itertools import groupby
 
 
 _ENABLE_PROCESSED_OUTPUT = 0x0001
 _ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
-_STYLES = {
-    'header': '1;96', 'key': '38;2;192;192;192', 'value': '92',
-    'missing': '38;2;176;176;176', 'env': '95', 'changed': '1;97', 'white': '97',
-    'warn': '93', 'error': '91', 'hint': '2;97',
-    'add': '92', 'remove': '91', 'chosen': '1;30;46',
-}
 _SELECTED = ';48;2;38;38;38'
 
 
-def open_windows_output():
+def open_windows_output(window, curses, styles):
     if sys.platform != 'win32':
         return None
+
+    # Finish PDCurses setup before enabling VT output on its active buffer.
+    # Its first refresh can otherwise reset the console mode or repaint a frame.
+    window.noutrefresh()
+    curses.doupdate()
 
     import ctypes
     from ctypes import wintypes
@@ -40,13 +39,14 @@ def open_windows_output():
     ):
         stream.close()
         return None
-    return WindowsOutput(stream, lambda: kernel.SetConsoleMode(handle, mode.value))
+    return WindowsOutput(stream, lambda: kernel.SetConsoleMode(handle, mode.value), styles)
 
 
 class WindowsOutput:
-    def __init__(self, stream, restore_mode):
+    def __init__(self, stream, restore_mode, styles):
         self.stream = stream
         self.restore_mode = restore_mode
+        self.styles = styles
 
     def draw(self, lines, caret, rows, cols):
         # Mixing console-buffer writes with terminal commands lets ConPTY
@@ -54,7 +54,7 @@ class WindowsOutput:
         frame = ['\x1b[?25l']
         for row in range(rows):
             line = lines[row] if row < len(lines) else ''
-            frame.extend((f'\x1b[{row + 1};1H', _render_line(line, max(0, cols - 1))))
+            frame.extend((f'\x1b[{row + 1};1H', _render_line(line, max(0, cols - 1), self.styles)))
         if caret is not None:
             row, column = caret
             frame.append(f'\x1b[{row + 1};{column + 1}H\x1b[?25h')
@@ -72,23 +72,29 @@ class WindowsOutput:
         self.stream.flush()
 
 
-def _render_line(line, width):
+def _render_line(line, width, styles):
     used = 0
     end = 0
     for ch in line:
-        used += _char_width(ch)
+        if ch.isprintable() and not unicodedata.combining(ch):
+            used += 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
         if used > width:
             break
         end += 1
     selected = _SELECTED if getattr(line, 'marked', False) else ''
     base = f'\x1b[0{selected}m'
     parts = [base, '\x1b[K']
-    offset = 0
+    attributes = [''] * end
     for start, stop, name in getattr(line, 'spans', ()):
-        if start >= end:
-            break
-        parts.extend((line[offset:start], f'\x1b[0;{_STYLES.get(name, "39")}{selected}m',
-                      line[start:min(stop, end)], base))
-        offset = stop
-    parts.extend((line[offset:end], '\x1b[0m'))
+        style = styles.get(name)
+        if style is not None:
+            for index in range(max(0, start), min(stop, end)):
+                attributes[index] = style
+    current = ''
+    for style, run in groupby(zip(line[:end], attributes), key=lambda item: item[1]):
+        if style != current:
+            parts.append(f'\x1b[0;{style}{selected}m' if style else base)
+            current = style
+        parts.append(''.join(ch for ch, _ in run))
+    parts.append('\x1b[0m')
     return ''.join(parts)

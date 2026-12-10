@@ -5,7 +5,8 @@ from .reader import open_reader, read_latest
 from .storage import ProcessesStorageError
 
 
-HINT_PROCESSES = 'up down  Enter  Esc  q'
+HINT_PROCESSES = 'up down  Enter  Esc  q  f find'
+FIND_PROMPT = 'Find: '
 HINT_DETAIL = 'up down history  Esc  q'
 HINT_METRIC = 'up down metric  left right  + - scale  Tab events  Esc  q'
 HINT_EVENTS = 'up down events  left right  + - scale  Tab samples  Esc  q'
@@ -52,6 +53,14 @@ class ProcessesScreen:
         self.detail_error = ''
         self.clipped = False
         self._single_section = False
+        self.query = ''
+        self.draft = ''
+        self.draft_origin = ''
+        self.finding = False
+        self.caret = 0
+        self.caret_view = 0
+        self.find_column = 0
+        self._all_rows = []
         self.state = 'unset' if path is None else 'unread'
         self.message = ''
         self.now = None
@@ -61,8 +70,10 @@ class ProcessesScreen:
         if self.path is None:
             self.state = 'unset'
             self.rows = []
+            self._all_rows = []
             self.sources = []
             self.opened = False
+            self.finding = False
             return
         previous = self.selected_key
         was_open = self.opened
@@ -74,32 +85,19 @@ class ProcessesScreen:
             self.state = 'unavailable'
             self.message = str(exc)
             self.rows = []
+            self._all_rows = []
             self.sources = []
             self.opened = False
             return
-        self.rows = _compose_rows(latest, census, self.sources, self.now)
-        selectable = _selectable(self.rows)
-        if not selectable and not self.sources:
+        self._all_rows = _compose_rows(latest, census, self.sources, self.now)
+        if not _selectable(self._all_rows) and not self.sources:
             self.state = 'empty'
+            self.rows = []
             self.opened = False
             self.selected_key = None
             return
         self.state = 'ready'
-        if not selectable:
-            self.selected = 0
-            self.selected_key = None
-            self.opened = False
-            return
-        self.selected = next(
-            (index for index in selectable
-             if (self.rows[index]['kind'], self.rows[index]['identity_key']) == previous),
-            selectable[0])
-        self.selected_key = (self.rows[self.selected]['kind'], self.rows[self.selected]['identity_key'])
-        if was_open and self.selected_key == previous:
-            self.opened = True
-            self._load_detail()
-        else:
-            self.opened = False
+        self._show(previous, was_open)
 
     def close_detail(self):
         if not self.opened:
@@ -108,8 +106,34 @@ class ProcessesScreen:
         self.scroll = 0
         return True
 
+    def handle_back(self):
+        """Consume Esc while a query is being typed or is already applied."""
+        if self.finding:
+            self.draft = self.draft_origin
+            self.caret = len(self.draft)
+            self.caret_view = 0
+            self.finding = False
+            if self.state == 'ready':
+                self._show(self.selected_key, False)
+            return True
+        if self.query and not self.opened:
+            self.query = ''
+            self.draft = ''
+            self.caret = 0
+            self.caret_view = 0
+            if self.state == 'ready':
+                self._show(self.selected_key, False)
+            return True
+        return False
+
     def handle(self, key):
+        if self.finding and not self.opened:
+            self._edit_query(key)
+            return
         if self.state != 'ready':
+            return
+        if key == 'find' and not self.opened:
+            self._open_find()
             return
         if self.opened:
             labels = [item['label'] for item in _measured(self.samples)]
@@ -178,6 +202,75 @@ class ProcessesScreen:
         row = self.rows[self.selected]
         self.selected_key = (row['kind'], row['identity_key'])
 
+    def _open_find(self):
+        self.finding = True
+        self.draft = self.query
+        self.draft_origin = self.query
+        self.caret = len(self.draft)
+        self.caret_view = 0
+
+    def _edit_query(self, key):
+        if key == 'enter':
+            self.query = self.draft
+            self.finding = False
+            return
+        if key == 'backspace':
+            if self.caret:
+                self.draft = self.draft[:self.caret - 1] + self.draft[self.caret:]
+                self.caret -= 1
+                self._retarget()
+            return
+        if key == 'delete':
+            if self.caret < len(self.draft):
+                self.draft = self.draft[:self.caret] + self.draft[self.caret + 1:]
+                self._retarget()
+            return
+        if key == 'left':
+            self.caret = max(0, self.caret - 1)
+            return
+        if key == 'right':
+            self.caret = min(len(self.draft), self.caret + 1)
+            return
+        if key == 'home':
+            self.caret = 0
+            return
+        if key == 'end':
+            self.caret = len(self.draft)
+            return
+        if isinstance(key, tuple) and len(key) == 2 and key[0] == 'text':
+            char = key[1]
+            if isinstance(char, str) and len(char) == 1 and char.isprintable():
+                self.draft = self.draft[:self.caret] + char + self.draft[self.caret:]
+                self.caret += 1
+                self._retarget()
+        # Printable keys belong to the field. q, m, p and f do not leave Visual.
+
+    def _retarget(self):
+        if self.state == 'ready':
+            self._show(self.selected_key, False)
+
+    def _shown_query(self):
+        return self.draft if self.finding else self.query
+
+    def _show(self, previous, was_open):
+        self.rows = _filter_rows(self._all_rows, self._shown_query())
+        selectable = _selectable(self.rows)
+        if not selectable:
+            self.selected = 0
+            self.selected_key = None
+            self.opened = False
+            return
+        self.selected = next(
+            (index for index in selectable
+             if (self.rows[index]['kind'], self.rows[index]['identity_key']) == previous),
+            selectable[0])
+        self.selected_key = (self.rows[self.selected]['kind'], self.rows[self.selected]['identity_key'])
+        if was_open and self.selected_key == previous:
+            self.opened = True
+            self._load_detail()
+        else:
+            self.opened = False
+
     def view(self, rows, cols, project_id):
         from ..visual import visible_slots
         width = max(0, int(cols) - 1)
@@ -215,13 +308,16 @@ class ProcessesScreen:
 
     def _list(self, project_id):
         title = f'WatchDog  {project_id}    processes'
+        hint = self._list_hint()
         if self.state == 'unset':
-            return [title, '', 'Processes database is not set.', 'Pass --processes PATH to visual.'], [], HINT_PROCESSES
+            return [title, '', 'Processes database is not set.', 'Pass --processes PATH to visual.'], [], hint
         if self.state == 'unavailable':
-            return [title, '', 'Processes unavailable.', self.message], [], HINT_PROCESSES
+            return [title, '', 'Processes unavailable.', self.message], [], hint
         if self.state != 'ready':
-            return [title, '', 'No observations.'], [], HINT_PROCESSES
+            return [title, '', 'No observations.'], [], hint
         header = [title, '', _paint(_source_line(self.sources, self.now)), '']
+        if self._shown_query() and not _selectable(self.rows):
+            return header, ['No matches'], hint
         items = []
         for index, row in enumerate(self.rows):
             if row['header']:
@@ -229,7 +325,30 @@ class ProcessesScreen:
                 continue
             mark = '> ' if index == self.selected else '  '
             items.append(_paint(mark + row['line'], index == self.selected))
-        return header, items, HINT_PROCESSES
+        return header, items, hint
+
+    def _list_hint(self):
+        if self.finding and not self.opened:
+            return self._find_hint(self.cols)
+        self.find_column = 0
+        return HINT_PROCESSES
+
+    def _find_hint(self, width):
+        from ..visual import display_width, input_window
+        if width <= 0:
+            self.find_column = 0
+            return ''
+        prompt = FIND_PROMPT
+        room = width - display_width(prompt)
+        if room < 1:
+            shown = prompt[:width]
+            self.find_column = min(len(shown), width - 1)
+            return shown
+        visible, column, self.caret_view = input_window(self.draft, self.caret, room, self.caret_view)
+        self.find_column = display_width(prompt) + column
+        if self.find_column >= width:
+            self.find_column = width - 1
+        return prompt + visible
 
     def _detail_header(self, project_id, width):
         row = self.rows[self.selected] if 0 <= self.selected < len(self.rows) else {}
@@ -476,6 +595,56 @@ class ProcessesScreen:
 
 def _selectable(rows):
     return [index for index, row in enumerate(rows) if not row['header']]
+
+
+_TOP_SECTIONS = {'docker', 'processes'}
+
+
+def _filter_rows(rows, query):
+    """Keep named rows whose name starts with the query. Drop empty sections."""
+    if not query:
+        return rows
+    needle = query.casefold()
+    sections = []
+    current = None
+    block = None
+    for row in rows:
+        if row['header'] and row['line'] == '':
+            current = None
+            block = None
+            continue
+        if row['header'] and row['line'] in _TOP_SECTIONS:
+            current = {'title': row, 'blocks': []}
+            sections.append(current)
+            block = None
+            continue
+        if current is None:
+            continue
+        if row['header']:
+            block = {'title': row, 'items': []}
+            current['blocks'].append(block)
+            continue
+        if block is None:
+            block = {'title': None, 'items': []}
+            current['blocks'].append(block)
+        block['items'].append(row)
+    out = []
+    for section in sections:
+        kept = []
+        for part in section['blocks']:
+            items = [row for row in part['items'] if (row.get('name') or '').casefold().startswith(needle)]
+            if items:
+                kept.append((part['title'], items))
+        if not kept:
+            continue
+        if out:
+            out.append(_header(''))
+        out.append(section['title'])
+        for title, items in kept:
+            if title is not None:
+                out.append(title)
+            out.extend(items)
+    return out
 
 
 def _compose_rows(latest, census, sources, now):

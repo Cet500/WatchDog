@@ -8,6 +8,7 @@ import unicodedata
 from datetime import datetime
 from .model import parse_stamp, utc_now
 from .reader import read_history, read_snapshot
+from .terminal_output import open_windows_output
 
 
 PAGE = 40  # journal rows read at a time; the screen height is separate
@@ -30,6 +31,8 @@ COLOR_OF = {
     'disabled': 'gray', 'missing': 'gray',
 }
 COLOR_WORD = re.compile(r'\b(' + '|'.join(sorted(COLOR_OF, key=len, reverse=True)) + r')\b')
+_WINDOWS_STYLES = {'green': '32', 'yellow': '93', 'red': '31', 'magenta': '95', 'gray': '90'}
+_WINDOWS_STYLES.update({name: _WINDOWS_STYLES[color] for name, color in COLOR_OF.items()})
 
 
 def ms_text(value):
@@ -113,6 +116,32 @@ def cell(value, width):
         return ''
     text = clip(value, width)
     return text + ' ' * max(0, width - display_width(text))
+
+
+def input_window(text, caret, width, start):
+    """Visible slice of an input line. The caret stays inside the window."""
+    caret = min(max(0, caret), len(text))
+    start = min(max(0, start), caret)
+    if width <= 0:
+        return '', 0, 0
+    prefixes = [0]
+    for ch in text:
+        prefixes.append(prefixes[-1] + char_width(ch))
+    caret_col = prefixes[caret]
+    if prefixes[-1] <= width:
+        start = 0
+    while caret_col - prefixes[start] >= width:
+        start += 1
+    shown = []
+    used = 0
+    for ch in text[start:]:
+        cell = char_width(ch)
+        if used + cell > width:
+            break
+        if ch.isprintable():
+            shown.append(ch)
+        used += cell
+    return ''.join(shown), caret_col - prefixes[start], start
 
 
 def slice_width(text, start, width):
@@ -245,29 +274,39 @@ def table_line(values, width, selected, pan=0, *, header=False):
     return Painted(text, quiet_spans(body, pan, room, marker), selected)
 
 
-def translate_key(curses, key):
+def translate_key(curses, key, mode=None):
     if key == -1:
         return None
     if key == getattr(curses, 'KEY_RESIZE', -2):
         return 'resize'
+    finding = mode == 'find'
     # PowerShell reports arrows as KEY_UP. Git Bash (mintty) reports the keypad names.
     if key in (curses.KEY_UP, getattr(curses, 'KEY_A2', -1)):
         return 'up'
     if key in (curses.KEY_DOWN, getattr(curses, 'KEY_C2', -1)):
         return 'down'
-    if key in (getattr(curses, 'KEY_ENTER', 10), 10, 13, ord(' ')):
-        return 'enter'
-    # Left and right scroll the list. Backspace still leaves the open check.
     if key in (getattr(curses, 'KEY_LEFT', -3), getattr(curses, 'KEY_B1', -1)):
         return 'left'
     if key in (getattr(curses, 'KEY_RIGHT', -4), getattr(curses, 'KEY_B3', -1)):
         return 'right'
-    if key in (getattr(curses, 'KEY_BACKSPACE', 127), 127):
-        return 'back'
+    if finding and key in (getattr(curses, 'KEY_HOME', -5), getattr(curses, 'KEY_A1', -1)):
+        return 'home'
+    if finding and key in (getattr(curses, 'KEY_END', -6), getattr(curses, 'KEY_C1', -1)):
+        return 'end'
+    if finding and key in (getattr(curses, 'KEY_DC', -7), getattr(curses, 'PADSTOP', -1)):
+        return 'delete'
+    # Left and right scroll the list. Backspace still leaves the open check.
+    # Space confirms a row. In the find field it is text, and Enter only closes the field.
+    if key in (getattr(curses, 'KEY_ENTER', 10), 10, 13) or (key == ord(' ') and not finding):
+        return 'enter'
+    if key in (getattr(curses, 'KEY_BACKSPACE', 127), 127, 8):
+        return 'backspace' if finding else 'back'
     if key in (curses.KEY_PPAGE, getattr(curses, 'KEY_A3', -1)):
         return 'pageup'
     if key in (curses.KEY_NPAGE, getattr(curses, 'KEY_C3', -1)):
         return 'pagedown'
+    if finding and isinstance(key, int) and 32 <= key <= 126:
+        return ('text', chr(key))
     if key in (ord('q'), ord('Q')):
         return 'quit'
     if key in (ord('r'), ord('R')):
@@ -276,6 +315,8 @@ def translate_key(curses, key):
         return 'metrics'
     if key in (ord('p'), ord('P')):
         return 'processes'
+    if key in (ord('f'), ord('F')):
+        return 'find'
     if key in (9, getattr(curses, 'KEY_TAB', -1)):
         return 'tab'
     if key in (ord('+'), ord('=')):
@@ -645,6 +686,12 @@ class Board:
         self._keep_id = None
         self.screen_rows = 24
         self.screen_cols = 80
+        self.caret = None
+
+    def key_mode(self):
+        if self.mode == 'processes' and self.processes.finding and not self.processes.opened:
+            return 'find'
+        return None
 
     def refresh(self, now=None):
         if self.intervals and 0 <= self.row < len(self.intervals):
@@ -686,12 +733,14 @@ class Board:
             self.metrics.handle(key)
             return
         if self.mode == 'processes':
+            if key == 'back' and self.processes.handle_back():
+                return
             if key == 'back' and self.processes.close_detail():
                 return
             if key == 'back':
                 self.mode = 'checks'
                 return
-            if key == 'metrics':
+            if key == 'metrics' and not self.processes.finding:
                 self._open_metrics()
                 return
             self.processes.handle(key)
@@ -730,12 +779,17 @@ class Board:
     def lines(self, rows, cols):
         rows, cols = max(0, int(rows)), max(0, int(cols))
         self.screen_rows, self.screen_cols = rows, cols
+        self.caret = None
         if self.mode == 'metrics':
             header, items, scroll, hint = self.metrics.view(rows, cols, self.config.project_id)
             return paint(header, items, scroll, hint, rows, cols)
         if self.mode == 'processes':
             header, items, scroll, hint = self.processes.view(rows, cols, self.config.project_id)
-            return paint(header, items, scroll, hint, rows, cols)
+            shown = paint(header, items, scroll, hint, rows, cols)
+            column = self.processes.find_column
+            if self.processes.finding and not self.processes.opened and shown and cols > 0:
+                self.caret = (len(shown) - 1, min(max(0, column), cols - 1))
+            return shown
         snap = self.snapshot or self._closed('unread')
         state = snap.get('journal_state', 'unread')
         if state != 'ready':
@@ -1073,9 +1127,13 @@ def run_visual(config, screen=None, *, refresh=REFRESH_SECONDS, page=PAGE, metri
             extra = ' Install the optional visual extra.' if sys.platform == 'win32' else ''
             print(f'visual: terminal interface is unavailable.{extra} Use status or history', file=sys.stderr)
             return 2
-        return terminal_main(lambda window: _loop(
-            config, CursesScreen(window, load_curses()), refresh, page, metrics_path, processes_path,
-        ))
+        def run_in_terminal(window):
+            curses = load_curses()
+            screen = CursesScreen(window, curses)
+            screen.windows_output = open_windows_output(window, curses, _WINDOWS_STYLES)
+            return _loop(config, screen, refresh, page, metrics_path, processes_path)
+
+        return terminal_main(run_in_terminal)
     try:
         return _loop(config, screen, refresh, page, metrics_path, processes_path)
     except KeyboardInterrupt:
@@ -1113,9 +1171,9 @@ def _loop(config, screen, refresh, page, metrics_path=None, processes_path=None)
         deadline = time.monotonic() + refresh
         while True:
             rows, cols = screen.size()
-            screen.draw(board.lines(rows, cols))
+            screen.draw(board.lines(rows, cols), board.caret)
             remaining = deadline - time.monotonic()
-            key = screen.get_key(remaining if remaining > 0 else 0)
+            key = screen.get_key(remaining if remaining > 0 else 0, board.key_mode())
             if key == 'quit':
                 return 0
             if key is None or key == 'refresh' or time.monotonic() >= deadline:
@@ -1133,15 +1191,31 @@ class CursesScreen:
         self.curses = curses
         self.colors = load_colors(curses)
         self.bar, self.bar_colors = load_bar(curses) if self.colors else (0, {})
+        self.cursor_visible = False
+        self.previous_cursor = None
+        self.windows_output = None
+        self._key_mode = None
         window.keypad(True)
+        try:
+            self.previous_cursor = curses.curs_set(0)
+        except Exception:
+            pass
 
     def size(self):
         rows, cols = self.window.getmaxyx()
         return rows, cols
 
-    def draw(self, lines):
+    def draw(self, lines, caret=None):
         rows, cols = self.size()
         width = max(0, cols - 1)
+        if self.windows_output is not None:
+            frame = []
+            for line in lines[:rows]:
+                shown = clip(line, width)
+                spans = (*getattr(shown, 'spans', ()), *line_colors(shown))
+                frame.append(Painted(shown, spans, getattr(shown, 'marked', False)))
+            self.windows_output.draw(frame, caret, rows, cols)
+            return
         self.window.erase()
         for index, line in enumerate(lines[:max(0, rows)]):
             shown = clip(line, width)
@@ -1151,10 +1225,35 @@ class CursesScreen:
                     shown = Painted(shown + ' ' * gap, getattr(shown, 'spans', ()), True)
             self._draw_line(index, shown)
         try:
+            self._place_cursor(caret, rows, cols)
             self.window.noutrefresh()
             self.curses.doupdate()
         except self.curses.error:
             pass
+
+    def _place_cursor(self, caret, rows, cols):
+        visible = caret is not None and rows > 0 and cols > 0
+        leaveok = getattr(self.window, 'leaveok', None)
+        if leaveok is not None:
+            try:
+                leaveok(not visible)
+            except self.curses.error:
+                pass
+        if visible:
+            y = min(max(0, int(caret[0])), rows - 1)
+            x = min(max(0, int(caret[1])), max(0, cols - 1))
+            try:
+                self.window.move(y, x)
+            except self.curses.error:
+                pass
+        if visible != self.cursor_visible:
+            self.cursor_visible = visible
+            curs_set = getattr(self.curses, 'curs_set', None)
+            if curs_set is not None:
+                try:
+                    curs_set(1 if visible else 0)
+                except self.curses.error:
+                    pass
 
     def _draw_line(self, y, text):
         if not text:
@@ -1196,8 +1295,9 @@ class CursesScreen:
         for index in range(max(0, start), min(len(text), end)):
             marks[index] = attr
 
-    def get_key(self, timeout):
+    def get_key(self, timeout, mode=None):
         self.window.timeout(int(timeout * 1000))
+        self._key_mode = mode
         key = self.window.getch()
         # Git Bash sends arrows and paging as Esc sequences. A lone Esc is Back.
         # A console scan code is 0 or 224 followed by a numeric code.
@@ -1205,7 +1305,7 @@ class CursesScreen:
             return self._escape_sequence()
         if key in (0, 224):
             return self._scan_arrow()
-        return translate_key(self.curses, key)
+        return translate_key(self.curses, key, mode)
 
     def _soon(self, deadline):
         while time.monotonic() < deadline:
@@ -1242,11 +1342,30 @@ class CursesScreen:
                 return 'pageup'
             if code == '6':
                 return 'pagedown'
+            if self._key_mode == 'find' and code in {'1', '3', '4', '7', '8'}:
+                return {'1': 'home', '3': 'delete', '4': 'end', '7': 'home', '8': 'end'}[code]
+        if self._key_mode == 'find' and final == ord('H'):
+            return 'home'
+        if self._key_mode == 'find' and final == ord('F'):
+            return 'end'
+        if self._key_mode == 'find':
+            return None
         return 'back'
 
     def _scan_arrow(self):
         deadline = time.monotonic() + 0.25
-        return {72: 'up', 80: 'down', 75: 'left', 77: 'right', 73: 'pageup', 81: 'pagedown'}.get(self._soon(deadline))
+        found = {72: 'up', 80: 'down', 75: 'left', 77: 'right', 73: 'pageup', 81: 'pagedown'}
+        if self._key_mode == 'find':
+            found.update({71: 'home', 79: 'end', 83: 'delete'})
+        return found.get(self._soon(deadline))
 
     def close(self):
-        return None
+        try:
+            if self.windows_output is not None:
+                self.windows_output.close(self.previous_cursor != 0)
+        finally:
+            if self.previous_cursor is not None:
+                try:
+                    self.curses.curs_set(self.previous_cursor)
+                except Exception:
+                    pass

@@ -4,8 +4,16 @@ import signal
 import sys
 import time
 
+from ..terminal_output import open_windows_output
 from .model import EditorModel
-from .windows_screen import open_windows_output
+
+
+_WINDOWS_STYLES = {
+    'header': '1;96', 'key': '38;2;192;192;192', 'value': '92',
+    'missing': '38;2;176;176;176', 'env': '95', 'changed': '1;97', 'white': '97',
+    'warn': '93', 'error': '91', 'hint': '2;97',
+    'add': '92', 'remove': '91', 'chosen': '1;30;46',
+}
 
 
 class EditorClosed(BaseException):
@@ -64,12 +72,7 @@ def terminal_main(func):
 def _run_in_terminal(model, window):
     curses = load_curses()
     screen = CursesScreen(window, curses)
-    if sys.platform == 'win32':
-        # Finish curses setup before enabling terminal processing. PDCurses
-        # changes the console output mode while initializing cursor visibility.
-        window.noutrefresh()
-        curses.doupdate()
-        screen.windows_output = open_windows_output()
+    screen.windows_output = open_windows_output(window, curses, _WINDOWS_STYLES)
     return _loop(model, screen)
 
 

@@ -10,7 +10,7 @@ from watch_dog.config_editor.document import ConfigEditError, EditSession
 from watch_dog.config_editor.io import PREFIX, access_stamp
 from watch_dog.config_editor.model import EditorModel
 from watch_dog.config_editor.terminal import CursesScreen, run_editor, terminal_main
-from watch_dog.config_editor.windows_screen import WindowsOutput
+from watch_dog.terminal_output import WindowsOutput
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -716,7 +716,7 @@ class InteractionTests(unittest.TestCase):
 
     def test_windows_frame_places_the_real_cursor_after_painting(self):
         stream = StringIO()
-        output = WindowsOutput(stream, lambda: None)
+        output = WindowsOutput(stream, lambda: None, {})
         output.draw(['timeout_seconds', '25'], (1, 1), 3, 40)
         frame = stream.getvalue()
         self.assertIn('\x1b[2;1H\x1b[0m\x1b[K25', frame)
