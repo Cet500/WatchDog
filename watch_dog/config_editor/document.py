@@ -47,7 +47,7 @@ _PROCESS_SECTIONS = {
         'timeout_seconds': DEFAULT_TRACKED_TIMEOUT,
     },
     'census': {
-        'enabled': True, 'interval_seconds': DEFAULT_CENSUS_SECONDS,
+        'enabled': True, 'mode': 'scanner', 'interval_seconds': DEFAULT_CENSUS_SECONDS,
         'timeout_seconds': DEFAULT_CENSUS_TIMEOUT,
     },
     'docker': {

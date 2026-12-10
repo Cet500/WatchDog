@@ -34,6 +34,23 @@ def read_census(path, *, start=None, end=None, limit=1000):
         start=start, end=end, limit=limit, order='slot_start, instance_id', start_inclusive=True)
 
 
+def read_presence(path, limit=1000):
+    _limit(limit)
+    return _rows(
+        path,
+        '''SELECT * FROM processes_presence_v1
+           ORDER BY pid, identity_key LIMIT ?''',
+        (limit,))
+
+
+def read_gaps(path, limit=1000):
+    _limit(limit)
+    return _rows(
+        path,
+        'SELECT * FROM processes_gaps_v1 ORDER BY started_unix, id LIMIT ?',
+        (limit,))
+
+
 def read_sources(path, *, source=None, limit=1000):
     _limit(limit)
     sql = 'SELECT * FROM processes_sources_v1'

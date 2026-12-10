@@ -31,6 +31,8 @@ STORAGE_FIELDS = {
     'path', 'snapshot_retention_seconds', 'event_retention_seconds', 'sample_retention_seconds',
 }
 SCHEDULE_FIELDS = {'enabled', 'interval_seconds', 'timeout_seconds'}
+CENSUS_MODES = ('scanner', 'subscriber', 'mixed')
+CENSUS_FIELDS = SCHEDULE_FIELDS | {'mode'}
 DOCKER_FIELDS = SCHEDULE_FIELDS | {'max_inflight'}
 RULE_FIELDS = {'id', 'enabled', 'systemd_unit', 'executable'}
 _UNIT = re.compile(r'^[A-Za-z0-9:_@.+\-]+\.service$')
@@ -50,6 +52,14 @@ class ScheduleSpec:
     enabled: bool
     interval_seconds: int
     timeout_seconds: int
+
+
+@dataclass(frozen=True)
+class CensusSpec:
+    enabled: bool
+    interval_seconds: int
+    timeout_seconds: int
+    mode: str
 
 
 @dataclass(frozen=True)
@@ -76,7 +86,7 @@ class ProcessesConfig:
     platform: str
     storage: StorageSpec
     tracked: ScheduleSpec
-    census: ScheduleSpec
+    census: CensusSpec
     docker: DockerSpec
     rules: tuple[RuleSpec, ...]
 
@@ -131,7 +141,7 @@ def processes_from_mapping(data, path, *, platform=None):
     host_id = text(host_raw, 'host_id') if host_raw is not None else _hostname()
     storage = _storage(data.get('storage', {}), path)
     tracked = _schedule(data.get('tracked', {}), 'tracked', DEFAULT_TRACKED_SECONDS, DEFAULT_TRACKED_TIMEOUT)
-    census = _schedule(data.get('census', {}), 'census', DEFAULT_CENSUS_SECONDS, DEFAULT_CENSUS_TIMEOUT)
+    census = _census(data.get('census', {}), platform)
     docker = _docker(data.get('docker', {}))
     rules = _rules(data.get('rules', []), platform)
     if not tracked.enabled and not census.enabled and not docker.enabled:
@@ -171,6 +181,21 @@ def _schedule(raw, name, default_interval, default_timeout):
         enabled,
         whole_seconds(raw.get('interval_seconds', default_interval), f'{name}.interval_seconds'),
         whole_seconds(raw.get('timeout_seconds', default_timeout), f'{name}.timeout_seconds'),
+    )
+
+
+def _census(raw, platform):
+    if not isinstance(raw, dict) or set(raw) - CENSUS_FIELDS:
+        raise ProcessesConfigError('census: unknown field')
+    mode = raw.get('mode', 'scanner')
+    allowed = ', '.join(CENSUS_MODES)
+    if not isinstance(mode, str) or mode not in CENSUS_MODES:
+        raise ProcessesConfigError(f'census.mode: expected {allowed}')
+    return CensusSpec(
+        _bool(raw.get('enabled', True), 'census.enabled'),
+        whole_seconds(raw.get('interval_seconds', DEFAULT_CENSUS_SECONDS), 'census.interval_seconds'),
+        whole_seconds(raw.get('timeout_seconds', DEFAULT_CENSUS_TIMEOUT), 'census.timeout_seconds'),
+        mode,
     )
 
 

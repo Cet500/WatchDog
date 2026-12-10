@@ -6,7 +6,7 @@ attribution source that is both per-process and reliable.
 Group memory is the sum of the resident set of confirmed members.
 Shared pages are counted once per member. It is not proportional set size.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import sys
 import time
@@ -16,6 +16,16 @@ from .config import ProcessesConfigError
 
 ENGINE_RULE = 'docker-engine'
 _WINDOWS_ENGINE_NAMES = frozenset({'dockerd.exe', 'com.docker.service'})
+# psutil's create_time() is a float. At current Unix times that float and an
+# integer FILETIME conversion disagree by about a microsecond.
+START_TOLERANCE_US = 20
+
+
+def same_start(left, right):
+    """True when two start times are one instance, including clock rounding."""
+    return (
+        isinstance(left, int) and isinstance(right, int) and not isinstance(left, bool)
+        and not isinstance(right, bool) and abs(left - right) <= START_TOLERANCE_US)
 
 
 @dataclass(frozen=True)
@@ -550,6 +560,42 @@ class PsutilHost:
         state = 'partial' if partial else 'ok'
         reported = cgroup_complete if linux else True
         return ProcessList(state, tuple(facts), reported, None)
+
+    def sample_processes(self, identities, timeout):
+        """Read counters for known instances. A reused PID does not inherit the old one."""
+        import psutil
+        deadline = time.monotonic() + max(timeout, 0.1)
+        facts = []
+        partial = False
+        linux = sys.platform == 'linux'
+        cgroup_complete = True
+        for wanted in identities:
+            if time.monotonic() > deadline:
+                return ProcessList('partial', tuple(facts), False, 'timeout')
+            try:
+                proc = psutil.Process(wanted.pid)
+                started = proc.create_time()
+            except (psutil.Error, OSError):
+                partial = True
+                continue
+            if not isinstance(started, (int, float)):
+                partial = True
+                continue
+            rounded = int(round(float(started) * 1_000_000))
+            if not same_start(rounded, wanted.started_us):
+                partial = True
+                continue
+            fact, hole, cgroup_ok = _one_process(proc, linux)
+            if hole or fact is None:
+                partial = True
+                continue
+            if fact.started_us != wanted.started_us:
+                fact = replace(fact, started_us=wanted.started_us)
+            facts.append(fact)
+            if linux and not cgroup_ok:
+                cgroup_complete = False
+        state = 'partial' if partial else 'ok'
+        return ProcessList(state, tuple(facts), cgroup_complete if linux else True, None)
 
 
 def _one_process(proc, linux):

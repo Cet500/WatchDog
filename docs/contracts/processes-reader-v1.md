@@ -45,10 +45,20 @@ LIMIT 1000;
 SELECT source, slot_start, observed_at, observed_unix, state, detail
 FROM processes_sources_v1
 ORDER BY source, slot_start;
+
+SELECT instance_id, identity_key, name, pid, started_at, observed_at, observed_unix
+FROM processes_presence_v1
+ORDER BY pid, identity_key;
+
+SELECT id, started_at, started_unix, ended_at, ended_unix, reason
+FROM processes_gaps_v1
+ORDER BY started_unix, id;
 ```
 
 ```python
-from watch_dog.processes.reader import read_census, read_events, read_latest, read_samples, read_sources
+from watch_dog.processes.reader import (
+    read_census, read_events, read_gaps, read_latest, read_presence, read_samples, read_sources,
+)
 
 latest = read_latest('/var/lib/watch-dog/processes.sqlite3')
 events = read_events('/var/lib/watch-dog/processes.sqlite3', subject_kind='process', start=1_700_000_000, end=1_700_086_400)
@@ -87,7 +97,9 @@ samples = read_samples('/var/lib/watch-dog/processes.sqlite3', subject_kind='gro
 
 ## Снимки и источники
 
-`processes_census_v1` — фоновое присутствие. Пустой успешный снимок возвращает одну строку с пустым `instance_id`. `source_state` — `ok` или `partial`. Процесс, который успел начаться и завершиться между снимками, может отсутствовать в истории.
+`processes_census_v1` — исторические снимки фонового присутствия режима `scanner`. Пустой успешный снимок возвращает одну строку с пустым `instance_id`. `source_state` — `ok` или `partial`. Процесс, который успел начаться и завершиться между снимками, может отсутствовать в истории.
+
+`processes_presence_v1` — текущий живой состав процессов хоста. В `subscriber` и `mixed` экран берёт фоновый список отсюда, не дожидаясь полного снимка. Повторная сверка того же состава не добавляет строки в это представление и не добавляет события. `processes_gaps_v1` хранит интервалы, за которые полнота истории неизвестна: `ended_unix` пустой, пока разрыв не закрыт. Старые снимки `processes_census_v1` при этом сохраняются.
 
 `processes_sources_v1` хранит состояние опросов отдельно от состояния объектов. Источники: `tracked`, `census`, `docker`. `state` — `ok`, `partial` или `unavailable`. Отказ Docker, в том числе `detail = access_denied`, не меняет список контейнеров. Полный список подтверждает отсутствие. Повторная запись уже опубликованного слота не создаёт вторую строку.
 

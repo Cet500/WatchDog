@@ -8,7 +8,7 @@ from ..lock import WriterLock
 from ..storage import connect_database
 from .config import PRODUCT_ID, SCHEMA_VERSION
 from .sources import (
-    ENGINE_RULE, CounterSnapshot, fold_container, fold_members, process_identity,
+    ENGINE_RULE, CounterSnapshot, ProcessFact, fold_container, fold_members, process_identity,
 )
 
 
@@ -144,6 +144,8 @@ _VIEWS = (
     'DROP VIEW IF EXISTS processes_samples_v1',
     'DROP VIEW IF EXISTS processes_census_v1',
     'DROP VIEW IF EXISTS processes_sources_v1',
+    'DROP VIEW IF EXISTS processes_presence_v1',
+    'DROP VIEW IF EXISTS processes_gaps_v1',
     '''CREATE VIEW processes_latest_v1 AS
         SELECT g.kind AS subject_kind, g.id AS subject_id, g.identity_key AS identity_key,
                g.rule_id AS rule_id, g.name AS name, g.runtime_state AS runtime_state,
@@ -248,6 +250,22 @@ _VIEWS = (
                strftime('%Y-%m-%dT%H:%M:%SZ', observed_at, 'unixepoch') AS observed_at,
                observed_at AS observed_unix, state, detail
         FROM polls''',
+    '''CREATE VIEW processes_presence_v1 AS
+        SELECT i.id AS instance_id, i.identity_key AS identity_key, i.name AS name,
+               i.pid AS pid, i.started_label AS started_at,
+               strftime('%Y-%m-%dT%H:%M:%SZ', i.last_seen_at, 'unixepoch') AS observed_at,
+               i.last_seen_at AS observed_unix
+        FROM instances i
+        WHERE i.kind = 'process' AND i.observed = 1''',
+    '''CREATE VIEW processes_gaps_v1 AS
+        SELECT id,
+               strftime('%Y-%m-%dT%H:%M:%SZ', started_at, 'unixepoch') AS started_at,
+               started_at AS started_unix,
+               CASE WHEN ended_at IS NULL THEN NULL
+                    ELSE strftime('%Y-%m-%dT%H:%M:%SZ', ended_at, 'unixepoch') END AS ended_at,
+               ended_at AS ended_unix,
+               reason
+        FROM presence_gaps''',
 )
 
 
@@ -299,6 +317,57 @@ class ProcessesStore:
                 return None
             return int(row['slot'])
 
+    def last_observed(self, source):
+        def work():
+            row = self.conn.execute(
+                'SELECT MAX(observed_at) AS seen FROM polls WHERE source=?', (source,)).fetchone()
+            if row['seen'] is None:
+                return None
+            return int(row['seen'])
+        return self._tx(work)
+
+    def live_processes(self):
+        """Processes still marked present. The next subscription walk compares against these."""
+        def work():
+            rows = self.conn.execute(
+                '''SELECT pid, started_us, name FROM instances
+                   WHERE kind='process' AND observed=1
+                     AND pid IS NOT NULL AND started_us IS NOT NULL''')
+            return tuple(
+                ProcessFact(int(row['pid']), int(row['started_us']), row['name'] or '')
+                for row in rows)
+        return self._tx(work)
+
+    def publish_presence(self, observed_at, changes, *, state, detail=None, gap=None, heartbeat=False,
+                         outage=None):
+        """Record subscription diffs. An unchanged composition does not grow history.
+
+        `outage` is `(failed_at, recovered_at)` for a presence write that could not
+        commit. It stays in the source history beside the recovered sample.
+        """
+        def work():
+            if outage is not None:
+                failed_at, recovered_at = outage
+                self.conn.execute(
+                    'INSERT INTO presence_gaps(started_at, ended_at, reason) VALUES(?, ?, ?)',
+                    (int(failed_at), int(recovered_at), 'storage_unavailable'))
+                slot = self._fresh_slot('presence', int(failed_at))
+                self._insert_poll('presence', slot, int(failed_at), 'unavailable', 'storage_unavailable')
+            if gap is not None:
+                self._write_gap(gap)
+            for change in changes:
+                if change.action == 'discovered':
+                    self._revive_seen({self._touch_process(change.fact, change.observed_at)})
+                elif change.action == 'updated':
+                    self._touch_process(change.fact, change.observed_at)
+                elif change.action == 'absent':
+                    self._close_identity(change.fact, change.observed_at)
+            if changes or heartbeat or gap is not None or state != 'ok':
+                slot = self._fresh_slot('presence', observed_at)
+                self._insert_poll('presence', slot, observed_at, state, detail)
+            return True
+        return self._tx(work)
+
     def publish_census(self, slot, observed_at, state, processes, detail=None):
         def work():
             if self._slot_taken('census', slot):
@@ -312,13 +381,16 @@ class ProcessesStore:
         return self._tx(work)
 
     def publish_tracked(self, slot, observed_at, process_state, poll_state, processes, groups,
-                        closed_rules, enabled_rules, track_engine, interval, detail=None):
+                        closed_rules, enabled_rules, track_engine, interval, detail=None,
+                        host_enumeration=True):
         def work():
             if self._slot_taken('tracked', slot):
                 return False
             if poll_state != 'unavailable' and process_state != 'unavailable':
                 self._upsert_processes(
-                    processes, observed_at, close=process_state == 'ok', source='tracked', slot=slot)
+                    processes, observed_at,
+                    close=host_enumeration and process_state == 'ok',
+                    source='tracked', slot=slot)
                 self._upsert_groups(groups, processes, observed_at, slot, interval)
                 self._close_groups(closed_rules, {item.identity_key for item in groups}, observed_at)
                 self._untrack(enabled_rules, track_engine)
@@ -342,6 +414,7 @@ class ProcessesStore:
 
         def work():
             removed = 0
+            removed += self._expire_gaps(now, batch_limit)
             removed += self._expire_snapshots(now, batch_limit)
             removed += self._expire_events(now, batch_limit)
             removed += self._expire_samples(now, batch_limit)
@@ -374,8 +447,24 @@ class ProcessesStore:
         self.conn.execute('PRAGMA journal_mode=WAL')
         self._tx(self._ensure_enumerations)
         self._tx(self._ensure_sample_bounds)
+        self._tx(self._ensure_gaps)
         self._tx(lambda: [self.conn.execute(statement) for statement in _VIEWS])
         self._tx(self._sync_retention)
+        self._tx(self._sync_mode)
+
+    def _sync_mode(self):
+        self.conn.execute(
+            '''INSERT INTO metadata(key, value) VALUES('census_mode', ?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value''',
+            (self.config.census.mode,))
+
+    def _ensure_gaps(self):
+        self.conn.execute(
+            '''CREATE TABLE IF NOT EXISTS presence_gaps(
+                id INTEGER PRIMARY KEY,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER,
+                reason TEXT NOT NULL)''')
 
     def _ensure_enumerations(self):
         self.conn.execute(
@@ -529,6 +618,59 @@ class ProcessesStore:
             tuple(keys)))
         for row in rows:
             self._set_process_present(row['id'])
+
+    def _close_identity(self, fact, observed_at):
+        key = process_identity(self.config.host_id, fact)
+        row = self.conn.execute(
+            '''SELECT id, gone_at, runtime_state, last_seen_at
+               FROM instances WHERE identity_key=?''',
+            (key,)).fetchone()
+        if row is None or row['runtime_state'] == 'absent':
+            return
+        self._set_process_absent(row, observed_at)
+
+    def _fresh_slot(self, source, slot):
+        slot = int(slot)
+        while self._slot_taken(source, slot):
+            slot += 1
+        return slot
+
+    def _write_gap(self, gap):
+        started, ended, reason = gap
+        if ended is None:
+            open_row = self.conn.execute(
+                '''SELECT id FROM presence_gaps
+                   WHERE ended_at IS NULL AND reason=? ORDER BY id DESC LIMIT 1''',
+                (reason,)).fetchone()
+            if open_row is None:
+                self.conn.execute(
+                    'INSERT INTO presence_gaps(started_at, ended_at, reason) VALUES(?, NULL, ?)',
+                    (int(started), reason))
+            return
+        row = self.conn.execute(
+            'SELECT id FROM presence_gaps WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1').fetchone()
+        if row is None:
+            self.conn.execute(
+                'INSERT INTO presence_gaps(started_at, ended_at, reason) VALUES(?, ?, ?)',
+                (int(started), int(ended), reason))
+            return
+        self.conn.execute(
+            'UPDATE presence_gaps SET ended_at=? WHERE id=?', (int(ended), row['id']))
+
+    def _expire_gaps(self, now, batch):
+        cutoff = self._service_cutoff(now)
+        rows = list(self.conn.execute(
+            '''SELECT id FROM presence_gaps
+               WHERE ended_at IS NOT NULL AND ended_at < ?
+                 AND NOT EXISTS (
+                     SELECT 1 FROM events e
+                     WHERE e.observed_at >= presence_gaps.started_at
+                       AND e.observed_at <= presence_gaps.ended_at)
+               ORDER BY id LIMIT ?''',
+            (cutoff, batch)))
+        for row in rows:
+            self.conn.execute('DELETE FROM presence_gaps WHERE id=?', (row['id'],))
+        return len(rows)
 
     def _set_process_absent(self, row, observed_at):
         if row['runtime_state'] == 'absent' and row['gone_at'] is not None and int(row['gone_at']) == observed_at:

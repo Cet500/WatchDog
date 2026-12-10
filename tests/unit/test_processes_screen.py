@@ -731,6 +731,40 @@ class ProcessesScreenTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_subscription_list_updates_without_a_census_snapshot(self):
+        folder = self.root if hasattr(self, 'root') else None
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        folder = Path(self.tmp.name)
+        path = folder / 'watch-dog-processes.toml'
+        path.write_text('''
+project_id = "demo"
+host_id = "host-a"
+[storage]
+path = "processes.sqlite3"
+[census]
+mode = "subscriber"
+[docker]
+enabled = false
+''', encoding='utf-8')
+        from watch_dog.processes.presence import reconcile
+        from watch_dog.processes.sources import ProcessList
+        store = ProcessesStore(load_processes_config(path, platform='linux'))
+        self.addCleanup(store.close)
+        first, second = ProcessFact(3, 30, 'alpha'), ProcessFact(4, 40, 'beta')
+        opened = reconcile((), ProcessList('ok', (first, second), True), (), 10)
+        store.publish_presence(10, opened.changes, state='ok', heartbeat=True)
+        screen = ProcessesScreen(store.config.storage.path)
+        screen.refresh()
+        self.assertEqual(_names(screen), ['alpha', 'beta'])
+        self.assertIn('census', _headers(screen))
+        self.assertNotIn('census  partial', _headers(screen))
+        closed = reconcile((first, second), ProcessList('ok', (second,), True), (), 20)
+        store.publish_presence(20, closed.changes, state='partial', detail='event_loss', heartbeat=True)
+        screen.refresh()
+        self.assertEqual(_names(screen), ['beta'])
+        self.assertIn('census  partial', _headers(screen))
+
     def _type(self, screen, text):
         screen.handle('find')
         for char in text:

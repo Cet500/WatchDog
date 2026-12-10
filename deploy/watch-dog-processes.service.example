@@ -2,6 +2,9 @@
 # Copy and edit paths before enabling. Do not point it at the service-check journal or the
 # metrics database, and do not replace watch-dog.service or watch-dog-metrics.service.
 # The metrics extra supplies psutil, which this collector needs.
+# Manual reconcile, without stopping the service:
+#   systemctl kill -s HUP watch-dog-processes.service
+# SIGHUP only requests a walk. SIGTERM still stops the service.
 
 [Unit]
 Description=WatchDog process and container collector

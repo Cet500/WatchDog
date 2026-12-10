@@ -19,6 +19,7 @@ timeout_seconds = 20
 
 [census]
 enabled = true
+mode = "scanner"
 interval_seconds = 600
 timeout_seconds = 30
 

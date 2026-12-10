@@ -41,6 +41,7 @@ class ProcessesConfigTests(unittest.TestCase):
         config = load_processes_config(path, platform='linux')
         self.assertEqual(config.tracked.interval_seconds, DEFAULT_TRACKED_SECONDS)
         self.assertEqual(config.census.interval_seconds, DEFAULT_CENSUS_SECONDS)
+        self.assertEqual(config.census.mode, 'scanner')
         self.assertEqual(config.docker.interval_seconds, DEFAULT_DOCKER_SECONDS)
         self.assertTrue(config.docker.enabled)
         self.assertEqual(config.storage.snapshot_retention_seconds, DEFAULT_SNAPSHOT_RETENTION)
@@ -126,10 +127,44 @@ executable = "C:\\\\nginx\\\\nginx.exe"
         config = load_processes_config(example, platform='win32')
         self.assertEqual(config.storage.path.name, 'watch-dog-processes.sqlite3')
         self.assertNotEqual(config.storage.path.name, 'watch-dog.sqlite3')
+        self.assertEqual(config.census.mode, 'scanner')
         nginx = [rule for rule in config.rules if rule.id == 'nginx']
         self.assertEqual(len(nginx), 1)
         self.assertFalse(nginx[0].enabled)
         self.assertEqual(nginx[0].systemd_unit, 'nginx.service')
+
+    def test_census_mode_accepts_three_values_and_names_them_in_the_error(self):
+        for mode in ('scanner', 'subscriber', 'mixed'):
+            loaded = load_processes_config(self.write(f'''
+project_id = "demo"
+[census]
+mode = "{mode}"
+'''), platform='linux')
+            self.assertEqual(loaded.census.mode, mode)
+        with self.assertRaises(ProcessesConfigError) as bad:
+            load_processes_config(self.write('''
+project_id = "demo"
+[census]
+mode = "Scanner"
+'''), platform='linux')
+        message = str(bad.exception)
+        self.assertIn('census.mode', message)
+        self.assertIn('scanner', message)
+        self.assertIn('subscriber', message)
+        self.assertIn('mixed', message)
+        windows = load_processes_config(self.write('''
+project_id = "demo"
+[census]
+mode = "subscriber"
+'''), platform='win32')
+        self.assertEqual(windows.census.mode, 'subscriber')
+        kept = load_processes_config(self.write('''
+project_id = "demo"
+[census]
+mode = "subscriber"
+interval_seconds = 600
+'''), platform='linux')
+        self.assertEqual(kept.census.interval_seconds, 600)
 
     def test_service_config_and_cli_stay_separate(self):
         service = self.write('project_id="test"\njournal_path="journal.db"\n', 'watch-dog.toml')

@@ -33,7 +33,7 @@ def configuration_catalog():
                 'tables': {
                     'storage': sorted(processes.STORAGE_FIELDS),
                     'tracked': sorted(processes.SCHEDULE_FIELDS),
-                    'census': sorted(processes.SCHEDULE_FIELDS),
+                    'census': sorted(processes.CENSUS_FIELDS),
                     'docker': sorted(processes.DOCKER_FIELDS),
                     'rules': sorted(processes.RULE_FIELDS),
                 },

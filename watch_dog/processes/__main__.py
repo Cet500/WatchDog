@@ -1,4 +1,5 @@
 import argparse
+import faulthandler
 import signal
 import sqlite3
 import sys
@@ -50,20 +51,35 @@ def main(argv=None):
         require_psutil(config)
         services = _services(config)
         stop = threading.Event()
+        reconcile_request = threading.Event()
 
         def request_stop(signum, _frame):
             stop.set()
 
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        def request_reconcile(signum, _frame):
+            reconcile_request.set()
+
+        try:
+            faulthandler.enable()
+        except (OSError, RuntimeError, ValueError):
+            pass
+        for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, 'SIGBREAK', None)):
+            if sig is None:
+                continue
             try:
                 signal.signal(sig, request_stop)
+            except (ValueError, OSError):
+                pass
+        if hasattr(signal, 'SIGHUP'):
+            try:
+                signal.signal(signal.SIGHUP, request_reconcile)
             except (ValueError, OSError):
                 pass
         with ProcessesStore(config) as store:
             run_processes(
                 config, stop, host=PsutilHost(), services=services,
                 docker=_DockerAdapter(EngineClient(timeout=config.docker.timeout_seconds)),
-                clock=SystemClock(), store=store)
+                clock=SystemClock(), store=store, reconcile_request=reconcile_request)
         return 0
     except ProcessesConfigError as exc:
         print(f'configuration/input error: {exc}', file=sys.stderr)

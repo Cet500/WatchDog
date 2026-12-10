@@ -124,6 +124,14 @@ uv run --locked --extra metrics python -m watch_dog.processes run --config examp
 
 Три расписания независимы. По умолчанию наблюдаемые правила опрашиваются раз в 60 секунд, фоновый снимок присутствия — раз в 600 секунд, Docker — раз в 30 секунд. Явное `docker.enabled = false` выключает и контейнеры, и автоматическое наблюдение за локальным движком. Зависший опрос Docker или недоступный `systemctl` не отменяют опрос процессов хоста.
 
+Режим `[census].mode` по умолчанию `scanner`. `subscriber` и `mixed` на Linux подписываются на process connector ядра: отдельный пакет и root для этого не нужны. На Windows они подписываются на ETW `Microsoft-Windows-Kernel-Process`; сессию открывает администратор, отдельный пакет не нужен. Если подписка недоступна, сборщик не подменяет её периодическим снимком. Ручная сверка на Linux не останавливает службу:
+
+```sh
+systemctl kill -s HUP watch-dog-processes.service
+```
+
+`SIGHUP` только ставит запрос рабочему циклу. В `scanner` он публикует ещё не записанный слот. В `subscriber` и `mixed` выполняет одну полную сверку; повторы во время сверки объединяются. `SIGTERM` остаётся штатной остановкой.
+
 На Linux правило указывает `systemd_unit`. На Windows — абсолютный `executable`. Одно и то же правило может содержать оба поля; для текущей ОС используется её поле. Пример правила Nginx выключен. Движок Docker добавляется сам, когда на хосте однозначно видна служба `docker.service` или один процесс `dockerd` / `dockerd.exe` / `com.docker.service`.
 
 Чтение из SQLite описано в [processes reader v1](contracts/processes-reader-v1.md). Для просмотра в Visual передайте `--processes PATH` и нажмите `p`.

@@ -5,7 +5,10 @@ import re
 import unicodedata
 
 from .document import ConfigEditError, _plain
-from .view import add_rows, describe_value, field_hint, overview_rows, scalar_items, section_rows, value_style
+from .view import (
+    add_rows, choice_hint, describe_value, field_choices, field_hint, overview_rows,
+    scalar_items, section_rows, value_style,
+)
 
 
 _NUMBER = re.compile(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?')
@@ -37,6 +40,7 @@ class EditorModel:
         self.edit_pointer = None
         self.edit_kind = ''
         self.toggle_value = False
+        self.choice_index = 0
         self.delete_pointer = None
         self.delete_text = ''
         self.preview_scroll = 0
@@ -66,6 +70,7 @@ class EditorModel:
             'edit': self._edit,
             'add_text': self._edit,
             'toggle': self._toggle,
+            'choice': self._choice,
             'add': self._add,
             'preview': self._preview,
             'discard': self._discard,
@@ -103,6 +108,10 @@ class EditorModel:
             body = self._toggle_lines()
             hint = 'left right choose  Enter apply  Esc back'
             items, scroll = [], 0
+        elif self.mode == 'choice':
+            body = self._choice_lines()
+            hint = 'up down choose  Enter apply  Esc back'
+            items, scroll = [], 0
         elif self.mode == 'preview':
             body = ['Save these changes?']
             hint = 'y write  n cancel'
@@ -133,6 +142,11 @@ class EditorModel:
         return [clip_visible(line, cols) for line in shown]
 
     def _guide(self):
+        if self.mode == 'choice':
+            options = self._choices()
+            if not options:
+                return ''
+            return choice_hint(options[self.choice_index], self.lang)
         if self.mode in ('edit', 'add_text'):
             name = 'id' if self.mode == 'add_text' else (
                 self.edit_pointer[-1] if self.edit_pointer else '')
@@ -156,7 +170,7 @@ class EditorModel:
         return pair[1] if self.lang == 'ru' else pair[0]
 
     def _status_line(self):
-        if self.error and self.mode in ('list', 'add', 'toggle', 'preview', 'conflict'):
+        if self.error and self.mode in ('list', 'add', 'toggle', 'choice', 'preview', 'conflict'):
             text = visible(self.error)
             return paint(text, ((0, len(text), 'error'),))
         if self.notice:
@@ -237,6 +251,30 @@ class EditorModel:
             self._refresh()
         elif key == 'back':
             self._close_form()
+
+    def _choice(self, key):
+        options = self._choices()
+        if key in ('up', 'left'):
+            self.choice_index = max(0, self.choice_index - 1)
+        elif key in ('down', 'right'):
+            self.choice_index = min(len(options) - 1, self.choice_index + 1)
+        elif key == 'enter':
+            if not options:
+                return
+            try:
+                self.session.set_value(self.edit_pointer, options[self.choice_index])
+            except ConfigEditError as exc:
+                self.error = str(exc)
+                return
+            self.error = ''
+            self._refresh()
+        elif key == 'back':
+            self._close_form()
+
+    def _choices(self):
+        if not self.edit_pointer:
+            return ()
+        return field_choices(self.session.module, self.edit_pointer[-1])
 
     def _add(self, key):
         if key == 'up':
@@ -320,6 +358,13 @@ class EditorModel:
             current = _lookup(self.session.doc, row.pointer)
             self.toggle_value = True if current is None else not bool(_plain(current))
             self.mode = 'toggle'
+            return
+        if row.value_kind == 'choice':
+            options = field_choices(self.session.module, row.pointer[-1])
+            current = _lookup(self.session.doc, row.pointer)
+            plain = '' if current is None else str(_plain(current))
+            self.choice_index = options.index(plain) if plain in options else 0
+            self.mode = 'choice'
             return
         current = _lookup(self.session.doc, row.pointer)
         if row.value_kind == 'toml':
@@ -712,6 +757,21 @@ class EditorModel:
                 (yes_at, yes_at + 3, 'add'),
             )),
         ]
+
+    def _choice_lines(self):
+        name = str(self.edit_pointer[-1] if self.edit_pointer else 'value')
+        current = _lookup(self.session.doc, self.edit_pointer)
+        now = 'not set' if current is None else str(_plain(current))
+        now_line = f'now {now}'
+        lines = [
+            paint(name, ((0, len(name), 'header'),)),
+            paint(now_line, ((4, 4 + len(now), 'value'),)),
+            '',
+        ]
+        for index, value in enumerate(self._choices()):
+            mark = '>' if index == self.choice_index else ' '
+            lines.append(f'{mark} {value}')
+        return lines
 
     def _list_hint(self):
         mark = 'L ru' if self.lang == 'ru' else 'L en'

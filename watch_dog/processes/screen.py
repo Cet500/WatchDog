@@ -1,7 +1,7 @@
 """Processes screen for Visual. It only reads the public process views."""
 import sqlite3
 
-from .reader import open_reader, read_latest
+from .reader import open_reader, read_latest, read_presence
 from .storage import ProcessesStorageError
 
 
@@ -18,7 +18,7 @@ _MARKS = (
     ('partial', 'yellow'),
     ('gap', 'yellow'),
 )
-_SOURCE_ORDER = {'census': 0, 'tracked': 1, 'docker': 2}
+_SOURCE_ORDER = {'presence': 0, 'census': 1, 'tracked': 2, 'docker': 3}
 _CHARTED = {'container', 'group', 'engine'}
 _SERIES = (
     ('cpu', 'cpu_percent', 'cpu_state', 'cpu_from', 'cpu_to', 'percent'),
@@ -80,7 +80,7 @@ class ProcessesScreen:
         try:
             self.sources = _latest_sources(self.path)
             latest = read_latest(self.path, limit=10000)
-            census = _latest_census(self.path)
+            census = _current_processes(self.path)
         except (ProcessesStorageError, OSError, sqlite3.Error, ValueError) as exc:
             self.state = 'unavailable'
             self.message = str(exc)
@@ -659,10 +659,10 @@ def _compose_rows(latest, census, sources, now):
     if groups:
         process_rows.append(_header('tracked'))
         process_rows.extend(_by_name(groups))
-    if processes:
-        process_rows.append(_header('census'))
+    if processes or present & {'census', 'presence'}:
+        process_rows.append(_header(_census_title(sources)))
         process_rows.extend(_by_name(processes))
-    if process_rows or present & {'census', 'tracked'}:
+    if process_rows or present & {'census', 'tracked', 'presence'}:
         _append_section(rows, 'processes', process_rows)
     return rows
 
@@ -872,6 +872,34 @@ def _latest_sources(path):
                SELECT MAX(slot_start) FROM processes_sources_v1 AS newer
                WHERE newer.source = older.source)
            ORDER BY source''')
+
+
+def _census_title(sources):
+    for name in ('presence', 'census'):
+        row = next((item for item in sources if item['source'] == name), None)
+        if row is not None and row.get('state') not in (None, 'ok'):
+            return f"census  {row['state']}"
+    return 'census'
+
+
+def _current_processes(path):
+    mode = _metadata(path, 'census_mode') or 'scanner'
+    if mode in ('subscriber', 'mixed') and _view_exists(path, 'processes_presence_v1'):
+        return read_presence(path, limit=10000)
+    return _latest_census(path)
+
+
+def _metadata(path, key):
+    rows = _query(path, 'SELECT value FROM metadata WHERE key=?', (key,))
+    if not rows:
+        return None
+    return rows[0].get('value')
+
+
+def _view_exists(path, name):
+    rows = _query(
+        path, "SELECT 1 AS present FROM sqlite_master WHERE type='view' AND name=?", (name,))
+    return bool(rows)
 
 
 def _latest_census(path):

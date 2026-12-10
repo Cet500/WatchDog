@@ -368,6 +368,56 @@ class InteractionTests(unittest.TestCase):
             self.assertIn('New rule', labels)
             self.assertIn('Open docker', labels)
 
+    def test_process_editor_saves_census_mode_and_rejects_an_unknown_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'watch-dog-processes.toml'
+            path.write_bytes(example('watch-dog-processes.toml'))
+            session = EditSession.open('processes', path)
+            session.set_value(('field', 'census', 'mode'), 'scanner')
+            loaded = session.validate()
+            self.assertEqual(loaded.census.mode, 'scanner')
+            self.assertIn('mode = "scanner"', session.rendered_bytes().decode('utf-8'))
+            with self.assertRaises(ConfigEditError) as bad:
+                session.set_value(('field', 'census', 'mode'), 'sideways')
+            self.assertIn('census.mode', str(bad.exception))
+            self.assertIn('scanner', str(bad.exception))
+            self.assertIn('subscriber', str(bad.exception))
+            self.assertIn('mixed', str(bad.exception))
+            self.assertEqual(session.validate().census.mode, 'scanner')
+
+    def test_census_mode_is_chosen_and_the_hint_explains_each_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'watch-dog-processes.toml'
+            path.write_bytes(example('watch-dog-processes.toml'))
+            model = EditorModel(EditSession.open('processes', path))
+            self._select(model, 'census')
+            model.handle('enter')
+            self._select(model, 'mode')
+            listed = '\n'.join(model.lines(24, 80))
+            self.assertIn('timer walk', listed)
+            self.assertIn('kernel events', listed)
+            self.assertIn('only differences', listed)
+            model.handle('enter')
+            self.assertEqual(model.mode, 'choice')
+            model.handle(('text', 'sideways'))
+            shown = '\n'.join(model.lines(24, 80))
+            self.assertIn('> scanner', shown)
+            self.assertIn('subscriber', shown)
+            self.assertIn('mixed', shown)
+            self.assertIn('Full walk on each interval', shown)
+            self.assertNotIn('sideways', model.session.rendered_bytes().decode('utf-8'))
+            model.handle('down')
+            moved = '\n'.join(model.lines(24, 80))
+            self.assertIn('> subscriber', moved)
+            self.assertNotIn('> scanner', moved)
+            self.assertIn('Full walk at start, after a loss', moved)
+            model.handle('lang')
+            russian = '\n'.join(model.lines(24, 80))
+            self.assertIn('Полный обход при старте, после потери и по запросу', russian)
+            model.handle('enter')
+            self.assertIn('now subscriber', '\n'.join(model.lines(24, 80)))
+            self.assertIn('mode = "subscriber"', model.session.rendered_bytes().decode('utf-8'))
+
     def test_delete_shows_the_object_before_confirmation(self):
         raw = example('watch-dog.toml')
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,12 +1,17 @@
 import sqlite3
+import struct
 import tempfile
 import unittest
 from pathlib import Path
 
 from watch_dog.processes.config import RuleSpec, load_processes_config
 from watch_dog.processes.docker import ContainerObservation, DockerPoll
-from watch_dog.processes.reader import open_reader, read_census, read_events, read_latest, read_samples, read_sources
-from watch_dog.processes.sources import GroupDraft, ProcessFact, process_identity
+from watch_dog.processes.linux_events import bind_process_runs, parse_connector_datagram
+from watch_dog.processes.presence import KernelEvent, reconcile
+from watch_dog.processes.reader import (
+    open_reader, read_census, read_events, read_gaps, read_latest, read_presence, read_samples, read_sources,
+)
+from watch_dog.processes.sources import GroupDraft, ProcessFact, ProcessList, process_identity
 from watch_dog.processes.storage import ProcessesStorageError, ProcessesStore
 
 
@@ -491,6 +496,165 @@ enabled = false
         with self.assertRaises(ValueError):
             read_samples(store.config.storage.path, limit=10001)
         self.assertEqual(len(read_census(store.config.storage.path, limit=1)), 1)
+
+    def test_subscription_keeps_history_stable_until_the_composition_changes(self):
+        store = self.open('''
+project_id = "demo"
+host_id = "host-a"
+[storage]
+path = "processes.sqlite3"
+snapshot_retention_seconds = 30
+event_retention_seconds = 90
+sample_retention_seconds = 90
+[census]
+mode = "subscriber"
+[docker]
+enabled = false
+''')
+        facts = tuple(fact(pid, 1_000 + pid, name=f'p{pid}') for pid in range(1, 121))
+        path = store.config.storage.path
+        first = reconcile((), ProcessList('ok', facts, True), (), 1_000)
+        store.publish_presence(1_000, first.changes, state='ok', heartbeat=True)
+        before = _history_counts(path)
+        self.assertEqual(before['instances'], 120)
+        self.assertEqual(before['events'], 120)
+        self.assertEqual(before['snapshots'], 0)
+        second = reconcile(first.facts, ProcessList('ok', facts, True), (), 1_100)
+        self.assertEqual(second.changes, ())
+        store.publish_presence(1_100, second.changes, state='ok', heartbeat=True)
+        self.assertEqual(_history_counts(path), before)
+        changed = facts[1:] + (fact(200, 2_000, name='new-a'), fact(201, 2_001, name='new-b'))
+        third = reconcile(first.facts, ProcessList('ok', changed, True), (), 1_200)
+        self.assertEqual(sorted(item.action for item in third.changes), ['absent', 'discovered', 'discovered'])
+        store.publish_presence(1_200, third.changes, state='ok', heartbeat=True)
+        after = _history_counts(path)
+        self.assertEqual(after['events'], 123)
+        self.assertEqual(after['snapshots'], 0)
+        self.assertEqual(len(read_presence(path)), 121)
+        self.assertEqual(read_events(path, limit=10000)[0]['event_type'], 'discovered')
+        store.publish_presence(1_300, (), state='partial', detail='event_loss', gap=(1_250, None, 'event_loss'), heartbeat=True)
+        store.expire(1_000_000)
+        self.assertEqual(len(read_presence(path)), 121)
+        gaps = read_gaps(path)
+        self.assertEqual(len(gaps), 1)
+        self.assertIsNone(gaps[0]['ended_unix'])
+        store.close()
+        toml = self.root / 'watch-dog-processes.toml'
+        toml.write_text(toml.read_text(encoding='utf-8').replace('mode = "subscriber"', 'mode = "scanner"'), encoding='utf-8')
+        again = ProcessesStore(load_processes_config(toml, platform='linux'))
+        self.addCleanup(again.close)
+        self.assertEqual(len(read_presence(path)), 121)
+        self.assertEqual(len(read_gaps(path)), 1)
+
+    def test_replaying_one_short_run_does_not_add_events(self):
+        store = self.open('''
+project_id = "demo"
+host_id = "host-a"
+[storage]
+path = "processes.sqlite3"
+[census]
+mode = "subscriber"
+[docker]
+enabled = false
+''')
+        path = store.config.storage.path
+        run = reconcile((), None, (
+            KernelEvent('start', 9, 90, 9, 'true', '/bin/true', at=80),
+            KernelEvent('exit', 9, 90, 9, at=81),
+        ), 82)
+        store.publish_presence(82, run.changes, state='ok', heartbeat=True)
+        store.publish_presence(83, run.changes, state='ok', heartbeat=True)
+        events = read_events(path, limit=100)
+        self.assertEqual([row['event_type'] for row in events], ['discovered', 'absent'])
+        self.assertEqual(read_presence(path), [])
+
+    def test_a_confirmed_exit_closes_only_the_old_instance_of_a_pid(self):
+        store = self.open('''
+project_id = "demo"
+host_id = "host-a"
+[storage]
+path = "processes.sqlite3"
+[census]
+mode = "subscriber"
+[docker]
+enabled = false
+''')
+        path = store.config.storage.path
+        old = fact(111, 1_000_000, 'old')
+        new = fact(111, 2_000_000, 'new')
+        opened = reconcile((), ProcessList('ok', (old, new), True), (), 10)
+        store.publish_presence(10, opened.changes, state='ok', heartbeat=True)
+        closed = reconcile(
+            opened.facts, None, (KernelEvent('exit', 111, 1_000_000, 111, at=20),), 21)
+        store.publish_presence(21, closed.changes, state='ok', heartbeat=True)
+        again = reconcile(closed.facts, None, (KernelEvent('exit', 111, 1_000_000, 111, at=22),), 23)
+        store.publish_presence(23, again.changes, state='ok', heartbeat=True)
+        self.assertEqual({row['name'] for row in read_presence(path)}, {'new'})
+        events = [(row['name'], row['event_type']) for row in read_events(path, limit=100)]
+        self.assertEqual(events.count(('old', 'absent')), 1)
+        self.assertEqual(events.count(('new', 'absent')), 0)
+
+    def test_packets_of_one_reused_pid_keep_their_own_times_in_sqlite(self):
+        store = self.open('''
+project_id = "demo"
+host_id = "host-a"
+[storage]
+path = "processes.sqlite3"
+[census]
+mode = "subscriber"
+[docker]
+enabled = false
+''')
+        pid, start_a, start_b = 111, 1_000_000, 2_000_000
+        sequence = (
+            (1, struct.pack('=iiii', 1, 1, pid, pid), start_a, None),
+            (2, struct.pack('=ii', pid, pid), 1_100_000, None),
+            (1, struct.pack('=iiii', 1, 1, pid, pid), start_b, start_b),
+            (0x80000000, struct.pack('=iiII', pid, pid, 0, 0), 1_900_000, start_b),
+            (0x80000000, struct.pack('=iiII', pid, pid, 0, 0), 2_200_000, start_b),
+        )
+        runs = {}
+        current = ()
+        for what, payload, event_us, started in sequence:
+            packet = _connector_packet(what, payload, event_us * 1000)
+            parsed = parse_connector_datagram(
+                packet, lambda *_args, started=started: (started, 'proc', None, None), boot=0)[0]
+            bound = bind_process_runs((parsed,), runs)
+            result = reconcile(current, None, bound, 3)
+            if result.changes:
+                store.publish_presence(3, result.changes, state='ok' if result.complete else 'partial',
+                                       detail=result.detail, heartbeat=True)
+            current = result.facts
+        rows = store.conn.execute(
+            '''SELECT i.started_us, i.observed, e.event_type, e.observed_at
+               FROM events e JOIN instances i ON i.id = e.subject_id
+               WHERE i.pid = ? ORDER BY e.id''', (pid,)).fetchall()
+        self.assertEqual(
+            [(row['started_us'], row['event_type'], row['observed_at']) for row in rows],
+            [(start_a, 'discovered', 1), (start_b, 'discovered', 2), (start_b, 'absent', 2)])
+        self.assertEqual(
+            [(row['started_us'], row['observed']) for row in store.conn.execute(
+                'SELECT started_us, observed FROM instances WHERE pid=? ORDER BY started_us', (pid,))],
+            [(start_a, 1), (start_b, 0)])
+        self.assertEqual(runs, {})
+
+
+def _history_counts(path):
+    conn = open_reader(path)
+    try:
+        return {
+            name: conn.execute(f'SELECT COUNT(*) FROM {name}').fetchone()[0]
+            for name in ('instances', 'events', 'snapshots', 'snapshot_links')
+        }
+    finally:
+        conn.close()
+
+
+def _connector_packet(what, payload, timestamp_ns):
+    import struct
+    data = struct.pack('=IIQ', what, 0, timestamp_ns) + payload
+    body = struct.pack('=IIIIHH', 1, 1, 0, 0, len(data), 0) + data
+    return struct.pack('=IHHII', 16 + len(body), 3, 0, 0, 1) + body
 
 
 if __name__ == '__main__':

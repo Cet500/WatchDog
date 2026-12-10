@@ -6,7 +6,8 @@ import json
 from ..config import CHECK_FIELDS, CONFIG_FIELDS, EXPORT_FIELDS, KINDS
 from ..metrics.config import GROUP_FIELDS, GROUPS, STAGE_FIELDS, STORAGE_FIELDS
 from ..processes.config import (
-    CONFIG_FIELDS as PROCESS_FIELDS, DOCKER_FIELDS, RULE_FIELDS, SCHEDULE_FIELDS, STORAGE_FIELDS as PROCESS_STORAGE,
+    CENSUS_FIELDS, CENSUS_MODES, CONFIG_FIELDS as PROCESS_FIELDS, DOCKER_FIELDS, RULE_FIELDS,
+    SCHEDULE_FIELDS, STORAGE_FIELDS as PROCESS_STORAGE,
 )
 from .document import _plain
 
@@ -59,6 +60,10 @@ def section_rows(session, spec):
     if kind == 'stage':
         return _indexed_fields(session, ('storage', 'stages', spec[1]), STAGE_FIELDS, ('start_age_seconds', 'bucket_seconds'))
     if kind == 'schedule':
+        if spec[1] == 'census':
+            return _table_fields(
+                session, spec[1], CENSUS_FIELDS,
+                ('enabled', 'mode', 'interval_seconds', 'timeout_seconds'))
         return _table_fields(session, spec[1], SCHEDULE_FIELDS, ('enabled', 'interval_seconds', 'timeout_seconds'))
     if kind == 'docker':
         return _table_fields(session, 'docker', DOCKER_FIELDS, ('enabled', 'interval_seconds', 'timeout_seconds', 'max_inflight'))
@@ -144,11 +149,43 @@ _HINTS = {
     'max_inflight': ('How many Docker requests may run at once.', 'Сколько запросов к Docker может идти сразу.'),
     'systemd_unit': ('systemd unit to track.', 'Модуль systemd для наблюдения.'),
     'executable': ('Executable path to track.', 'Путь к программе для наблюдения.'),
+    'mode': (
+        'scanner: timer walk. subscriber: kernel events. mixed: only differences.',
+        'scanner: обход по таймеру. subscriber: события ядра. mixed: только отличия.',
+    ),
+}
+
+_CHOICE_HINTS = {
+    'scanner': (
+        'Full walk on each interval, the same as before.',
+        'Полный обход по интервалу, как раньше.',
+    ),
+    'subscriber': (
+        'Kernel events. Full walk at start, after a loss, and on request.',
+        'События ядра. Полный обход при старте, после потери и по запросу.',
+    ),
+    'mixed': (
+        'Kernel events, plus a scheduled walk that records only differences.',
+        'События ядра и плановый обход; в историю попадают только отличия.',
+    ),
 }
 
 
 def field_hint(name, lang='en'):
     pair = _HINTS.get(str(name))
+    if not pair:
+        return ''
+    return pair[1] if lang == 'ru' else pair[0]
+
+
+def field_choices(module, name):
+    if module == 'processes' and name == 'mode':
+        return CENSUS_MODES
+    return ()
+
+
+def choice_hint(value, lang='en'):
+    pair = _CHOICE_HINTS.get(str(value))
     if not pair:
         return ''
     return pair[1] if lang == 'ru' else pair[0]
@@ -167,6 +204,8 @@ def value_style(name, shown):
 
 
 def value_kind(module, key):
+    if module == 'processes' and key == 'mode':
+        return 'choice'
     if key in _BOOLEANS:
         return 'bool'
     if key in _SEQUENCES:
