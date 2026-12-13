@@ -24,6 +24,7 @@ class ConfigEditError(ValueError):
 
 _CHECK_TEMPLATES = {
     'http': {'url': 'http://127.0.0.1/'},
+    'ping': {'host': '127.0.0.1'},
     'mysql': {
         'host': '127.0.0.1', 'port': 3306, 'user': 'watchdog',
         'database': 'app', 'password_env': 'WATCHDOG_MYSQL_PASSWORD',

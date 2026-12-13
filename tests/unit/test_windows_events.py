@@ -3,10 +3,15 @@ import os
 import sys
 import unittest
 
-from watch_dog.processes.windows_events import (
-    EVENT_HEADER, EVENT_RECORD, WindowsEventSource, _query_volumes,
-    filetime_to_started_us, parse_kernel_process,
-)
+if sys.platform == 'win32':
+    from watch_dog.processes.windows_events import (
+        EVENT_HEADER, EVENT_RECORD, WindowsEventSource, _query_volumes,
+        filetime_to_started_us, parse_kernel_process,
+    )
+else:
+    # ETW uses Windows-only ctypes callbacks, including during module import.
+    def load_tests(loader, standard_tests, pattern):
+        return unittest.TestSuite()
 
 
 _EPOCH = 116_444_736_000_000_000
@@ -76,8 +81,6 @@ class WindowsEventParserTests(unittest.TestCase):
         self.assertIsNone(parse_kernel_process(2, 0, b'\x00\x00'))
 
     def test_live_volume_map_round_trips_this_interpreter(self):
-        if sys.platform != 'win32':
-            self.skipTest('windows volume map')
         volumes = _query_volumes()
         win32 = os.path.abspath(sys.executable)
         drive = win32[:2]

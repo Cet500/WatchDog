@@ -261,8 +261,21 @@ class EditorModel:
         elif key == 'enter':
             if not options:
                 return
+            selected = options[self.choice_index]
+            name = self.edit_pointer[-1] if self.edit_pointer else ''
             try:
-                self.session.set_value(self.edit_pointer, options[self.choice_index])
+                if name == 'max_body_bytes' and selected == 'default':
+                    self.session.delete(self.edit_pointer)
+                elif name == 'max_body_bytes' and selected == 'number':
+                    current = _lookup(self.session.doc, self.edit_pointer)
+                    plain = None if current is None else _plain(current)
+                    self.edit_kind = 'int'
+                    self._start_draft(str(plain) if type(plain) is int else '')
+                    self.mode = 'edit'
+                    self.error = ''
+                    return
+                else:
+                    self.session.set_value(self.edit_pointer, selected)
             except ConfigEditError as exc:
                 self.error = str(exc)
                 return
@@ -362,8 +375,13 @@ class EditorModel:
         if row.value_kind == 'choice':
             options = field_choices(self.session.module, row.pointer[-1])
             current = _lookup(self.session.doc, row.pointer)
-            plain = '' if current is None else str(_plain(current))
-            self.choice_index = options.index(plain) if plain in options else 0
+            plain = None if current is None else _plain(current)
+            if plain in options:
+                self.choice_index = options.index(plain)
+            elif str(plain) in options:
+                self.choice_index = options.index(str(plain))
+            else:
+                self.choice_index = 0
             self.mode = 'choice'
             return
         current = _lookup(self.session.doc, row.pointer)
@@ -761,7 +779,13 @@ class EditorModel:
     def _choice_lines(self):
         name = str(self.edit_pointer[-1] if self.edit_pointer else 'value')
         current = _lookup(self.session.doc, self.edit_pointer)
-        now = 'not set' if current is None else str(_plain(current))
+        if current is None and name == 'interval_seconds':
+            root = describe_value(self.session.doc.get('interval_seconds', ''))
+            now = f'inherits {root}'
+        elif current is None and name == 'max_body_bytes':
+            now = 'default 65536'
+        else:
+            now = 'not set' if current is None else str(_plain(current))
         now_line = f'now {now}'
         lines = [
             paint(name, ((0, len(name), 'header'),)),

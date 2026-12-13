@@ -31,8 +31,15 @@ def child_env(spec):
 
 def run_check(spec,stop=None):
     start=time.monotonic()
-    if spec.kind in ('disk','file','heartbeat'):
-        result=safe_probe(spec.kind,spec.options,spec.timeout_seconds)
+    ping_duration=None
+    if spec.kind in ('disk','file','heartbeat','ping'):
+        # Ping stays in-process: one ICMP gate serializes echoes across threads,
+        # and a worker process would only add startup noise around the RTT.
+        from . import checks as checks_mod
+        result=safe_probe(spec.kind,spec.options,spec.timeout_seconds,stop=stop)
+        if spec.kind=='ping':
+            # Take this attempt's RTT before another in-process ping overwrites it.
+            ping_duration=checks_mod.take_measured()
     else:
         try:
             if spec.kind=='command':
@@ -76,7 +83,10 @@ def run_check(spec,stop=None):
             if secret in reason: reason='redacted_reason'
     result=ProbeResult(result.status,reason,detail[:2000])
     duration=int((time.monotonic()-start)*1000)
-    if result.status=='ok' and spec.warn_after_ms is not None and duration>=spec.warn_after_ms:
+    if spec.kind=='ping':
+        # Queue wait and resolve are not the echo RTT. None means no echo measured.
+        duration=ping_duration
+    if result.status=='ok' and spec.warn_after_ms is not None and duration is not None and duration>=spec.warn_after_ms:
         result=ProbeResult('warn','slow_response',result.detail)
     return result,duration
 
@@ -105,14 +115,210 @@ def run_once(config):
     return results
 
 
-def run_daemon(config,stop):
+# One owner computes slots and writes SQLite. Checks run beside that owner.
+# A sequential pass would hold every later check until the slowest one returned;
+# tests/unit/test_schedule.py measures that those slots stay on time instead.
+MAX_INFLIGHT = 4
+SLOT_SECONDS = 5
+
+
+class SystemClock:
+    def monotonic(self):
+        return time.monotonic()
+
+    def wait(self, seconds, stop, done=None):
+        deadline = time.monotonic() + max(0, seconds)
+        while True:
+            if stop.is_set():
+                return 'stop'
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return 'due'
+            if done is not None and done.is_set():
+                return 'done'
+            stop.wait(min(0.05, left))
+
+
+def check_due(spec, slot):
+    period = spec.interval_seconds
+    if period is None:
+        return False
+    steps = int(period) // SLOT_SECONDS
+    return steps >= 1 and slot % steps == 0
+
+
+def _reap(inflight, journal, done):
+    wrote = False
+    for cid, (spec, thread, box) in list(inflight.items()):
+        if thread.is_alive():
+            continue
+        thread.join()
+        del inflight[cid]
+        result = box.get('result')
+        if result is None or result.reason_code == 'interrupted':
+            continue
+        journal.record(spec, result, box.get('at') or utc_now(), box.get('duration'))
+        wrote = True
+    if done is not None and not any(not item[1].is_alive() for item in inflight.values()):
+        done.clear()
+    return wrote
+
+
+def _spawn(spec, inflight, stop, execute, done, clock, on_start, journal=None, inline=False):
+    if inline:
+        if on_start is not None:
+            on_start(spec, clock.monotonic())
+        try:
+            result, duration = execute(spec, stop)
+            observed = utc_now()
+        except Exception:
+            result = ProbeResult('unknown', 'probe_error', 'Probe failed; check configuration and service')
+            duration = None
+            observed = utc_now()
+        if result.reason_code != 'interrupted' and journal is not None:
+            journal.record(spec, result, observed, duration)
+        return
+    box = {}
+
+    def work():
+        try:
+            result, duration = execute(spec, stop)
+            box['result'] = result
+            box['duration'] = duration
+            box['at'] = utc_now()
+        except Exception:
+            box['result'] = ProbeResult('unknown', 'probe_error', 'Probe failed; check configuration and service')
+            box['duration'] = None
+            box['at'] = utc_now()
+        finally:
+            if done is not None:
+                done.set()
+
+    if on_start is not None:
+        on_start(spec, clock.monotonic())
+    thread = threading.Thread(target=work, name=f'watch-dog-{spec.id}', daemon=True)
+    thread.start()
+    inflight[spec.id] = (spec, thread, box)
+
+
+def _start_slot(config, slot, inflight, stop, journal, execute, done, clock, on_start, inline=False, cursor=0, owed=None):
+    """Start due checks, preferring ones skipped earlier, then rotate from `cursor`.
+
+    File order is not a priority. When more checks are due than free seats, the
+    ones that did not fit are skipped for this slot and are not queued. They stay
+    owed until they next start, so frequent checks between a rare check's own
+    slots do not cancel that priority. The cursor only orders checks that are
+    not already owed.
+    """
+    if owed is None:
+        owed = []
+    count = len(config.checks)
+    for spec in config.checks:
+        if stop.is_set() or not check_due(spec, slot) or spec.enabled:
+            continue
+        if spec.id not in inflight:
+            journal.record(spec, ProbeResult('disabled', 'config_disabled', ''), utc_now(), None)
+    ready = []
+    for index, spec in enumerate(config.checks):
+        if stop.is_set() or not check_due(spec, slot) or not spec.enabled or spec.id in inflight:
+            continue
+        ready.append((index, spec))
+    if not ready or count == 0:
+        return cursor, owed
+    ready_map = {index: spec for index, spec in ready}
+    preferred = [(index, ready_map[index]) for index in owed if index in ready_map]
+    preferred_set = {index for index, _spec in preferred}
+    rest = [(index, spec) for index, spec in ready if index not in preferred_set]
+    if rest:
+        start_at = 0
+        for offset, (index, _spec) in enumerate(rest):
+            if index >= cursor % count:
+                start_at = offset
+                break
+        rest = rest[start_at:] + rest[:start_at]
+    ordered = preferred + rest
+    started = []
+    for index, spec in ordered:
+        if stop.is_set() or len(inflight) >= MAX_INFLIGHT:
+            # No free worker: this attempt is not queued and not retried.
+            break
+        _spawn(spec, inflight, stop, execute, done, clock, on_start, journal, inline)
+        started.append(index)
+        if not inline and len(inflight) >= MAX_INFLIGHT:
+            break
+    started_set = set(started)
+    next_owed = [index for index in owed if index not in started_set]
+    for index, _spec in ordered:
+        if index not in started_set and index not in next_owed:
+            next_owed.append(index)
+    if not started:
+        return cursor, next_owed
+    return (started[-1] + 1) % count, next_owed
+
+
+def _wait_until(clock, due_at, stop, inflight, journal, done):
+    while not stop.is_set():
+        now = clock.monotonic()
+        if now >= due_at:
+            return False
+        kind = clock.wait(due_at - now, stop, done)
+        if kind == 'stop' or stop.is_set():
+            _reap(inflight, journal, done)
+            return True
+        if kind == 'done' or clock.monotonic() < due_at:
+            _reap(inflight, journal, done)
+            continue
+        return False
+    return True
+
+
+def _shutdown_slots(inflight, journal, stop, done):
+    stop.set()
+    for _spec, thread, _box in list(inflight.values()):
+        thread.join(timeout=2)
+    _reap(inflight, journal, done)
+
+
+def _run_slots(config, journal, stop, log, clock, execute, on_start=None, inline=False):
+    origin = clock.monotonic()
+    slot = 0
+    cursor = 0
+    owed = []
+    inflight = {}
+    done = threading.Event()
+    while not stop.is_set():
+        due_at = origin + slot * SLOT_SECONDS
+        if _wait_until(clock, due_at, stop, inflight, journal, done):
+            break
+        if stop.is_set():
+            break
+        now = clock.monotonic()
+        actual = int((now - origin) // SLOT_SECONDS)
+        if actual > slot:
+            slot = actual
+        _reap(inflight, journal, done)
+        cursor, owed = _start_slot(
+            config, slot, inflight, stop, journal, execute, done, clock, on_start, inline, cursor, owed,
+        )
+        slot += 1
+    _shutdown_slots(inflight, journal, stop, done)
+
+
+def _run_legacy(config, journal, stop, log):
+    while not stop.is_set():
+        start = time.monotonic()
+        results = _pass(config, journal, stop)
+        log.line('watch-dog: pass ' + _summary(results))
+        # No catch-up burst after a slow pass.
+        wait = max(config.interval_seconds - (time.monotonic() - start), .05)
+        stop.wait(wait)
+
+
+def run_daemon(config, stop, *, clock=None, execute=None, on_start=None, inline=False):
     log=ObserverLog(config.log_path)
     log.line(f'watch-dog: start project={config.project_id} command=run checks={len(config.checks)}')
     with WriterLock(config.journal_path), Journal(config) as journal:
-        while not stop.is_set():
-            start=time.monotonic()
-            results=_pass(config,journal,stop)
-            log.line('watch-dog: pass '+_summary(results))
-            # No catch-up burst after a slow pass.
-            wait=max(config.interval_seconds-(time.monotonic()-start),.05)
-            stop.wait(wait)
+        if getattr(config, 'aligned_schedule', False):
+            _run_slots(config, journal, stop, log, clock or SystemClock(), execute or run_check, on_start, inline)
+        else:
+            _run_legacy(config, journal, stop, log)

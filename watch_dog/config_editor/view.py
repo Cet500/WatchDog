@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import json
 
-from ..config import CHECK_FIELDS, CONFIG_FIELDS, EXPORT_FIELDS, KINDS
+from ..config import ALIGNED_INTERVALS, CHECK_FIELDS, CONFIG_FIELDS, EXPORT_FIELDS, KINDS
 from ..metrics.config import GROUP_FIELDS, GROUPS, STAGE_FIELDS, STORAGE_FIELDS
 from ..processes.config import (
     CENSUS_FIELDS, CENSUS_MODES, CONFIG_FIELDS as PROCESS_FIELDS, DOCKER_FIELDS, RULE_FIELDS,
@@ -12,12 +12,12 @@ from ..processes.config import (
 from .document import _plain
 
 
-_BOOLEANS = {'enabled', 'tls', 'roundtrip', 'require_usable', 'require_complete'}
+_BOOLEANS = {'enabled', 'tls', 'roundtrip', 'require_usable', 'require_complete', 'strict_body_limit'}
 _SEQUENCES = {
     'argv', 'env', 'destinations', 'integrity_methods', 'restore_methods',
     'include', 'exclude', 'external', 'docker',
 }
-_CORE_INTS = {'port', 'db'}
+_CORE_INTS = {'port', 'db', 'allowed_redirects'}
 _ROOT_ORDER = (
     'project_id', 'journal_path', 'interval_seconds', 'gap_seconds', 'timeout_seconds', 'log_path',
 )
@@ -104,7 +104,22 @@ _ENV_FIELDS = frozenset({'password_env', 'env'})
 _HINTS = {
     'project_id': ('Name stored with the observations.', 'Имя, которое сохраняется вместе с наблюдениями.'),
     'journal_path': ('SQLite file for check results.', 'Файл SQLite с результатами проверок.'),
-    'interval_seconds': ('How often Core runs the checks.', 'Как часто Core запускает проверки.'),
+    'interval_seconds': (
+        'Seconds between runs. A check with no value inherits the general interval. With any override, use 5, 10, 30, 60, 300, 600, 1800, or 3600.',
+        'Секунды между запусками. Пустое значение у проверки наследует общий интервал. Если у проверки свой интервал, допустимы 5, 10, 30, 60, 300, 600, 1800 и 3600.',
+    ),
+    'max_body_bytes': (
+        'Read depth in bytes, or auto. auto keeps the deadline; a long response may use traffic.',
+        'Глубина чтения в байтах или auto. У auto остаётся дедлайн, а долгий ответ может расходовать трафик.',
+    ),
+    'strict_body_limit': (
+        'When on, a body longer than the depth is response_too_large. Off by default; requires a finite depth.',
+        'Если включено, тело длиннее глубины даёт response_too_large. По умолчанию выключено; нужна конечная глубина.',
+    ),
+    'allowed_redirects': (
+        'How many HTTP redirects to follow. 0 means a redirect is unexpected_redirect.',
+        'Сколько HTTP-редиректов можно пройти. 0 — редирект даёт unexpected_redirect.',
+    ),
     'gap_seconds': ('After this long a result is stale.', 'Через сколько секунд результат считается устаревшим.'),
     'timeout_seconds': ('Maximum time for one check.', 'Максимальное время одной проверки.'),
     'log_path': ('Optional text log.', 'Необязательный текстовый журнал.'),
@@ -155,7 +170,20 @@ _HINTS = {
     ),
 }
 
+_BODY_CHOICES = ('default', 'auto', 'number')
 _CHOICE_HINTS = {
+    'default': (
+        'Use the standard read depth of 65536 bytes. Longer bodies use the prefix unless strict_body_limit is on.',
+        'Стандартная глубина чтения: 65536 байт. Более длинное тело идёт по префиксу, пока не включён strict_body_limit.',
+    ),
+    'auto': (
+        'The deadline still applies. A long response may use traffic. Cannot combine with strict_body_limit.',
+        'Дедлайн ограничен. Длительный ответ может расходовать трафик. Нельзя сочетать со strict_body_limit.',
+    ),
+    'number': (
+        'Enter a positive read depth in bytes.',
+        'Ввести положительную глубину чтения в байтах.',
+    ),
     'scanner': (
         'Full walk on each interval, the same as before.',
         'Полный обход по интервалу, как раньше.',
@@ -181,10 +209,18 @@ def field_hint(name, lang='en'):
 def field_choices(module, name):
     if module == 'processes' and name == 'mode':
         return CENSUS_MODES
+    if module == 'core' and name == 'interval_seconds':
+        return ALIGNED_INTERVALS
+    if module == 'core' and name == 'max_body_bytes':
+        return _BODY_CHOICES
     return ()
 
 
 def choice_hint(value, lang='en'):
+    if isinstance(value, int) and not isinstance(value, bool):
+        if lang == 'ru':
+            return f'Свой интервал {value} с. Удаление поля возвращает общий интервал.'
+        return f'Own interval of {value}s. Deleting the field returns to the general interval.'
     pair = _CHOICE_HINTS.get(str(value))
     if not pair:
         return ''
@@ -358,25 +394,43 @@ def _check_rows(session, index):
     item = session.doc['checks'][index]
     kind = str(item.get('kind', ''))
     fields = set(CHECK_FIELDS) | set(KINDS.get(kind, ()))
-    order = ('id', 'kind', 'enabled', 'timeout_seconds', 'warn_after_ms')
+    order = (
+        'id', 'kind', 'enabled', 'interval_seconds', 'timeout_seconds', 'warn_after_ms',
+        'host', 'url', 'expected', 'max_body_bytes', 'strict_body_limit', 'allowed_redirects',
+    )
     names = [name for name in order if name in fields]
     names.extend(sorted(fields - set(names)))
-    return [
-        _field_row(
+    rows = []
+    for name in names:
+        kind_override = None
+        blank = None
+        if name == 'interval_seconds':
+            kind_override = 'choice'
+            if name not in item:
+                blank = f'inherits {describe_value(session.doc.get("interval_seconds", ""))}'
+        elif name == 'max_body_bytes':
+            kind_override = 'choice'
+            if name not in item:
+                blank = 'default 65536'
+        elif name == 'strict_body_limit' and name not in item:
+            blank = 'no'
+        elif name == 'allowed_redirects' and name not in item:
+            blank = '0'
+        rows.append(_field_row(
             'core', ('checks', index, name), name,
-            item.get(name) if name in item else None, name in item, locked=name in _LOCKED,
-        )
-        for name in names
-    ]
+            item.get(name) if name in item else None, name in item,
+            locked=name in _LOCKED, kind=kind_override, blank=blank,
+        ))
+    return rows
 
 
-def _field_row(module, parts, name, value, present, *, locked):
+def _field_row(module, parts, name, value, present, *, locked, kind=None, blank=None):
     items = scalar_items(value) if present else None
     if items is not None:
         shown = ', '.join(items)
         label = name
     else:
-        shown = describe_value(value) if present else '(not set)'
+        shown = describe_value(value) if present else (blank or '(not set)')
         label = f'{name}  {shown}'
     pointer = ('field', *parts)
     fixed = name == 'kind' and parts[:1] == ('checks',)
@@ -385,7 +439,7 @@ def _field_row(module, parts, name, value, present, *, locked):
         label=label,
         action='fixed' if fixed else 'edit',
         pointer=pointer,
-        value_kind=value_kind(module, name),
+        value_kind=kind or value_kind(module, name),
         deletable=present and not locked,
         detail=name if items is None else f'{name}  {shown}',
     )

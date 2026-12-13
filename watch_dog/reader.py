@@ -1,5 +1,6 @@
 from pathlib import Path
 import sqlite3
+from .config import freshness_limit
 from .journal import DURATION_COLUMNS, GAP_COLUMNS, READABLE_SCHEMAS
 from .model import utc_now, parse_stamp, stamp
 from .storage import connect_database
@@ -57,7 +58,8 @@ def read_snapshot(config, now=None):
         if row:
             try:
                 age=(now-parse_stamp(row['last_checked_at'])).total_seconds()
-                state='clock_invalid' if age < -300 else ('fresh' if age <= config.gap_seconds else 'stale')
+                limit = freshness_limit(config, spec)
+                state='clock_invalid' if age < -300 else ('fresh' if age <= limit else 'stale')
             except ValueError:
                 state='clock_invalid'
         if row and row.get('status')=='disabled' and state=='fresh':

@@ -1,6 +1,7 @@
 from datetime import timedelta
 from pathlib import Path
 import sqlite3
+from .config import check_period, freshness_limit
 from .model import stamp, parse_stamp
 from .storage import connect_database
 
@@ -199,10 +200,11 @@ class Journal:
         try:
             row = self.conn.execute('SELECT * FROM intervals WHERE check_id=? ORDER BY id DESC LIMIT 1', (spec.id,)).fetchone()
             merge = False
+            period = check_period(self.config, spec)
             if row:
                 elapsed = (parse_stamp(value)-parse_stamp(row['last_checked_at'])).total_seconds()
                 merge = (row['definition_id']==spec.definition_id and row['status']==result.status and row['reason_code']==result.reason_code
-                         and row['last_checked_at'][:10]==value[:10] and 0 <= elapsed <= self.config.gap_seconds)
+                         and row['last_checked_at'][:10]==value[:10] and 0 <= elapsed <= freshness_limit(self.config, spec))
             facts = self._duration_facts(row if merge else None, duration_ms, value)
             gap, clock = self._gap_facts(row, value, merge)
             measured = 0 if result.status == 'disabled' else 1
@@ -218,7 +220,7 @@ class Journal:
                     duration_max_ms,duration_max_at,duration_sum_ms,max_gap_ms,clock_reversed,schedule_interval_seconds)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                     (spec.id, spec.definition_id, result.status, result.reason_code, result.detail, value, value,
-                     measured, duration_ms, *facts, gap, clock, self.config.interval_seconds))
+                     measured, duration_ms, *facts, gap, clock, period))
                 ident = cur.lastrowid
             if commit:
                 self.conn.commit()

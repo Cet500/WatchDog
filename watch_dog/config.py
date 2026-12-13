@@ -22,11 +22,18 @@ CONFIG_FIELDS = {
     'project_id', 'journal_path', 'interval_seconds', 'gap_seconds',
     'timeout_seconds', 'checks', 'log_path', 'export',
 }
-CHECK_FIELDS = {'id', 'kind', 'enabled', 'timeout_seconds', 'warn_after_ms'}
+CHECK_FIELDS = {'id', 'kind', 'enabled', 'interval_seconds', 'timeout_seconds', 'warn_after_ms'}
 EXPORT_FIELDS = {'instance_id', 'root', 'period_seconds'}
+# Each value divides the next, and every value is a multiple of the 5-second slot.
+ALIGNED_INTERVALS = (5, 10, 30, 60, 300, 600, 1800, 3600)
+DEFAULT_MAX_BODY_BYTES = 65536
 
 KINDS = {
-    'http': {'url', 'expected', 'username', 'password_env', 'ca_file'},
+    'http': {
+        'url', 'expected', 'username', 'password_env', 'ca_file',
+        'max_body_bytes', 'strict_body_limit', 'allowed_redirects',
+    },
+    'ping': {'host'},
     'mysql': {'host', 'port', 'user', 'database', 'password_env', 'ca_file'},
     'redis': {'host', 'port', 'db', 'user', 'password_env', 'tls', 'ca_file', 'roundtrip'},
     'clickhouse': {'url', 'username', 'password_env', 'ca_file'},
@@ -52,6 +59,8 @@ class CheckSpec:
     warn_after_ms: float | None
     definition_id: str
     options: dict
+    interval_seconds: float | None = None
+    interval_explicit: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +79,39 @@ class Config:
     checks: tuple[CheckSpec, ...]
     log_path: Path | None = None
     export: ExportSpec | None = None
+    aligned_schedule: bool = False
+
+
+def check_period(config, spec):
+    period = getattr(spec, 'interval_seconds', None)
+    if period is None:
+        return config.interval_seconds
+    return period
+
+
+def freshness_limit(config, spec):
+    """Stale threshold. Inherited checks keep gap_seconds; an override scales it."""
+    period = check_period(config, spec)
+    if not getattr(spec, 'interval_explicit', False):
+        return config.gap_seconds
+    scaled = config.gap_seconds * period / config.interval_seconds
+    return max(period, scaled)
+
+
+def _require_aligned(value, field, check_id):
+    if value in ALIGNED_INTERVALS:
+        return
+    allowed = ', '.join(str(item) for item in ALIGNED_INTERVALS)
+    ident = f'; check {check_id}' if check_id else ''
+    raise ConfigError(f'{field}: allowed values are {allowed}{ident}')
+
+
+def _body_limit(value, field):
+    if value == 'auto':
+        return 'auto'
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ConfigError(f'{field}: positive integer or "auto" required')
+    return value
 
 
 def number(value, field, minimum=0, *, zero=False):
@@ -216,7 +258,7 @@ def config_from_mapping(data, path, *, require_runtime=True):
     raw_checks = data.get('checks', [])
     if not isinstance(raw_checks, list):
         raise ConfigError('checks must be an array')
-    ids, checks = set(), []
+    ids, checks, explicit = set(), [], []
     for raw in raw_checks:
         if not isinstance(raw, dict):
             raise ConfigError('check must be a table')
@@ -231,6 +273,11 @@ def config_from_mapping(data, path, *, require_runtime=True):
         if not isinstance(enabled, bool):
             raise ConfigError('enabled must be boolean')
         deadline = timer(raw.get('timeout_seconds', timeout), 'check.timeout_seconds')
+        if 'interval_seconds' in raw:
+            check_interval = timer(raw['interval_seconds'], f'checks.{cid}.interval_seconds')
+            explicit.append((cid, check_interval))
+        else:
+            check_interval = interval
         warn = raw.get('warn_after_ms')
         if warn is not None:
             number(warn, 'warn_after_ms')
@@ -264,6 +311,31 @@ def config_from_mapping(data, path, *, require_runtime=True):
                 raise ConfigError('command.env must contain environment variable names')
             if require_runtime and enabled and any(x not in os.environ for x in env):
                 raise ConfigError('command.env: missing environment variable')
+        if kind == 'ping':
+            host = text(options.get('host'), f'checks.{cid}.host')
+            if host.startswith('[') and host.endswith(']') and len(host) > 2:
+                options['host'] = host[1:-1]
+        if kind == 'http':
+            if 'max_body_bytes' in options:
+                options['max_body_bytes'] = _body_limit(options['max_body_bytes'], f'checks.{cid}.max_body_bytes')
+            if 'strict_body_limit' in options:
+                if not isinstance(options['strict_body_limit'], bool):
+                    raise ConfigError(f'checks.{cid}.strict_body_limit must be boolean')
+            if options.get('strict_body_limit') and options.get('max_body_bytes', DEFAULT_MAX_BODY_BYTES) == 'auto':
+                raise ConfigError(
+                    f'checks.{cid}.strict_body_limit requires a finite max_body_bytes; "auto" is not allowed',
+                )
+            if 'allowed_redirects' in options:
+                redirects = options['allowed_redirects']
+                if (
+                    isinstance(redirects, bool)
+                    or not isinstance(redirects, int)
+                    or redirects < 0
+                    or redirects > 20
+                ):
+                    raise ConfigError(
+                        f'checks.{cid}.allowed_redirects must be an integer from 0 to 20',
+                    )
         if kind in ('http', 'clickhouse', 'elasticsearch'):
             url = text(options.get('url'), 'check.url')
             u = urlsplit(url)
@@ -276,6 +348,10 @@ def config_from_mapping(data, path, *, require_runtime=True):
                 raise ConfigError('url: invalid port') from None
             if u.scheme not in ('http', 'https') or not u.hostname or u.username or u.password or u.fragment:
                 raise ConfigError('url must be HTTP(S), without credentials or fragment')
+            try:
+                u.hostname.encode('idna')
+            except UnicodeError as exc:
+                raise ConfigError('url: hostname is not a valid internationalized domain name') from exc
             if u.query:
                 raise ConfigError('url query is not supported; do not embed secrets in urls')
         for field in ('min_free_bytes', 'min_free_pct', 'max_age_seconds'):
@@ -306,8 +382,17 @@ def config_from_mapping(data, path, *, require_runtime=True):
                 raise ConfigError(f'{kind}: optional driver is missing; install extra {kind}')
         identity = {'check': raw, 'options': options, 'interval': interval, 'gap': gap, 'timeout': deadline}
         definition = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
-        checks.append(CheckSpec(cid, kind, enabled, deadline, warn, definition, options))
-    config = Config(project, journal.resolve(), interval, gap, tuple(checks), log_path, _export_spec(data.get('export'), path))
+        checks.append(CheckSpec(
+            cid, kind, enabled, deadline, warn, definition, options, check_interval, 'interval_seconds' in raw,
+        ))
+    if explicit:
+        _require_aligned(interval, 'interval_seconds', None)
+        for cid, check_interval in explicit:
+            _require_aligned(check_interval, f'checks.{cid}.interval_seconds', cid)
+    config = Config(
+        project, journal.resolve(), interval, gap, tuple(checks), log_path,
+        _export_spec(data.get('export'), path), bool(explicit),
+    )
     if config.log_path is not None and any(same_path(config.log_path, item) for item in reserved_log_paths(path, config.journal_path)):
         raise ConfigError('log_path: overlaps the journal, its sidecars, lock, or configuration')
     if require_runtime:

@@ -17,7 +17,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def example(name):
-    raw = (ROOT / 'examples' / name).read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+    # Editor behaviour tests use a frozen Core fixture. The public example may
+    # change for demos without rewriting interaction expectations.
+    if name == 'watch-dog.toml':
+        path = ROOT / 'tests' / 'fixtures' / 'editor-core.toml'
+    else:
+        path = ROOT / 'examples' / name
+    raw = path.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
     return raw
 
 
@@ -956,6 +962,113 @@ class _FakeCurses:
 
     def doupdate(self):
         return None
+
+
+class CoreScheduleEditorTests(unittest.TestCase):
+    def _select(self, model, label):
+        for _ in range(len(model.frame.rows) + 1):
+            row = model.frame.rows[model.frame.cursor]
+            if label in row.label:
+                return row
+            model.handle('down')
+        self.fail(label)
+
+    def test_interval_inheritance_and_http_body_modes(self):
+        text = (
+            'project_id = "edit"\njournal_path = "journal.sqlite3"\n'
+            'interval_seconds = 60\ngap_seconds = 120\n\n'
+            '[[checks]]\nid = "web"\nkind = "http"\nurl = "http://127.0.0.1/"\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'watch-dog.toml'
+            path.write_text(text, encoding='utf-8')
+            model = EditorModel(EditSession.open('core', path))
+            model.handle('add')
+            self.assertIn('Check ping', [row.label for row in model.frame.rows])
+            model.handle('back')
+            self._select(model, '[http]  web')
+            model.handle('enter')
+            inherit = self._select(model, 'interval_seconds')
+            self.assertIn('inherits 60', inherit.label)
+            model.handle('enter')
+            shown = '\n'.join(model.lines(24, 80))
+            self.assertIn('now inherits 60', shown)
+            self.assertIn('3600', shown)
+            model.handle('down')
+            self.assertIn('Own interval of 10s', '\n'.join(model.lines(24, 80)))
+            model.handle('enter')
+            self.assertIn('interval_seconds = 10', model.session.rendered_bytes().decode('utf-8'))
+            self.assertTrue(model.session.validate().aligned_schedule)
+            model.handle('back')
+            self._select(model, 'interval_seconds')
+            model.handle('delete')
+            model.handle('yes')
+            self.assertNotIn('interval_seconds = 10', model.session.rendered_bytes().decode('utf-8'))
+            self.assertFalse(model.session.validate().checks[0].interval_explicit)
+            self._select(model, '[http]  web')
+            model.handle('enter')
+            self.assertIn('inherits 60', self._select(model, 'interval_seconds').label)
+            body = self._select(model, 'max_body_bytes')
+            self.assertIn('default 65536', body.label)
+            strict = self._select(model, 'strict_body_limit')
+            self.assertTrue(strict.label.endswith(' no'), strict.label)
+            self.assertEqual(strict.value_kind, 'bool')
+            model.handle('enter')
+            self.assertEqual(model.mode, 'toggle')
+            model.handle('enter')
+            self.assertIn('strict_body_limit = true', model.session.rendered_bytes().decode('utf-8'))
+            model.handle('back')
+            self._select(model, 'strict_body_limit')
+            model.handle('delete')
+            model.handle('yes')
+            self.assertNotIn('strict_body_limit', model.session.rendered_bytes().decode('utf-8'))
+            self._select(model, '[http]  web')
+            model.handle('enter')
+            self._select(model, 'max_body_bytes')
+            model.handle('enter')
+            model.handle('down')
+            model.handle('lang')
+            hint = '\n'.join(model.lines(24, 80))
+            self.assertIn('Дедлайн ограничен', hint)
+            self.assertIn('трафик', hint)
+            model.handle('enter')
+            self.assertIn('max_body_bytes = "auto"', model.session.rendered_bytes().decode('utf-8'))
+            model.handle('enter')
+            for _ in range(3):
+                if 'number' in '\n'.join(model.lines(24, 80)) and model.choice_index == 2:
+                    break
+                model.handle('down')
+            self.assertEqual(model._choices()[model.choice_index], 'number')
+            model.handle('enter')
+            self.assertEqual(model.mode, 'edit')
+            model.handle(('text', '128'))
+            model.handle('enter')
+            self.assertEqual(model.session.validate().checks[0].options['max_body_bytes'], 128)
+            self._select(model, 'max_body_bytes')
+            model.handle('enter')
+            while model._choices()[model.choice_index] != 'number':
+                model.handle('down')
+            model.handle('enter')
+            for _ in range(len(model.draft)):
+                model.handle('backspace')
+            model.handle(('text', '0'))
+            model.handle('enter')
+            self.assertEqual(model.session.doc['checks'][0]['max_body_bytes'], 128)
+            self.assertTrue(model.error)
+
+            session = EditSession.open('core', path)
+            index = session.add_check('ping', 'edge')
+            self.assertEqual(session.validate().checks[index].kind, 'ping')
+            self.assertEqual(str(session.doc['checks'][index]['host']), '127.0.0.1')
+
+
+class PublicExampleLoadTests(unittest.TestCase):
+    def test_public_core_example_loads_without_runtime(self):
+        from watch_dog.config import load_config
+
+        loaded = load_config(ROOT / 'examples' / 'watch-dog.toml', require_runtime=False)
+        self.assertEqual(loaded.project_id, 'example')
+        self.assertTrue(any(check.id == 'http-ya' for check in loaded.checks))
 
 
 if __name__ == '__main__':

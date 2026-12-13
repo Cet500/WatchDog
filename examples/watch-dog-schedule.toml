@@ -1,0 +1,34 @@
+project_id = "core-schedule-example"
+interval_seconds = 60
+timeout_seconds = 5
+
+[[checks]]
+id = "a-ping"
+kind = "ping"
+host = "a.example"
+
+[[checks]]
+id = "a-https"
+kind = "http"
+url = "https://a.example/"
+expected = "nadoel_spamit"
+interval_seconds = 300
+
+[[checks]]
+id = "b-ping"
+kind = "ping"
+host = "b.example"
+interval_seconds = 10
+
+[[checks]]
+id = "c-ping"
+kind = "ping"
+host = "c.example"
+enabled = false
+
+[[checks]]
+id = "d-http"
+kind = "http"
+url = "http://d.example/"
+interval_seconds = 3600
+max_body_bytes = "auto"

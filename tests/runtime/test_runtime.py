@@ -24,6 +24,21 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(2)
         if self.path=='/redirect':
             self.send_response(302); self.send_header('Location','http://127.0.0.1:1/'); self.end_headers(); return
+        if self.path=='/hop1':
+            self.send_response(302)
+            self.send_header('Location', '/final')
+            self.end_headers()
+            return
+        if self.path=='/final':
+            try:
+                self.send_response(200); self.end_headers(); self.wfile.write(b'healthy')
+            except OSError:
+                pass
+            return
+        if self.path=='/chain1':
+            self.send_response(302); self.send_header('Location', '/chain2'); self.end_headers(); return
+        if self.path=='/chain2':
+            self.send_response(302); self.send_header('Location', '/final'); self.end_headers(); return
         try:
             self.send_response(200); self.end_headers()
             self.wfile.write(b'healthy')
@@ -69,12 +84,27 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(results[1]['reason_code'],'timeout')
             self.assertEqual(read_snapshot(cfg)['checks'][2]['last_result']['status'],'ok')
 
-    def test_redirect_not_followed(self):
+    def test_redirect_default_is_unexpected(self):
         from watch_dog.runner import run_once
         with server() as url:
             cfg,_=self.config(f'\n[[checks]]\nid="x"\nkind="http"\nurl="{url}/redirect"\n')
             r=run_once(cfg)[0]
-            self.assertEqual(r['reason_code'],'http_status')
+            self.assertEqual(r['status'],'fail')
+            self.assertEqual(r['reason_code'],'unexpected_redirect')
+
+    def test_allowed_redirects_follows_then_caps(self):
+        from watch_dog.runner import run_once
+        with server() as url:
+            ok_cfg,_=self.config(
+                f'\n[[checks]]\nid="ok"\nkind="http"\nurl="{url}/hop1"\nallowed_redirects=1\nexpected="healthy"\n',
+            )
+            ok=run_once(ok_cfg)[0]
+            self.assertEqual((ok['status'], ok['reason_code']), ('ok', 'reachable'))
+            over_cfg,_=self.config(
+                f'\n[[checks]]\nid="over"\nkind="http"\nurl="{url}/chain1"\nallowed_redirects=1\n',
+            )
+            over=run_once(over_cfg)[0]
+            self.assertEqual((over['status'], over['reason_code']), ('fail', 'too_many_redirects'))
 
     def test_command_timeout_invalid_json_and_output_limit(self):
         from watch_dog.runner import run_once

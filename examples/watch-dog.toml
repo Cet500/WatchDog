@@ -1,8 +1,8 @@
 # Independent core; a project owns its actual connections and thresholds.
 project_id = "example"
 journal_path = "../data/watch-dog.sqlite3"
-interval_seconds = 300
-gap_seconds = 600
+interval_seconds = 60
+gap_seconds = 120
 timeout_seconds = 5
 
 [[checks]]
@@ -11,15 +11,46 @@ kind = "disk"
 path = ".."
 min_free_pct = 10
 min_free_bytes = 1073741824
+interval_seconds = 300
 
-# Enable and configure this in the owning project.
-enabled = true
 [[checks]]
 id = "website"
 kind = "http"
 enabled = true
 url = "http://127.0.0.1:8000"
 warn_after_ms = 2000
+interval_seconds = 30
+
+[[checks]]
+id = "ping-ya"
+kind = "ping"
+enabled = false
+host = "ya.ru"
+interval_seconds = 30
+
+[[checks]]
+id = "ping-google"
+kind = "ping"
+enabled = false
+host = "google.com"
+interval_seconds = 60
+
+[[checks]]
+id = "http-ya"
+kind = "http"
+enabled = false
+url = "https://ya.ru/"
+interval_seconds = 300
+allowed_redirects = 2
+warn_after_ms = 2000
+
+[[checks]]
+id = "http-google"
+kind = "http"
+enabled = false
+url = "https://www.google.com/"
+interval_seconds = 300
+warn_after_ms = 3000
 
 [[checks]]
 id = "mysql"
