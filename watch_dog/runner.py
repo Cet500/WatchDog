@@ -150,7 +150,9 @@ def check_due(spec, slot):
 def _reap(inflight, journal, done):
     wrote = False
     for cid, (spec, thread, box) in list(inflight.items()):
-        if thread.is_alive():
+        # A worker sets done in finally while the thread may still look alive.
+        # Treat a finished box as complete so a seat is freed before the next wait.
+        if not box.get('finished'):
             continue
         thread.join()
         del inflight[cid]
@@ -159,8 +161,10 @@ def _reap(inflight, journal, done):
             continue
         journal.record(spec, result, box.get('at') or utc_now(), box.get('duration'))
         wrote = True
-    if done is not None and not any(not item[1].is_alive() for item in inflight.values()):
+    if done is not None:
         done.clear()
+        if any(item[2].get('finished') for item in inflight.values()):
+            done.set()
     return wrote
 
 
@@ -204,6 +208,7 @@ def _spawn(spec, inflight, stop, execute, done, clock, on_start, journal=None, i
             box['duration'] = None
             box['at'] = utc_now()
         finally:
+            box['finished'] = True
             if done is not None:
                 done.set()
 
@@ -214,62 +219,88 @@ def _spawn(spec, inflight, stop, execute, done, clock, on_start, journal=None, i
     inflight[spec.id] = (spec, thread, box)
 
 
-def _start_slot(config, slot, inflight, stop, journal, execute, done, clock, on_start, inline=False, cursor=0, owed=None):
-    """Start due checks, preferring ones skipped earlier, then rotate from `cursor`.
+def _enqueue_wait(queue, queued, index):
+    """Keep at most one pending attempt per check."""
+    if index in queued:
+        return
+    queue.append(index)
+    queued.add(index)
+
+
+def _rotate_ready(ready, cursor, count):
+    if not ready or count == 0:
+        return ready
+    start_at = 0
+    for offset, (index, _spec) in enumerate(ready):
+        if index >= cursor % count:
+            start_at = offset
+            break
+    return ready[start_at:] + ready[:start_at]
+
+
+def _dispatch_waiting(config, queue, queued, inflight, stop, execute, done, clock, on_start, journal):
+    """Start queued checks as soon as a seat is free, without waiting for a tick."""
+    started = []
+    while queue and not stop.is_set() and len(inflight) < MAX_INFLIGHT:
+        index = queue.pop(0)
+        queued.discard(index)
+        spec = config.checks[index]
+        if not spec.enabled or spec.id in inflight:
+            continue
+        _spawn(spec, inflight, stop, execute, done, clock, on_start, journal, False)
+        started.append(index)
+    return started
+
+
+def _advance_cursor(cursor, started, count):
+    if not started or count == 0:
+        return cursor
+    return (started[-1] + 1) % count
+
+
+def _start_slot(config, slot, inflight, stop, journal, execute, done, clock, on_start, inline=False, cursor=0, queue=None, queued=None):
+    """Start waiters, then due checks rotated from `cursor`.
 
     File order is not a priority. When more checks are due than free seats, the
-    ones that did not fit are skipped for this slot and are not queued. They stay
-    owed until they next start, so frequent checks between a rare check's own
-    slots do not cancel that priority. The cursor only orders checks that are
-    not already owed.
+    rest wait in a fair queue with one entry per check. A later due slot does
+    not add a second wait and does not replay missed slots. Waiters keep their
+    place across frequent ticks and start when capacity returns, including
+    between ticks. The next deadline stays on the original slot grid.
     """
-    if owed is None:
-        owed = []
+    if queue is None:
+        queue = []
+    if queued is None:
+        queued = set()
     count = len(config.checks)
     for spec in config.checks:
         if stop.is_set() or not check_due(spec, slot) or spec.enabled:
             continue
         if spec.id not in inflight:
             journal.record(spec, ProbeResult('disabled', 'config_disabled', ''), utc_now(), None)
+    started = []
+    if not inline:
+        started.extend(_dispatch_waiting(
+            config, queue, queued, inflight, stop, execute, done, clock, on_start, journal,
+        ))
     ready = []
     for index, spec in enumerate(config.checks):
-        if stop.is_set() or not check_due(spec, slot) or not spec.enabled or spec.id in inflight:
+        if stop.is_set() or not check_due(spec, slot) or not spec.enabled:
+            continue
+        if spec.id in inflight or index in queued:
             continue
         ready.append((index, spec))
-    if not ready or count == 0:
-        return cursor, owed
-    ready_map = {index: spec for index, spec in ready}
-    preferred = [(index, ready_map[index]) for index in owed if index in ready_map]
-    preferred_set = {index for index, _spec in preferred}
-    rest = [(index, spec) for index, spec in ready if index not in preferred_set]
-    if rest:
-        start_at = 0
-        for offset, (index, _spec) in enumerate(rest):
-            if index >= cursor % count:
-                start_at = offset
-                break
-        rest = rest[start_at:] + rest[:start_at]
-    ordered = preferred + rest
-    started = []
-    for index, spec in ordered:
-        if stop.is_set() or len(inflight) >= MAX_INFLIGHT:
-            # No free worker: this attempt is not queued and not retried.
+    for index, spec in _rotate_ready(ready, cursor, count):
+        if stop.is_set():
             break
-        _spawn(spec, inflight, stop, execute, done, clock, on_start, journal, inline)
-        started.append(index)
-        if not inline and len(inflight) >= MAX_INFLIGHT:
-            break
-    started_set = set(started)
-    next_owed = [index for index in owed if index not in started_set]
-    for index, _spec in ordered:
-        if index not in started_set and index not in next_owed:
-            next_owed.append(index)
-    if not started:
-        return cursor, next_owed
-    return (started[-1] + 1) % count, next_owed
+        if inline or len(inflight) < MAX_INFLIGHT:
+            _spawn(spec, inflight, stop, execute, done, clock, on_start, journal, inline)
+            started.append(index)
+            continue
+        _enqueue_wait(queue, queued, index)
+    return _advance_cursor(cursor, started, count)
 
 
-def _wait_until(clock, due_at, stop, inflight, journal, done):
+def _wait_until(clock, due_at, stop, inflight, journal, done, config, queue, queued, execute, on_start, cursor_box):
     while not stop.is_set():
         now = clock.monotonic()
         if now >= due_at:
@@ -280,6 +311,11 @@ def _wait_until(clock, due_at, stop, inflight, journal, done):
             return True
         if kind == 'done' or clock.monotonic() < due_at:
             _reap(inflight, journal, done)
+            if not stop.is_set():
+                started = _dispatch_waiting(
+                    config, queue, queued, inflight, stop, execute, done, clock, on_start, journal,
+                )
+                cursor_box[0] = _advance_cursor(cursor_box[0], started, len(config.checks))
             continue
         return False
     return True
@@ -295,13 +331,17 @@ def _shutdown_slots(inflight, journal, stop, done):
 def _run_slots(config, journal, stop, log, clock, execute, on_start=None, inline=False):
     origin = clock.monotonic()
     slot = 0
-    cursor = 0
-    owed = []
+    cursor_box = [0]
+    queue = []
+    queued = set()
     inflight = {}
     done = threading.Event()
     while not stop.is_set():
         due_at = origin + slot * SLOT_SECONDS
-        if _wait_until(clock, due_at, stop, inflight, journal, done):
+        if _wait_until(
+            clock, due_at, stop, inflight, journal, done, config, queue, queued,
+            execute, on_start, cursor_box,
+        ):
             break
         if stop.is_set():
             break
@@ -310,10 +350,13 @@ def _run_slots(config, journal, stop, log, clock, execute, on_start=None, inline
         if actual > slot:
             slot = actual
         _reap(inflight, journal, done)
-        cursor, owed = _start_slot(
-            config, slot, inflight, stop, journal, execute, done, clock, on_start, inline, cursor, owed,
+        cursor_box[0] = _start_slot(
+            config, slot, inflight, stop, journal, execute, done, clock, on_start, inline,
+            cursor_box[0], queue, queued,
         )
         slot += 1
+    queue.clear()
+    queued.clear()
     _shutdown_slots(inflight, journal, stop, done)
 
 

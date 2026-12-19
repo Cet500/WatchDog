@@ -67,26 +67,58 @@ class ScriptClock:
         self._waiting = threading.Event()
         self._release = threading.Event()
         self._consumed = threading.Event()
+        self._cond = threading.Condition()
+        self._epoch = 0
+        self._in_wait = False
 
     def monotonic(self):
         return self.now
 
+    @property
+    def epoch(self):
+        with self._cond:
+            return self._epoch
+
     def wait(self, seconds, stop, done=None):
         if stop.is_set():
             return 'stop'
-        self._waiting.set()
-        while not self._release.wait(0.02):
+        if done is not None and done.is_set():
+            with self._cond:
+                self._epoch += 1
+                self._cond.notify_all()
+            return 'done'
+        with self._cond:
+            self._epoch += 1
+            self._in_wait = True
+            self._waiting.set()
+            self._cond.notify_all()
+        try:
+            while not self._release.wait(0.02):
+                if stop.is_set():
+                    return 'stop'
+                if done is not None and done.is_set():
+                    return 'done'
+            self._release.clear()
+            self._consumed.set()
             if stop.is_set():
-                self._waiting.clear()
                 return 'stop'
-        self._release.clear()
-        self._waiting.clear()
-        self._consumed.set()
-        return 'stop' if stop.is_set() else 'due'
+            if done is not None and done.is_set():
+                return 'done'
+            return 'due'
+        finally:
+            with self._cond:
+                self._in_wait = False
+                self._waiting.clear()
+                self._cond.notify_all()
 
     def wait_until_blocked(self):
         if not self._waiting.wait(3):
             raise AssertionError('scheduler is not waiting')
+
+    def wait_until_idle_after(self, epoch):
+        with self._cond:
+            if not self._cond.wait_for(lambda: self._epoch > epoch and self._in_wait, timeout=3):
+                raise AssertionError('scheduler did not service completions')
 
     def advance_to(self, when):
         self.wait_until_blocked()
@@ -256,6 +288,39 @@ class DaemonScheduleTests(unittest.TestCase):
             if item.is_alive() and item.ident not in self._prior_threads and item.name.startswith('watch-dog-')
         ]
 
+    def _launch(self, cfg, stop, clock, execute, started, release=None, on_start=None):
+        def started_at(spec, when):
+            started.append((when, spec.id))
+            if on_start is not None:
+                on_start(spec, when)
+
+        thread = threading.Thread(
+            target=run_daemon, args=(cfg, stop),
+            kwargs={
+                'clock': clock,
+                'execute': execute,
+                'on_start': started_at,
+            },
+        )
+
+        def cleanup():
+            stop.set()
+            if release is not None:
+                if isinstance(release, (list, tuple, set)):
+                    for item in release:
+                        item.set()
+                elif isinstance(release, dict):
+                    for item in release.values():
+                        item.set()
+                else:
+                    release.set()
+            clock._release.set()
+            thread.join(3)
+
+        self.addCleanup(cleanup)
+        thread.start()
+        return thread
+
     def config(self, checks):
         path = self.root / 'watch.toml'
         path.write_text(
@@ -340,13 +405,7 @@ class DaemonScheduleTests(unittest.TestCase):
         def execute(spec, _stop):
             return ProbeResult('ok', 'up', ''), 1
 
-        thread = threading.Thread(
-            target=run_daemon, args=(cfg, stop),
-            kwargs={'clock': clock, 'execute': execute, 'on_start': lambda spec, when: started.append((when, spec.id))},
-        )
-        thread.start()
-        self.addCleanup(lambda: stop.set())
-        self.addCleanup(lambda: clock._release.set())
+        thread = self._launch(cfg, stop, clock, execute, started)
         clock.wait_until_blocked()
         self.assertEqual(sorted(ident for _when, ident in started), ['10', '5'])
         clock.advance_to(17)
@@ -376,12 +435,7 @@ class DaemonScheduleTests(unittest.TestCase):
                 return ProbeResult('unknown', 'interrupted', ''), None
             return ProbeResult('ok', 'reachable', ''), 1
 
-        thread = threading.Thread(
-            target=run_daemon, args=(cfg, stop),
-            kwargs={'clock': clock, 'execute': execute, 'on_start': lambda spec, when: started.append((when, spec.id))},
-        )
-        thread.start()
-        self.addCleanup(lambda: (release.set(), stop.set(), clock._release.set()))
+        thread = self._launch(cfg, stop, clock, execute, started, release)
         clock.advance_to(5)
         clock.advance_to(10)
         clock.wait_until_blocked()
@@ -393,7 +447,7 @@ class DaemonScheduleTests(unittest.TestCase):
         thread.join(3)
         self.assertFalse(thread.is_alive())
 
-    def test_full_capacity_skips_a_slot_and_shutdown_drops_an_interrupted_attempt(self):
+    def test_full_capacity_queues_until_a_seat_frees_and_shutdown_drops_waiters(self):
         blocks = '\n'.join(
             f'[[checks]]\nid="b{index}"\nkind="disk"\npath="."\ninterval_seconds=3600\n' for index in range(4)
         )
@@ -410,39 +464,83 @@ class DaemonScheduleTests(unittest.TestCase):
                 return ProbeResult('unknown', 'interrupted', ''), None
             return ProbeResult('ok', 'up', ''), 1
 
-        thread = threading.Thread(
-            target=run_daemon, args=(cfg, stop),
-            kwargs={'clock': clock, 'execute': execute, 'on_start': lambda spec, when: started.append((when, spec.id))},
-        )
-        thread.start()
-        self.addCleanup(lambda: (release.set(), stop.set(), clock._release.set()))
+        thread = self._launch(cfg, stop, clock, execute, started, release)
         clock.advance_to(5)
         clock.advance_to(10)
         clock.wait_until_blocked()
         self.assertNotIn('later', [ident for _when, ident in started])
+        self.assertEqual(len(started), 4)
+        epoch = clock.epoch
         release.set()
         self._let_workers_finish()
+        clock.wait_until_idle_after(epoch)
+        self.assertEqual([when for when, ident in started if ident == 'later'], [10])
+        self.assertEqual(len([ident for _when, ident in started if ident == 'b0']), 1)
         clock.advance_to(15)
         clock.wait_until_blocked()
-        self.assertEqual([when for when, ident in started if ident == 'later'], [15])
-        self.assertEqual(len([ident for _when, ident in started if ident == 'b0']), 1)
+        self._drain(clock)
+        self.assertEqual([when for when, ident in started if ident == 'later'], [10, 15])
         stop.set()
         clock._release.set()
         thread.join(3)
         self.assertFalse(self._our_workers())
 
+    def test_stop_drops_queued_checks_without_starting_them(self):
+        blocks = '\n'.join(
+            f'[[checks]]\nid="b{index}"\nkind="disk"\npath="."\ninterval_seconds=3600\n' for index in range(4)
+        )
+        cfg = self.config(
+            blocks
+            + '[[checks]]\nid="minute"\nkind="disk"\npath="."\ninterval_seconds=60\n'
+            + '[[checks]]\nid="hour"\nkind="disk"\npath="."\ninterval_seconds=3600\n'
+        )
+        clock = ScriptClock()
+        started = []
+        release = threading.Event()
+        stop = threading.Event()
+
+        def execute(spec, stop_flag):
+            if spec.id.startswith('b'):
+                release.wait(3)
+            if stop_flag.is_set():
+                return ProbeResult('unknown', 'interrupted', ''), None
+            return ProbeResult('ok', 'up', ''), 1
+
+        thread = self._launch(cfg, stop, clock, execute, started, release)
+        clock.wait_until_blocked()
+        self.assertEqual(sorted(ident for _when, ident in started), ['b0', 'b1', 'b2', 'b3'])
+        stop.set()
+        release.set()
+        clock._release.set()
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn('minute', [ident for _when, ident in started])
+        self.assertNotIn('hour', [ident for _when, ident in started])
+        self.assertFalse(self._our_workers())
+
     def _let_workers_finish(self):
         deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            if not self._our_workers():
+        while True:
+            workers = self._our_workers()
+            if not workers:
                 return
-            time.sleep(0.01)
-        self.fail('workers still running: ' + ', '.join(item.name for item in self._our_workers()))
+            if time.monotonic() >= deadline:
+                self.fail('workers still running: ' + ', '.join(item.name for item in workers))
+            for item in workers:
+                item.join(timeout=max(0.0, deadline - time.monotonic()))
+
+    def _drain(self, clock):
+        epoch = clock.epoch
+        seen_workers = bool(self._our_workers())
+        self._let_workers_finish()
+        if seen_workers:
+            clock.wait_until_idle_after(epoch)
+        else:
+            clock.wait_until_blocked()
 
     def test_rotation_does_not_starve_the_fifth_check(self):
-        # Seats are filled from a cursor, then the cursor moves to the next check.
-        # With five due checks and four seats, the skipped check is first on the
-        # next slot. By t=5 every id has started once. Nothing skipped is queued.
+        # Four seats start first. The fifth waits and starts as soon as a seat
+        # frees, still on the same tick. Later ticks keep the 5s grid.
         checks = '\n'.join(
             f'[[checks]]\nid="ping-{index}"\nkind="ping"\nhost="127.0.0.1"\ninterval_seconds=5\n'
             for index in range(1, 6)
@@ -451,27 +549,23 @@ class DaemonScheduleTests(unittest.TestCase):
         clock = ScriptClock()
         started = []
         stop = threading.Event()
-        thread = threading.Thread(
-            target=run_daemon, args=(cfg, stop),
-            kwargs={
-                'clock': clock,
-                'execute': lambda spec, _stop: (ProbeResult('ok', 'reachable', ''), 1),
-                'on_start': lambda spec, when: started.append((when, spec.id)),
-            },
+        thread = self._launch(
+            cfg, stop, clock,
+            lambda spec, _stop: (ProbeResult('ok', 'reachable', ''), 1),
+            started,
         )
-        thread.start()
-        self.addCleanup(lambda: (stop.set(), clock._release.set()))
         clock.wait_until_blocked()
-        self._let_workers_finish()
+        self._drain(clock)
         clock.advance_to(5)
         clock.wait_until_blocked()
-        self._let_workers_finish()
+        self._drain(clock)
         clock.advance_to(10)
         clock.wait_until_blocked()
+        self._drain(clock)
         self.assertEqual(started, [
-            (0.0, 'ping-1'), (0.0, 'ping-2'), (0.0, 'ping-3'), (0.0, 'ping-4'),
-            (5.0, 'ping-5'), (5.0, 'ping-1'), (5.0, 'ping-2'), (5.0, 'ping-3'),
-            (10.0, 'ping-4'), (10.0, 'ping-5'), (10.0, 'ping-1'), (10.0, 'ping-2'),
+            (0.0, 'ping-1'), (0.0, 'ping-2'), (0.0, 'ping-3'), (0.0, 'ping-4'), (0.0, 'ping-5'),
+            (5.0, 'ping-1'), (5.0, 'ping-2'), (5.0, 'ping-3'), (5.0, 'ping-4'), (5.0, 'ping-5'),
+            (10.0, 'ping-1'), (10.0, 'ping-2'), (10.0, 'ping-3'), (10.0, 'ping-4'), (10.0, 'ping-5'),
         ])
         self.assertEqual(len({ident for _when, ident in started}), 5)
         stop.set()
@@ -479,11 +573,9 @@ class DaemonScheduleTests(unittest.TestCase):
         thread.join(3)
         self.assertFalse(thread.is_alive())
 
-    def test_a_rare_check_runs_on_its_next_own_slot(self):
-        # Four frequent checks fill slot 0, so `rare` (period 30, last in the file)
-        # misses t=0. Intermediate slots run only the frequent checks. `rare` is
-        # still first in line, so it runs at t=30, its next own slot, and not later.
-        # f4 loses t=30 and is not queued; it runs at its next slot, t=35.
+    def test_a_rare_check_runs_when_a_seat_frees(self):
+        # Four frequent checks fill slot 0, so `rare` waits. It starts as soon as
+        # a seat frees, not at its next own slot. Later starts stay on the grid.
         checks = '\n'.join(
             f'[[checks]]\nid="f{index}"\nkind="disk"\npath="."\ninterval_seconds=5\n' for index in range(1, 5)
         )
@@ -492,37 +584,30 @@ class DaemonScheduleTests(unittest.TestCase):
         clock = ScriptClock()
         started = []
         stop = threading.Event()
-        thread = threading.Thread(
-            target=run_daemon, args=(cfg, stop),
-            kwargs={
-                'clock': clock,
-                'execute': lambda spec, _stop: (ProbeResult('ok', 'up', ''), 1),
-                'on_start': lambda spec, when: started.append((when, spec.id)),
-            },
+        thread = self._launch(
+            cfg, stop, clock,
+            lambda spec, _stop: (ProbeResult('ok', 'up', ''), 1),
+            started,
         )
-        thread.start()
-        self.addCleanup(lambda: (stop.set(), clock._release.set()))
         clock.wait_until_blocked()
+        self._drain(clock)
         for moment in (5, 10, 15, 20, 25, 30, 35):
-            self._let_workers_finish()
             clock.advance_to(moment)
             clock.wait_until_blocked()
-        frequent = [(float(moment), f'f{index}') for moment in (0, 5, 10, 15, 20, 25) for index in range(1, 5)]
-        self.assertEqual(started, frequent + [
-            (30.0, 'rare'), (30.0, 'f1'), (30.0, 'f2'), (30.0, 'f3'),
-            (35.0, 'f4'), (35.0, 'f1'), (35.0, 'f2'), (35.0, 'f3'),
-        ])
-        self.assertEqual([when for when, ident in started if ident == 'rare'], [30.0])
+            self._drain(clock)
+        self.assertEqual([when for when, ident in started if ident == 'rare'], [0.0, 30.0])
+        self.assertEqual(
+            [ident for when, ident in started if when == 0.0],
+            ['f1', 'f2', 'f3', 'f4', 'rare'],
+        )
         stop.set()
         clock._release.set()
         thread.join(3)
         self.assertFalse(thread.is_alive())
 
-    def test_a_skipped_rare_check_keeps_priority_across_frequent_slots(self):
-        # Six checks: four frequent, rare (300s), then one more frequent. rare is
-        # owed after slot 0. Frequent-only slots must not cancel that debt, so
-        # rare runs on its next own slot (t=300), not later. Bound with free seats:
-        # at most one own-slot wait after a skip.
+    def test_a_queued_rare_check_keeps_priority_across_frequent_slots(self):
+        # Four frequent checks occupy every seat. rare and fast-e wait once each
+        # and start when seats free, without waiting for t=300.
         order = (
             ('fast-a', 5), ('fast-b', 5), ('fast-c', 5), ('fast-d', 5),
             ('rare', 300), ('fast-e', 5),
@@ -535,40 +620,213 @@ class DaemonScheduleTests(unittest.TestCase):
         clock = ScriptClock()
         started = []
         stop = threading.Event()
-        thread = threading.Thread(
-            target=run_daemon, args=(cfg, stop),
-            kwargs={
-                'clock': clock,
-                'execute': lambda spec, _stop: (ProbeResult('ok', 'up', ''), 1),
-                'on_start': lambda spec, when: started.append((when, spec.id)),
-            },
+        thread = self._launch(
+            cfg, stop, clock,
+            lambda spec, _stop: (ProbeResult('ok', 'up', ''), 1),
+            started,
         )
-        thread.start()
-        self.addCleanup(lambda: (stop.set(), clock._release.set()))
         clock.wait_until_blocked()
-        for moment in range(5, 1801, 5):
-            self._let_workers_finish()
+        self._drain(clock)
+        self.assertEqual(
+            [ident for when, ident in started if when == 0.0],
+            ['fast-a', 'fast-b', 'fast-c', 'fast-d', 'rare', 'fast-e'],
+        )
+        for moment in range(5, 305, 5):
             clock.advance_to(moment)
             clock.wait_until_blocked()
-        self._let_workers_finish()
-        shared = (0.0, 300.0, 600.0, 900.0, 1200.0, 1500.0, 1800.0)
-        by_slot = {
-            moment: [ident for when, ident in started if when == moment]
-            for moment in shared
-        }
-        self.assertEqual(by_slot[0.0], ['fast-a', 'fast-b', 'fast-c', 'fast-d'])
-        self.assertEqual(by_slot[300.0][0], 'rare')
-        self.assertIn('rare', by_slot[300.0])
+            self._drain(clock)
         rare_starts = [when for when, ident in started if ident == 'rare']
-        self.assertEqual(rare_starts[0], 300.0)
-        self.assertTrue(all(when % 300.0 == 0.0 for when in rare_starts))
-        self.assertGreaterEqual(len(rare_starts), 1)
+        self.assertEqual(rare_starts, [0.0, 300.0])
         ids = {ident for _when, ident in started}
         self.assertEqual(ids, {ident for ident, _period in order})
         stop.set()
         clock._release.set()
         thread.join(3)
         self.assertFalse(thread.is_alive())
+
+    def test_shared_boundary_runs_five_second_minute_and_hour_checks(self):
+        # 17 checks share t=0. Instant probes free seats immediately, so every
+        # check starts on that boundary. Later starts stay on each own grid.
+        order = (
+            [(f'fast-{index}', 5) for index in range(1, 13)]
+            + [(f'minute-{index}', 60) for index in range(1, 5)]
+            + [('hour', 3600)]
+        )
+        self.assertEqual(len(order), 17)
+        checks = '\n'.join(
+            f'[[checks]]\nid="{ident}"\nkind="disk"\npath="."\ninterval_seconds={period}\n'
+            for ident, period in order
+        )
+        cfg = self.config(checks)
+        clock = ScriptClock()
+        started = []
+        live = {'now': 0, 'max': 0}
+        lock = threading.Lock()
+        stop = threading.Event()
+
+        def execute(spec, _stop):
+            with lock:
+                live['now'] += 1
+                live['max'] = max(live['max'], live['now'])
+            try:
+                return ProbeResult('ok', 'up', ''), 1
+            finally:
+                with lock:
+                    live['now'] -= 1
+
+        thread = self._launch(cfg, stop, clock, execute, started)
+        clock.wait_until_blocked()
+        self._drain(clock)
+        self.assertEqual(sorted(ident for when, ident in started if when == 0.0), sorted(ident for ident, _period in order))
+        self.assertEqual(len(started), 17)
+        self.assertLessEqual(live['max'], 4)
+        for moment in range(5, 61, 5):
+            clock.advance_to(moment)
+            clock.wait_until_blocked()
+            self._drain(clock)
+            self.assertLessEqual(live['max'], 4)
+        for ident, period in order:
+            times = [when for when, ident_started in started if ident_started == ident]
+            self.assertEqual(times, [float(moment) for moment in range(0, 61, period) if moment <= 60], ident)
+            self.assertEqual(len(times), len(set(times)))
+        stop.set()
+        clock._release.set()
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+
+    def test_overload_keeps_one_wait_and_starts_when_seats_free(self):
+        # Four held checks fill the limit. Minute and hour checks wait through
+        # later ticks, stay unique, and start at the current time once seats free.
+        order = (
+            ('hold-a', 5), ('hold-b', 5), ('hold-c', 5), ('hold-d', 5),
+            ('fast', 5), ('minute', 60), ('hour', 3600),
+        )
+        checks = '\n'.join(
+            f'[[checks]]\nid="{ident}"\nkind="disk"\npath="."\ninterval_seconds={period}\n'
+            for ident, period in order
+        )
+        cfg = self.config(checks)
+        clock = ScriptClock()
+        started = []
+        release = threading.Event()
+        stop = threading.Event()
+        live = {'now': 0, 'max': 0}
+        lock = threading.Lock()
+
+        def execute(spec, stop_flag):
+            with lock:
+                live['now'] += 1
+                live['max'] = max(live['max'], live['now'])
+            try:
+                if spec.id.startswith('hold-'):
+                    release.wait(3)
+                if stop_flag.is_set():
+                    return ProbeResult('unknown', 'interrupted', ''), None
+                return ProbeResult('ok', 'up', ''), 1
+            finally:
+                with lock:
+                    live['now'] -= 1
+
+        thread = self._launch(cfg, stop, clock, execute, started, release)
+        clock.wait_until_blocked()
+        self.assertEqual([ident for _when, ident in started], ['hold-a', 'hold-b', 'hold-c', 'hold-d'])
+        for moment in (5, 10, 15):
+            clock.advance_to(moment)
+            clock.wait_until_blocked()
+        self.assertEqual([ident for _when, ident in started], ['hold-a', 'hold-b', 'hold-c', 'hold-d'])
+        self.assertLessEqual(live['max'], 4)
+        epoch = clock.epoch
+        release.set()
+        self._let_workers_finish()
+        clock.wait_until_idle_after(epoch)
+        self.assertEqual(
+            [(when, ident) for when, ident in started if ident in ('fast', 'minute', 'hour')],
+            [(15.0, 'fast'), (15.0, 'minute'), (15.0, 'hour')],
+        )
+        self.assertEqual(len([ident for _when, ident in started if ident == 'fast']), 1)
+        self.assertEqual(len([ident for _when, ident in started if ident == 'minute']), 1)
+        self.assertEqual(len([ident for _when, ident in started if ident == 'hour']), 1)
+        self.assertLessEqual(live['max'], 4)
+        clock.advance_to(20)
+        clock.wait_until_blocked()
+        self._drain(clock)
+        self.assertEqual([when for when, ident in started if ident == 'fast'], [15.0, 20.0])
+        self.assertEqual([when for when, ident in started if ident == 'minute'], [15.0])
+        self.assertEqual([when for when, ident in started if ident == 'hour'], [15.0])
+        stop.set()
+        clock._release.set()
+        thread.join(3)
+        self.assertFalse(self._our_workers())
+
+    def test_freeing_one_seat_starts_one_waiter(self):
+        holds = {
+            ident: threading.Event()
+            for ident in ('hold-a', 'hold-b', 'hold-c', 'hold-d', 'minute', 'hour', 'fast')
+        }
+        checks = '\n'.join(
+            f'[[checks]]\nid="{ident}"\nkind="disk"\npath="."\ninterval_seconds=3600\n'
+            for ident in holds
+        )
+        cfg = self.config(checks)
+        clock = ScriptClock()
+        started = []
+        stop = threading.Event()
+        live = {'now': 0, 'max': 0}
+        lock = threading.Lock()
+
+        def execute(spec, stop_flag):
+            with lock:
+                live['now'] += 1
+                live['max'] = max(live['max'], live['now'])
+            try:
+                gate = holds.get(spec.id)
+                if gate is not None:
+                    gate.wait(3)
+                if stop_flag.is_set():
+                    return ProbeResult('unknown', 'interrupted', ''), None
+                return ProbeResult('ok', 'up', ''), 1
+            finally:
+                with lock:
+                    live['now'] -= 1
+
+        began = {ident: threading.Event() for ident in holds}
+
+        def mark_start(spec, _when):
+            began[spec.id].set()
+
+        thread = self._launch(cfg, stop, clock, execute, started, holds, mark_start)
+        clock.wait_until_blocked()
+        self.assertEqual([ident for _when, ident in started], ['hold-a', 'hold-b', 'hold-c', 'hold-d'])
+        holds['hold-a'].set()
+        self.assertTrue(began['minute'].wait(3))
+        clock.wait_until_blocked()
+        self.assertEqual([ident for _when, ident in started], ['hold-a', 'hold-b', 'hold-c', 'hold-d', 'minute'])
+        self.assertEqual(live['now'], 4)
+        self.assertLessEqual(live['max'], 4)
+        holds['hold-b'].set()
+        self.assertTrue(began['hour'].wait(3))
+        clock.wait_until_blocked()
+        self.assertEqual(
+            [ident for _when, ident in started],
+            ['hold-a', 'hold-b', 'hold-c', 'hold-d', 'minute', 'hour'],
+        )
+        self.assertEqual(live['now'], 4)
+        holds['hold-c'].set()
+        self.assertTrue(began['fast'].wait(3))
+        clock.wait_until_blocked()
+        self.assertEqual(
+            [ident for _when, ident in started],
+            ['hold-a', 'hold-b', 'hold-c', 'hold-d', 'minute', 'hour', 'fast'],
+        )
+        self.assertEqual(live['now'], 4)
+        self.assertLessEqual(live['max'], 4)
+        for gate in holds.values():
+            gate.set()
+        self._drain(clock)
+        stop.set()
+        clock._release.set()
+        thread.join(3)
+        self.assertFalse(self._our_workers())
 
 
 if __name__ == '__main__':
