@@ -870,6 +870,220 @@ enabled = false
             *parse_pressure('memory', both),
             *parse_pressure('io', both))
 
+    def test_combined_polls_match_separate_commits_and_roll_back_together(self):
+        from watch_dog.metrics.reader import read_latest
+
+        text = '''
+[storage]
+path = "{name}"
+retention_seconds = 100000
+[[storage.stages]]
+start_age_seconds = 0
+bucket_seconds = 10
+[[storage.stages]]
+start_age_seconds = 100
+bucket_seconds = 20
+[cpu]
+interval_seconds = 10
+[memory]
+interval_seconds = 10
+[swap]
+enabled = false
+[volumes]
+enabled = false
+'''
+        separate = self.open(text.format(name='separate.sqlite3'))
+        combined = self.open(text.format(name='combined.sqlite3'))
+        cpu = (Observation('cpu.utilization', 11, None),)
+        memory = (
+            Observation('memory.available', 4, None),
+            Observation('memory.used', 6, None),
+        )
+        separate.commit_poll('cpu', 1000, 10, 1000, cpu)
+        separate.commit_poll('memory', 1000, 10, 1000, memory)
+        combined.commit_polls((
+            ('cpu', 1000, 10, 1000, cpu, {}),
+            ('memory', 1000, 10, 1000, memory, {}),
+        ))
+        self.assertEqual(combined.windows(), separate.windows())
+        self.assertEqual(
+            [(row['metric'], row['target_id'], row['value'], row['observed_at'])
+             for row in read_latest(combined.config.storage.path)],
+            [(row['metric'], row['target_id'], row['value'], row['observed_at'])
+             for row in read_latest(separate.config.storage.path)])
+        before = combined.windows()
+        with self.assertRaises(MetricsStorageError):
+            combined.commit_polls((
+                ('cpu', 1010, 10, 1010, (Observation('cpu.utilization', 12, None),), {}),
+                ('memory', 1011, 10, 1011, memory, {}),
+            ))
+        self.assertEqual(combined.windows(), before)
+        self.assertEqual(combined.cursor('cpu'), 1000)
+        latest = {row['metric']: row for row in read_latest(combined.config.storage.path)}
+        self.assertEqual(latest['cpu.utilization']['value'], 11)
+        combined.commit_poll('cpu', 1010, 10, 1020, (Observation('cpu.utilization', 11, None),))
+        latest = {row['metric']: row for row in read_latest(combined.config.storage.path)}
+        self.assertEqual(latest['cpu.utilization']['observed_at'], '1970-01-01T00:17:00Z')
+        self.assertEqual(latest['cpu.utilization']['value'], 11)
+
+    def test_batched_rollup_matches_history_and_writes_fewer_wal_bytes(self):
+        text = '''
+[storage]
+path = "{name}"
+retention_seconds = 100000
+[[storage.stages]]
+start_age_seconds = 0
+bucket_seconds = 10
+[[storage.stages]]
+start_age_seconds = 100
+bucket_seconds = 20
+[cpu]
+interval_seconds = 10
+[memory]
+interval_seconds = 10
+[swap]
+enabled = false
+[volumes]
+enabled = false
+'''
+        batched = self.open(text.format(name='batched.sqlite3'))
+        staged = self.open(text.format(name='staged.sqlite3'))
+        rows = []
+        for start in range(0, 400, 10):
+            rows.append(('cpu.utilization', 'host', start, 10, start, start + 1, start, 1))
+            rows.append(('memory.used', 'host', start, 10, 2, 2, 2, 1))
+        batched.insert_windows(rows)
+        staged.insert_windows(rows)
+        self._checkpoint(batched)
+        self._checkpoint(staged)
+        published = batched.rollup(520)
+        self.assertGreater(published, 0)
+        self._stage_rollup(staged, 520)
+        self.assertEqual(batched.windows(), staged.windows())
+        history = read_history(batched.config.storage.path, 'cpu.utilization', 'host')
+        self.assertTrue(any(row['bucket_seconds'] == 20 and row['max'] == 11 for row in history))
+        self.assertEqual(
+            [(row['bucket_start'], row['bucket_seconds'], row['min'], row['max'], row['sum'], row['count'])
+             for row in history],
+            [(row['bucket_start'], row['bucket_seconds'], row['min'], row['max'], row['sum'], row['count'])
+             for row in read_history(staged.config.storage.path, 'cpu.utilization', 'host')])
+        self.assertLess(self._wal_bytes(batched.config.storage.path), self._wal_bytes(staged.config.storage.path))
+        self.assertNotEqual(batched.conn.execute('PRAGMA synchronous').fetchone()[0], 0)
+        self.assertEqual(batched.conn.execute('PRAGMA journal_mode').fetchone()[0].lower(), 'wal')
+
+        def interrupt(_conn):
+            raise RuntimeError('interrupted')
+
+        batched.insert_window('cpu.utilization', 'host', 800, 10, 1, 1, 1, 1)
+        batched.insert_window('cpu.utilization', 'host', 810, 10, 4, 4, 4, 1)
+        snapshot = batched.windows()
+        batched.after_parent_insert = interrupt
+        with self.assertRaises(RuntimeError):
+            batched.rollup(920)
+        batched.after_parent_insert = None
+        self.assertEqual(batched.windows(), snapshot)
+
+    def test_rowid_windows_from_an_old_database_still_roll_up_and_read(self):
+        from watch_dog.metrics.config import PRODUCT_ID, SCHEMA_VERSION
+        from watch_dog.metrics.reader import read_history, read_latest
+
+        path = self.root / 'legacy.sqlite3'
+        conn = sqlite3.connect(path)
+        conn.executescript('''
+            CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE series(
+                metric TEXT PRIMARY KEY, unit TEXT NOT NULL,
+                interval_seconds INTEGER NOT NULL, profile TEXT NOT NULL);
+            CREATE TABLE windows(
+                metric TEXT NOT NULL, target_id TEXT NOT NULL,
+                bucket_start INTEGER NOT NULL, bucket_seconds INTEGER NOT NULL,
+                value_min REAL NOT NULL, value_max REAL NOT NULL, value_sum REAL NOT NULL,
+                sample_count INTEGER NOT NULL CHECK(sample_count > 0),
+                PRIMARY KEY(metric, target_id, bucket_start, bucket_seconds));
+            CREATE TABLE latest(
+                metric TEXT NOT NULL, target_id TEXT NOT NULL, observed_at INTEGER,
+                value REAL, reason TEXT, display_path TEXT, details TEXT,
+                PRIMARY KEY(metric, target_id));
+            CREATE TABLE cursors(group_name TEXT PRIMARY KEY, last_slot_start INTEGER NOT NULL);
+            CREATE INDEX windows_by_metric_width ON windows(metric, bucket_seconds, bucket_start);
+            CREATE INDEX windows_by_start ON windows(bucket_start);
+        ''')
+        conn.execute("INSERT INTO metadata VALUES ('product_id', ?)", (PRODUCT_ID,))
+        conn.execute("INSERT INTO metadata VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+        conn.execute("INSERT INTO metadata VALUES ('retention_seconds', '100000')")
+        conn.execute(
+            "INSERT INTO series VALUES ('cpu.utilization', 'percent', 10, ?)",
+            ('[[0, 10], [100, 20]]',))
+        conn.execute(
+            "INSERT INTO windows VALUES ('cpu.utilization', 'host', 0, 10, 2, 8, 10, 2)")
+        conn.execute(
+            "INSERT INTO windows VALUES ('cpu.utilization', 'host', 10, 10, 20, 20, 20, 1)")
+        conn.execute(
+            "INSERT INTO latest VALUES ('cpu.utilization', 'host', 10, 20, NULL, 'host', NULL)")
+        conn.execute("INSERT INTO cursors VALUES ('cpu', 10)")
+        conn.commit()
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='windows'").fetchone()[0]
+        conn.close()
+        self.assertNotIn('WITHOUT ROWID', sql.upper())
+        store = self.open('''
+[storage]
+path = "legacy.sqlite3"
+retention_seconds = 100000
+[[storage.stages]]
+start_age_seconds = 0
+bucket_seconds = 10
+[[storage.stages]]
+start_age_seconds = 100
+bucket_seconds = 20
+[cpu]
+interval_seconds = 10
+[memory]
+enabled = false
+[swap]
+enabled = false
+[volumes]
+enabled = false
+''')
+        self.assertEqual(store.rollup(120), 1)
+        parent = next(row for row in store.windows() if row['bucket_seconds'] == 20)
+        self.assertEqual((parent['value_min'], parent['value_max'], parent['value_sum'], parent['sample_count']),
+                         (2, 20, 30, 3))
+        store.commit_poll('cpu', 20, 10, 20, (Observation('cpu.utilization', 7, None),))
+        self.assertEqual([row['max'] for row in read_history(path, 'cpu.utilization', 'host')], [20, 7])
+        latest, = [row for row in read_latest(path) if row['metric'] == 'cpu.utilization']
+        self.assertEqual(latest['value'], 7)
+        kept = store.conn.execute("SELECT sql FROM sqlite_master WHERE name='windows'").fetchone()[0]
+        self.assertNotIn('WITHOUT ROWID', kept.upper())
+
+    def _checkpoint(self, store):
+        store.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+
+    def _wal_bytes(self, path):
+        wal = Path(str(path) + '-wal')
+        return wal.stat().st_size if wal.exists() else 0
+
+    def _stage_rollup(self, store, now, batch_limit=256):
+        published = 0
+        retention = store.retention_seconds()
+        series = list(store.conn.execute('SELECT metric, profile FROM series ORDER BY metric'))
+        from watch_dog.metrics.storage import _profile
+        for row in series:
+            profile = _profile(row['profile'])
+            for index in range(1, len(profile)):
+                if published >= batch_limit:
+                    store._delete_expired(now, retention, batch_limit)
+                    return published
+                parent, child = profile[index], profile[index - 1]
+                remaining = batch_limit - published
+
+                def work(metric=row['metric'], child=child, parent=parent, remaining=remaining):
+                    nonlocal published
+                    published += store._rollup_stage(metric, child, parent, now, remaining)
+
+                store._tx(work)
+        store._delete_expired(now, retention, batch_limit)
+        return published
+
 
 if __name__ == '__main__':
     unittest.main()

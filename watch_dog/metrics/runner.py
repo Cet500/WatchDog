@@ -10,7 +10,9 @@ from .storage import MetricsStorageError
 
 _HOST_GROUPS = frozenset({'cpu', 'memory', 'swap'})
 _FAST_GROUPS = frozenset({'disk', 'swap_activity', 'network', 'cores', 'temperature', 'pressure'})
+_COMBINE_FAST_GROUPS = frozenset({'disk', 'network', 'cores', 'pressure', 'temperature'})
 _SLOW_GROUPS = frozenset({'volumes', 'smart'})
+_combined_fallback_noted = False
 if set(GROUPS) != _HOST_GROUPS | _FAST_GROUPS | _SLOW_GROUPS:
     raise RuntimeError('a metrics group has no poll path')
 
@@ -48,7 +50,8 @@ class SystemClock:
         stop.wait(seconds)
 
 
-def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_pause=None, extended=None):
+def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_pause=None, extended=None,
+                combine_fast=False):
     require_psutil(config)
     extended = ExtendedSources() if extended is None else extended
     log = log or ObserverLog(None)
@@ -67,16 +70,29 @@ def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_p
             if group.enabled and group.name in _HOST_GROUPS
             and mono + 1e-9 >= next_due.get(group.name, mono + 1)]
         if host_due:
-            _poll_host(store, host_due, host, wall, log)
+            _commit_polls(store, _host_polls(store, host_due, host, wall, log), log)
             for group in host_due:
                 next_due[group.name] = mono + group.interval_seconds
-        for group in config.groups:
-            if not group.enabled or group.name not in _FAST_GROUPS:
-                continue
-            if mono + 1e-9 < next_due.get(group.name, mono + 1):
-                continue
-            _poll_extended(store, group, extended, config, wall, log)
-            next_due[group.name] = mono + group.interval_seconds
+        if combine_fast:
+            due_fast = []
+            for group in config.groups:
+                if not group.enabled or group.name not in _FAST_GROUPS:
+                    continue
+                if mono + 1e-9 < next_due.get(group.name, mono + 1):
+                    continue
+                due_fast.append(group)
+            if due_fast:
+                poll_fast_groups(store, due_fast, extended, config, wall, log)
+                for group in due_fast:
+                    next_due[group.name] = mono + group.interval_seconds
+        else:
+            for group in config.groups:
+                if not group.enabled or group.name not in _FAST_GROUPS:
+                    continue
+                if mono + 1e-9 < next_due.get(group.name, mono + 1):
+                    continue
+                _poll_extended(store, group, extended, config, wall, log)
+                next_due[group.name] = mono + group.interval_seconds
         volumes_group = config.group('volumes')
         if volumes_group.enabled and mono + 1e-9 >= next_due.get('volumes', mono + 1):
             slot = slot_to_sample(wall, volumes_group.interval_seconds, store.cursor('volumes'))
@@ -102,12 +118,17 @@ def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_p
 
 
 def _poll_host(store, groups, host, wall, log):
+    _commit_polls(store, _host_polls(store, groups, host, wall, log), log)
+
+
+def _host_polls(store, groups, host, wall, log):
     try:
         reading = host.read()
     except Exception:
         reading = None
         log.line('watch-dog-metrics: host sample failed')
     observed = int(wall)
+    polls = []
     for group in groups:
         slot = slot_to_sample(wall, group.interval_seconds, store.cursor(group.name))
         if slot is None:
@@ -118,16 +139,46 @@ def _poll_host(store, groups, host, wall, log):
         else:
             wanted = set(SERIES_BY_GROUP[group.name])
             observations = tuple(item for item in host_observations(reading) if item.metric in wanted)
-        try:
-            store.commit_poll(group.name, slot, group.interval_seconds, observed, observations)
-        except MetricsStorageError:
-            log.line(f'watch-dog-metrics: {group.name} sample was not stored')
+        polls.append((group.name, slot, group.interval_seconds, observed, observations, {}))
+    return polls
+
+
+def poll_fast_groups(store, groups, extended, config, wall, log, *, combine=True):
+    """Collect due fast groups, then store. combine=False restores per-group commits.
+
+    Reads stay off the write transaction. Slow volume/SMART jobs are not started
+    or joined here. swap_activity keeps its own commit so group order is unchanged.
+    """
+    pending = []
+
+    def flush():
+        if pending:
+            _commit_polls(store, tuple(pending), log)
+            pending.clear()
+
+    for group in groups:
+        if group.name not in _FAST_GROUPS:
+            continue
+        if combine and group.name in _COMBINE_FAST_GROUPS:
+            poll = _extended_poll(store, group, extended, config, wall, log)
+            if poll is not None:
+                pending.append(poll)
+            continue
+        flush()
+        _poll_extended(store, group, extended, config, wall, log)
+    flush()
 
 
 def _poll_extended(store, group, extended, config, wall, log):
+    poll = _extended_poll(store, group, extended, config, wall, log)
+    if poll is not None:
+        _commit_polls(store, (poll,), log)
+
+
+def _extended_poll(store, group, extended, config, wall, log):
     slot = slot_to_sample(wall, group.interval_seconds, store.cursor(group.name))
     if slot is None:
-        return
+        return None
     counter_reader = getattr(extended, 'read_counters', None) if group.name in ('disk', 'network') else None
     targets = {} if counter_reader is not None else None
     census_ok = True
@@ -145,12 +196,48 @@ def _poll_extended(store, group, extended, config, wall, log):
         device_sightings = None
         observations = _extended_errors(group.name)
         log.line(f'watch-dog-metrics: {group.name} sample failed')
-    try:
-        store.commit_poll(
-            group.name, slot, group.interval_seconds, int(wall), observations,
-            census_ok=census_ok, counter_targets=targets, device_sightings=device_sightings)
-    except MetricsStorageError:
-        log.line(f'watch-dog-metrics: {group.name} sample was not stored')
+    return (
+        group.name, slot, group.interval_seconds, int(wall), observations, {
+            'census_ok': census_ok,
+            'counter_targets': targets,
+            'device_sightings': device_sightings,
+        })
+
+
+def _commit_polls(store, polls, log):
+    global _combined_fallback_noted
+    if not polls:
+        return
+    commit_many = getattr(store, 'commit_polls', None)
+    if commit_many is not None and len(polls) > 1:
+        try:
+            commit_many(polls)
+            _combined_fallback_noted = False
+            return
+        except MetricsStorageError:
+            _note_combined_fallback(log, polls)
+    for group, slot, interval, observed_at, observations, options in polls:
+        try:
+            store.commit_poll(
+                group, slot, interval, observed_at, observations,
+                census_ok=options.get('census_ok', True),
+                counter_targets=options.get('counter_targets'),
+                smart_targets=options.get('smart_targets'),
+                device_sightings=options.get('device_sightings'),
+                volume_placements=options.get('volume_placements'))
+        except MetricsStorageError:
+            log.line(f'watch-dog-metrics: {group} sample was not stored')
+
+
+def _note_combined_fallback(log, polls):
+    """One safe line per combined-commit incident. No paths, values or exception text."""
+    global _combined_fallback_noted
+    if _combined_fallback_noted:
+        return
+    names = ','.join(str(poll[0]) for poll in polls)
+    log.line(
+        f'watch-dog-metrics: combined commit failed for {names}; storing groups separately')
+    _combined_fallback_noted = True
 
 
 def _extended_errors(group):

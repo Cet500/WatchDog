@@ -225,32 +225,57 @@ class MetricsStore:
     def commit_poll(self, group, slot, interval, observed_at, observations, *,
                     census_ok=True, counter_targets=None, smart_targets=None,
                     device_sightings=None, volume_placements=None):
+        self.commit_polls(((
+            group, slot, interval, observed_at, observations, {
+                'census_ok': census_ok,
+                'counter_targets': counter_targets,
+                'smart_targets': smart_targets,
+                'device_sightings': device_sightings,
+                'volume_placements': volume_placements,
+            }),))
+
+    def commit_polls(self, polls):
+        """Store several group polls of the same tick in one bounded transaction."""
         def work():
-            if interval <= 0 or slot % interval != 0:
-                raise MetricsStorageError('slot is not aligned to the collection period')
-            if group == 'temperature':
-                points = self._temperature_poll(observations, census_ok)
-            elif group == 'smart':
-                points = self._annotate_smart(
-                    observations, census_ok, observed_at, slot, interval, smart_targets)
-            else:
-                points = observations
-            for observation in points:
-                self._observe(observation, slot, interval, observed_at)
-            if counter_targets is not None:
-                self._reconcile_counters(group, observations, counter_targets, census_ok, observed_at)
-            if smart_targets is not None:
-                self._reconcile_smart(observations, smart_targets, census_ok, observed_at)
-            failed = (not census_ok) or any(item.reason == 'enumeration_failed' for item in observations)
-            if group == 'volumes' and not failed:
-                self._remember_mounts(observations)
-                self._retire_finished_volumes()
-            if device_sightings is not None:
-                self._apply_disk_identity(device_sightings, observed_at)
-            if volume_placements is not None:
-                self._apply_volume_identity(volume_placements, observed_at)
-            self._set_cursor(group, slot)
+            for poll in polls:
+                group, slot, interval, observed_at, observations = poll[:5]
+                options = poll[5] if len(poll) > 5 else {}
+                self._commit_poll_body(
+                    group, slot, interval, observed_at, observations,
+                    census_ok=options.get('census_ok', True),
+                    counter_targets=options.get('counter_targets'),
+                    smart_targets=options.get('smart_targets'),
+                    device_sightings=options.get('device_sightings'),
+                    volume_placements=options.get('volume_placements'))
         self._tx(work)
+
+    def _commit_poll_body(self, group, slot, interval, observed_at, observations, *,
+                          census_ok=True, counter_targets=None, smart_targets=None,
+                          device_sightings=None, volume_placements=None):
+        if interval <= 0 or slot % interval != 0:
+            raise MetricsStorageError('slot is not aligned to the collection period')
+        if group == 'temperature':
+            points = self._temperature_poll(observations, census_ok)
+        elif group == 'smart':
+            points = self._annotate_smart(
+                observations, census_ok, observed_at, slot, interval, smart_targets)
+        else:
+            points = observations
+        for observation in points:
+            self._observe(observation, slot, interval, observed_at)
+        if counter_targets is not None:
+            self._reconcile_counters(group, observations, counter_targets, census_ok, observed_at)
+        if smart_targets is not None:
+            self._reconcile_smart(observations, smart_targets, census_ok, observed_at)
+        failed = (not census_ok) or any(item.reason == 'enumeration_failed' for item in observations)
+        if group == 'volumes' and not failed:
+            self._remember_mounts(observations)
+            self._retire_finished_volumes()
+        if device_sightings is not None:
+            self._apply_disk_identity(device_sightings, observed_at)
+        if volume_placements is not None:
+            self._apply_volume_identity(volume_placements, observed_at)
+        self._set_cursor(group, slot)
 
     def insert_windows(self, rows):
         def work():
@@ -327,19 +352,23 @@ class MetricsStore:
 
     def rollup(self, now, *, batch_limit=BATCH_PARENTS):
         published = 0
-        with self._write:
+
+        def work():
+            nonlocal published
             retention = int(self._meta('retention_seconds'))
             series = list(self.conn.execute('SELECT metric, profile FROM series ORDER BY metric'))
-        for row in series:
-            profile = _profile(row['profile'])
-            for index in range(1, len(profile)):
-                if published >= batch_limit:
-                    self._delete_expired(now, retention, batch_limit)
-                    return published
-                parent, child = profile[index], profile[index - 1]
-                published += self._rollup_stage(
-                    row['metric'], child, parent, now, batch_limit - published)
-        self._delete_expired(now, retention, batch_limit)
+            for row in series:
+                profile = _profile(row['profile'])
+                for index in range(1, len(profile)):
+                    if published >= batch_limit:
+                        self._delete_expired_rows(now, retention, batch_limit)
+                        return
+                    parent, child = profile[index], profile[index - 1]
+                    published += self._rollup_stage(
+                        row['metric'], child, parent, now, batch_limit - published)
+            self._delete_expired_rows(now, retention, batch_limit)
+
+        self._tx(work)
         return published
 
     def _prepare(self):
@@ -391,10 +420,12 @@ class MetricsStore:
                     self.conn.execute(
                         'UPDATE series SET unit=?, interval_seconds=?, profile=? WHERE metric=?',
                         (UNITS[metric], group.interval_seconds, encoded, metric))
-            self.conn.execute(
-                '''INSERT INTO metadata(key, value) VALUES('retention_seconds', ?)
-                   ON CONFLICT(key) DO UPDATE SET value=excluded.value''',
-                (str(self.config.storage.retention_seconds),))
+            retention = str(self.config.storage.retention_seconds)
+            if self._meta_optional('retention_seconds') != retention:
+                self.conn.execute(
+                    '''INSERT INTO metadata(key, value) VALUES('retention_seconds', ?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value''',
+                    (retention,))
         self._tx(work)
 
     def _temperature_poll(self, observations, census_ok):
@@ -627,10 +658,21 @@ class MetricsStore:
             (metric, target_id, bucket_start, bucket_seconds, value_min, value_max, value_sum, count))
 
     def _upsert_latest(self, observation, observed_at):
+        details = json.dumps(observation.metadata, ensure_ascii=False) if observation.metadata is not None else None
         current = self.conn.execute(
-            'SELECT observed_at FROM latest WHERE metric=? AND target_id=?',
+            '''SELECT observed_at, value, reason, display_path, details
+               FROM latest WHERE metric=? AND target_id=?''',
             (observation.metric, observation.target_id)).fetchone()
         if current is not None and current['observed_at'] is not None and observed_at < current['observed_at']:
+            return
+        if (
+            current is not None
+            and current['observed_at'] == observed_at
+            and current['value'] == observation.value
+            and current['reason'] == observation.reason
+            and current['display_path'] == observation.display_path
+            and current['details'] == details
+        ):
             return
         self.conn.execute(
             '''INSERT INTO latest(metric, target_id, observed_at, value, reason, display_path, details)
@@ -639,8 +681,7 @@ class MetricsStore:
                  observed_at=excluded.observed_at, value=excluded.value,
                  reason=excluded.reason, display_path=excluded.display_path, details=excluded.details''',
             (observation.metric, observation.target_id, observed_at, observation.value,
-             observation.reason, observation.display_path,
-             json.dumps(observation.metadata, ensure_ascii=False) if observation.metadata is not None else None))
+             observation.reason, observation.display_path, details))
 
     def _ensure_extras(self):
         columns = {row['name'] for row in self.conn.execute('PRAGMA table_info(latest)')}
@@ -659,11 +700,12 @@ class MetricsStore:
             self.conn.execute(statement)
 
     def _rollup_stage(self, metric, child, parent, now, remaining):
-        """Aggregate and absorb up to `remaining` parents in one transaction.
+        """Aggregate and absorb up to `remaining` parents.
 
-        The child read, the parent insert and the delete of those children share
-        the transaction, so a sample committed before it starts is included and a
-        sample that arrives later sees the closed range.
+        The caller holds the write transaction, so the child read, the parent
+        insert and the delete of those children stay atomic: a sample committed
+        before it starts is included and a sample that arrives later sees the
+        closed range.
         """
         cutoff = now - parent.start_age_seconds
         width = parent.bucket_seconds
@@ -672,37 +714,38 @@ class MetricsStore:
             return 0
         upper = (cutoff // width) * width
         published = 0
-
-        def work():
-            nonlocal published
-            hook = self.before_aggregate
-            self.before_aggregate = None
-            if hook is not None:
-                hook(self.conn)
-            while published < remaining:
-                oldest = self.conn.execute(
-                    '''SELECT MIN(bucket_start) AS bucket_start FROM windows
-                       WHERE metric=? AND bucket_seconds=? AND bucket_start < ?''',
-                    (metric, child_width, upper)).fetchone()
-                if oldest is None or oldest['bucket_start'] is None:
-                    return
-                start = (int(oldest['bucket_start']) // width) * width
-                if start + width > cutoff:
-                    return
-                group = self.conn.execute(
-                    '''SELECT target_id,
-                              MIN(value_min) AS value_min,
-                              MAX(value_max) AS value_max,
-                              SUM(value_sum) AS value_sum,
-                              SUM(sample_count) AS sample_count
-                       FROM windows
-                       WHERE metric=? AND bucket_seconds=? AND bucket_start>=? AND bucket_start<?
-                       GROUP BY target_id
-                       ORDER BY target_id
-                       LIMIT 1''',
-                    (metric, child_width, start, start + width)).fetchone()
-                if group is None or int(group['sample_count'] or 0) <= 0:
-                    return
+        hook = self.before_aggregate
+        self.before_aggregate = None
+        if hook is not None:
+            hook(self.conn)
+        while published < remaining:
+            oldest = self.conn.execute(
+                '''SELECT MIN(bucket_start) AS bucket_start FROM windows
+                   WHERE metric=? AND bucket_seconds=? AND bucket_start < ?''',
+                (metric, child_width, upper)).fetchone()
+            if oldest is None or oldest['bucket_start'] is None:
+                return published
+            start = (int(oldest['bucket_start']) // width) * width
+            if start + width > cutoff:
+                return published
+            groups = self.conn.execute(
+                '''SELECT target_id,
+                          MIN(value_min) AS value_min,
+                          MAX(value_max) AS value_max,
+                          SUM(value_sum) AS value_sum,
+                          SUM(sample_count) AS sample_count
+                   FROM windows
+                   WHERE metric=? AND bucket_seconds=? AND bucket_start>=? AND bucket_start<?
+                   GROUP BY target_id
+                   ORDER BY target_id''',
+                (metric, child_width, start, start + width)).fetchall()
+            if not groups:
+                return published
+            for group in groups:
+                if published >= remaining:
+                    return published
+                if int(group['sample_count'] or 0) <= 0:
+                    return published
                 target = group['target_id']
                 existing = self.conn.execute(
                     '''SELECT 1 FROM windows
@@ -721,40 +764,39 @@ class MetricsStore:
                          AND bucket_start>=? AND bucket_start<?''',
                     (metric, target, child_width, start, start + width))
                 if existing is not None and deleted.rowcount == 0:
-                    return
+                    return published
                 published += 1
-
-        self._tx(work)
         return published
 
     def _delete_expired(self, now, retention, batch_limit):
-        def work():
-            profiles = {
-                row['metric']: _profile(row['profile'])
-                for row in self.conn.execute('SELECT metric, profile FROM series')}
-            doomed = []
-            cursor = self.conn.execute(
-                '''SELECT metric, target_id, bucket_start, bucket_seconds
-                   FROM windows
-                   WHERE bucket_start < ?
-                   ORDER BY bucket_start''',
-                (now - retention,))
-            try:
-                for row in cursor:
-                    profile = profiles.get(row['metric'], ())
-                    if deletable(row['bucket_start'], row['bucket_seconds'], profile, now, retention):
-                        doomed.append((
-                            row['metric'], row['target_id'], row['bucket_start'], row['bucket_seconds']))
-                    if len(doomed) >= batch_limit:
-                        break
-            finally:
-                cursor.close()
-            self.conn.executemany(
-                '''DELETE FROM windows
-                   WHERE metric=? AND target_id=? AND bucket_start=? AND bucket_seconds=?''',
-                doomed)
-            self._retire_finished_volumes()
-        self._tx(work)
+        self._tx(lambda: self._delete_expired_rows(now, retention, batch_limit))
+
+    def _delete_expired_rows(self, now, retention, batch_limit):
+        profiles = {
+            row['metric']: _profile(row['profile'])
+            for row in self.conn.execute('SELECT metric, profile FROM series')}
+        doomed = []
+        cursor = self.conn.execute(
+            '''SELECT metric, target_id, bucket_start, bucket_seconds
+               FROM windows
+               WHERE bucket_start < ?
+               ORDER BY bucket_start''',
+            (now - retention,))
+        try:
+            for row in cursor:
+                profile = profiles.get(row['metric'], ())
+                if deletable(row['bucket_start'], row['bucket_seconds'], profile, now, retention):
+                    doomed.append((
+                        row['metric'], row['target_id'], row['bucket_start'], row['bucket_seconds']))
+                if len(doomed) >= batch_limit:
+                    break
+        finally:
+            cursor.close()
+        self.conn.executemany(
+            '''DELETE FROM windows
+               WHERE metric=? AND target_id=? AND bucket_start=? AND bucket_seconds=?''',
+            doomed)
+        self._retire_finished_volumes()
 
     def _remember_mounts(self, observations):
         seen = set()
@@ -764,6 +806,13 @@ class MetricsStore:
             if observation.target_id in seen:
                 continue
             seen.add(observation.target_id)
+            current = tuple(
+                row['mount_path'] for row in self.conn.execute(
+                    'SELECT mount_path FROM volume_mounts WHERE target_id=? ORDER BY mount_path',
+                    (observation.target_id,)))
+            wanted = tuple(sorted(observation.mount_points))
+            if current == wanted:
+                continue
             self.conn.execute('DELETE FROM volume_mounts WHERE target_id=?', (observation.target_id,))
             self.conn.executemany(
                 'INSERT INTO volume_mounts(target_id, mount_path) VALUES(?, ?)',
@@ -858,47 +907,166 @@ class MetricsStore:
             blocked, smart)
 
     def _save_ledger(self, ledger):
+        if not self._sync_bindings(ledger.bindings):
+            self._replace_bindings(ledger.bindings)
+        if not self._sync_volumes(ledger.volumes):
+            self._replace_volumes(ledger.volumes)
+        if not self._sync_smart(ledger.smart):
+            self._replace_smart(ledger.smart)
+        for key, value in (
+                ('identity_episode', str(ledger.next_episode)),
+                ('identity_span', str(ledger.next_span)),
+                ('identity_blocked', json.dumps(sorted(ledger.blocked), ensure_ascii=True))):
+            if self._meta_optional(key) == value:
+                continue
+            self.conn.execute(
+                '''INSERT INTO metadata(key, value) VALUES(?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value''',
+                (key, value))
+
+    def _replace_bindings(self, bindings):
         self.conn.execute('DELETE FROM device_bindings')
-        self.conn.execute('DELETE FROM device_volumes')
         self.conn.executemany(
             '''INSERT INTO device_bindings(
                    device_key, source, system_name, connection, seen_from, confirmed_at,
                    seen_until, reliable, boundary, span_id)
                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-            [(
-                item.device_key, item.source, item.system_name, item.connection,
-                item.seen_from, item.confirmed_at, item.seen_until,
-                int(item.reliable), int(item.boundary), item.span_id,
-            ) for item in ledger.bindings])
+            [_binding_row(item) for item in bindings])
+
+    def _replace_volumes(self, volumes):
+        self.conn.execute('DELETE FROM device_volumes')
         self.conn.executemany(
             '''INSERT INTO device_volumes(
                    volume_id, mount_path, device_key, source, system_name, connection,
                    seen_from, confirmed_at, seen_until, reliable, boundary, span_id, series_target)
                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-            [(
-                item.volume_id, item.mount_path, item.device_key, item.source, item.system_name,
-                item.connection, item.seen_from, item.confirmed_at, item.seen_until,
-                int(item.reliable), int(item.boundary), item.span_id, item.series_target,
-            ) for item in ledger.volumes])
+            [_volume_row(item) for item in volumes])
+
+    def _replace_smart(self, links):
         self.conn.execute('DELETE FROM device_smart')
         self.conn.executemany(
             '''INSERT INTO device_smart(
                    series_target, device_key, source, system_name, connection,
                    seen_from, confirmed_at, seen_until, reliable, boundary, span_id)
                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-            [(
-                item.series_target, item.device_key, item.source, item.system_name, item.connection,
-                item.seen_from, item.confirmed_at, item.seen_until,
-                int(item.reliable), int(item.boundary), item.span_id,
-            ) for item in ledger.smart])
-        for key, value in (
-                ('identity_episode', str(ledger.next_episode)),
-                ('identity_span', str(ledger.next_span)),
-                ('identity_blocked', json.dumps(sorted(ledger.blocked), ensure_ascii=True))):
-            self.conn.execute(
-                '''INSERT INTO metadata(key, value) VALUES(?, ?)
-                   ON CONFLICT(key) DO UPDATE SET value=excluded.value''',
-                (key, value))
+            [_smart_row(item) for item in links])
+
+    def _sync_bindings(self, bindings):
+        existing = {}
+        for row in self.conn.execute(
+                '''SELECT binding_id, device_key, source, system_name, connection, seen_from,
+                          confirmed_at, seen_until, reliable, boundary, span_id
+                   FROM device_bindings'''):
+            key = (row['device_key'], row['system_name'], int(row['seen_from']), row['span_id'])
+            if key in existing:
+                return False
+            existing[key] = row
+        wanted = {}
+        for item in bindings:
+            key = (item.device_key, item.system_name, item.seen_from, item.span_id)
+            if key in wanted:
+                return False
+            wanted[key] = item
+        for key, row in existing.items():
+            if key not in wanted:
+                self.conn.execute('DELETE FROM device_bindings WHERE binding_id=?', (row['binding_id'],))
+        for key, item in wanted.items():
+            row = existing.get(key)
+            values = _binding_row(item)
+            if row is None:
+                self.conn.execute(
+                    '''INSERT INTO device_bindings(
+                           device_key, source, system_name, connection, seen_from, confirmed_at,
+                           seen_until, reliable, boundary, span_id)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                    values)
+            elif _binding_row_changed(row, item):
+                self.conn.execute(
+                    '''UPDATE device_bindings SET
+                           source=?, connection=?, confirmed_at=?, seen_until=?,
+                           reliable=?, boundary=?
+                       WHERE binding_id=?''',
+                    (item.source, item.connection, item.confirmed_at, item.seen_until,
+                     int(item.reliable), int(item.boundary), row['binding_id']))
+        return True
+
+    def _sync_volumes(self, volumes):
+        existing = {}
+        for row in self.conn.execute(
+                '''SELECT rowid, volume_id, mount_path, device_key, source, system_name, connection,
+                          seen_from, confirmed_at, seen_until, reliable, boundary, span_id, series_target
+                   FROM device_volumes'''):
+            key = (row['volume_id'], row['mount_path'], int(row['seen_from']), row['span_id'])
+            if key in existing:
+                return False
+            existing[key] = row
+        wanted = {}
+        for item in volumes:
+            key = (item.volume_id, item.mount_path, item.seen_from, item.span_id)
+            if key in wanted:
+                return False
+            wanted[key] = item
+        for key, row in existing.items():
+            if key not in wanted:
+                self.conn.execute('DELETE FROM device_volumes WHERE rowid=?', (row['rowid'],))
+        for key, item in wanted.items():
+            row = existing.get(key)
+            if row is None:
+                self.conn.execute(
+                    '''INSERT INTO device_volumes(
+                           volume_id, mount_path, device_key, source, system_name, connection,
+                           seen_from, confirmed_at, seen_until, reliable, boundary, span_id, series_target)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                    _volume_row(item))
+            elif _volume_row_changed(row, item):
+                self.conn.execute(
+                    '''UPDATE device_volumes SET
+                           device_key=?, source=?, system_name=?, connection=?,
+                           confirmed_at=?, seen_until=?, reliable=?, boundary=?, series_target=?
+                       WHERE rowid=?''',
+                    (item.device_key, item.source, item.system_name, item.connection,
+                     item.confirmed_at, item.seen_until, int(item.reliable), int(item.boundary),
+                     item.series_target, row['rowid']))
+        return True
+
+    def _sync_smart(self, links):
+        existing = {}
+        for row in self.conn.execute(
+                '''SELECT rowid, series_target, device_key, source, system_name, connection,
+                          seen_from, confirmed_at, seen_until, reliable, boundary, span_id
+                   FROM device_smart'''):
+            key = (row['series_target'], int(row['seen_from']), row['span_id'])
+            if key in existing:
+                return False
+            existing[key] = row
+        wanted = {}
+        for item in links:
+            key = (item.series_target, item.seen_from, item.span_id)
+            if key in wanted:
+                return False
+            wanted[key] = item
+        for key, row in existing.items():
+            if key not in wanted:
+                self.conn.execute('DELETE FROM device_smart WHERE rowid=?', (row['rowid'],))
+        for key, item in wanted.items():
+            row = existing.get(key)
+            if row is None:
+                self.conn.execute(
+                    '''INSERT INTO device_smart(
+                           series_target, device_key, source, system_name, connection,
+                           seen_from, confirmed_at, seen_until, reliable, boundary, span_id)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                    _smart_row(item))
+            elif _smart_row_changed(row, item):
+                self.conn.execute(
+                    '''UPDATE device_smart SET
+                           device_key=?, source=?, system_name=?, connection=?,
+                           confirmed_at=?, seen_until=?, reliable=?, boundary=?
+                       WHERE rowid=?''',
+                    (item.device_key, item.source, item.system_name, item.connection,
+                     item.confirmed_at, item.seen_until, int(item.reliable), int(item.boundary),
+                     row['rowid']))
+        return True
 
     def _blocked_keys(self):
         raw = self._meta_optional('identity_blocked')
@@ -922,6 +1090,9 @@ class MetricsStore:
         return None if row is None else int(row['last_slot_start'])
 
     def _set_cursor(self, group, slot):
+        current = self._cursor(group)
+        if current is not None and slot <= current:
+            return
         self.conn.execute(
             '''INSERT INTO cursors(group_name, last_slot_start) VALUES(?, ?)
                ON CONFLICT(group_name) DO UPDATE SET last_slot_start=excluded.last_slot_start
@@ -1003,3 +1174,65 @@ def _ledger_counter(value):
     except (TypeError, ValueError):
         return 1
     return number if number >= 1 else 1
+
+
+def _binding_row(item):
+    return (
+        item.device_key, item.source, item.system_name, item.connection,
+        item.seen_from, item.confirmed_at, item.seen_until,
+        int(item.reliable), int(item.boundary), item.span_id,
+    )
+
+
+def _volume_row(item):
+    return (
+        item.volume_id, item.mount_path, item.device_key, item.source, item.system_name,
+        item.connection, item.seen_from, item.confirmed_at, item.seen_until,
+        int(item.reliable), int(item.boundary), item.span_id, item.series_target,
+    )
+
+
+def _smart_row(item):
+    return (
+        item.series_target, item.device_key, item.source, item.system_name, item.connection,
+        item.seen_from, item.confirmed_at, item.seen_until,
+        int(item.reliable), int(item.boundary), item.span_id,
+    )
+
+
+def _binding_row_changed(row, item):
+    return (
+        row['source'] != item.source
+        or row['connection'] != item.connection
+        or int(row['confirmed_at']) != item.confirmed_at
+        or (None if row['seen_until'] is None else int(row['seen_until'])) != item.seen_until
+        or int(row['reliable']) != int(item.reliable)
+        or int(row['boundary']) != int(item.boundary)
+    )
+
+
+def _volume_row_changed(row, item):
+    return (
+        row['device_key'] != item.device_key
+        or row['source'] != item.source
+        or row['system_name'] != item.system_name
+        or row['connection'] != item.connection
+        or int(row['confirmed_at']) != item.confirmed_at
+        or (None if row['seen_until'] is None else int(row['seen_until'])) != item.seen_until
+        or int(row['reliable']) != int(item.reliable)
+        or int(row['boundary']) != int(item.boundary)
+        or row['series_target'] != item.series_target
+    )
+
+
+def _smart_row_changed(row, item):
+    return (
+        row['device_key'] != item.device_key
+        or row['source'] != item.source
+        or row['system_name'] != item.system_name
+        or row['connection'] != item.connection
+        or int(row['confirmed_at']) != item.confirmed_at
+        or (None if row['seen_until'] is None else int(row['seen_until'])) != item.seen_until
+        or int(row['reliable']) != int(item.reliable)
+        or int(row['boundary']) != int(item.boundary)
+    )
