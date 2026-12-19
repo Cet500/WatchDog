@@ -234,11 +234,138 @@ interval_seconds = 1
         thread.join(5)
         self.assertFalse(thread.is_alive())
 
+    def test_pressure_samples_two_slots_and_ignores_the_same_slot(self):
+        from types import SimpleNamespace
+        from watch_dog.metrics.config import SERIES_BY_GROUP
+        from watch_dog.metrics.runner import _poll_extended
+        from watch_dog.metrics.sources import Observation
+
+        config = self.config(self._only('pressure') + '[pressure]\nenabled = true\ninterval_seconds = 5\n')
+        self.assertTrue(config.group('pressure').enabled)
+        calls = []
+
+        class Extended:
+            def read(self, group, config, at):
+                calls.append(group)
+                if group != 'pressure':
+                    raise AssertionError(group)
+                return tuple(Observation(metric, 1.0, None) for metric in SERIES_BY_GROUP['pressure'])
+
+        store = MetricsStore(config)
+        self.addCleanup(store.close)
+        extended = Extended()
+        log = SimpleNamespace(line=lambda text: None)
+        group = config.group('pressure')
+        _poll_extended(store, group, extended, config, 1_000_000, log)
+        _poll_extended(store, group, extended, config, 1_000_004, log)
+        _poll_extended(store, group, extended, config, 1_000_005, log)
+        self.assertEqual(calls, ['pressure', 'pressure'])
+        windows = [row for row in store.windows() if row['metric'] == 'pressure.cpu.some.avg10']
+        self.assertEqual([row['bucket_start'] for row in windows], [1_000_000, 1_000_005])
+        self.assertEqual(len(store.windows()), 40)
+
+    def test_disabled_pressure_is_not_read_while_cpu_continues(self):
+        config = self.config(self._only('cpu'))
+        self.assertFalse(config.group('pressure').enabled)
+        calls = []
+
+        class Extended:
+            def read(self, group, config, at):
+                calls.append(group)
+                raise AssertionError(group)
+
+        class Host:
+            def __init__(self):
+                self.reads = 0
+
+            def read(self):
+                self.reads += 1
+                return HostReading(cpu_percent=10, cpu_ready=True)
+
+        host = Host()
+        store = MetricsStore(config)
+        self.addCleanup(store.close)
+        run_metrics(
+            config, threading.Event(), host=host, volumes=self._unused_volumes,
+            clock=_Clock(), store=store, extended=Extended())
+        self.assertEqual(calls, [])
+        self.assertGreaterEqual(host.reads, 1)
+        self.assertTrue(any(row['metric'] == 'cpu.utilization' for row in store.windows()))
+        self.assertFalse(any(row['metric'].startswith('pressure.') for row in store.windows()))
+
+    def test_pressure_error_recovers_without_stopping_disk(self):
+        from watch_dog.metrics.config import SERIES_BY_GROUP
+        from watch_dog.metrics.sources import Observation
+
+        config = self.config('''
+[storage]
+path = "metrics.sqlite3"
+[cpu]
+enabled = false
+[memory]
+enabled = false
+[swap]
+enabled = false
+[volumes]
+enabled = false
+[disk]
+interval_seconds = 5
+[swap_activity]
+enabled = false
+[network]
+enabled = false
+[cores]
+enabled = false
+[temperature]
+enabled = false
+[smart]
+enabled = false
+[pressure]
+enabled = true
+interval_seconds = 5
+''')
+
+        class Extended:
+            def __init__(self):
+                self.pressure = 0
+                self.disk = 0
+
+            def read(self, group, config, at):
+                if group == 'pressure':
+                    self.pressure += 1
+                    if self.pressure == 1:
+                        raise OSError('psi')
+                    return tuple(Observation(metric, 1.0, None) for metric in SERIES_BY_GROUP['pressure'])
+                if group == 'disk':
+                    self.disk += 1
+                    return (Observation('disk.read_bytes_per_second', 8, None, 'disk:sda', 'sda'),)
+                raise AssertionError(group)
+
+        extended = Extended()
+        store = MetricsStore(config)
+        self.addCleanup(store.close)
+        run_metrics(
+            config, threading.Event(), host=HostReading, volumes=self._unused_volumes,
+            clock=_Clock(), store=store, extended=extended)
+        self.assertGreaterEqual(extended.pressure, 2)
+        self.assertGreaterEqual(extended.disk, 2)
+        pressure = [row for row in store.windows() if row['metric'] == 'pressure.cpu.some.avg10']
+        self.assertNotIn(1_000_000, [row['bucket_start'] for row in pressure])
+        self.assertGreaterEqual(len(pressure), 1)
+        disk = [row for row in store.windows() if row['metric'] == 'disk.read_bytes_per_second']
+        self.assertIn(1_000_000, [row['bucket_start'] for row in disk])
+        latest = {
+            (row['metric'], row['target_id']): row
+            for row in read_latest(store.config.storage.path)
+        }
+        self.assertEqual(latest['pressure.cpu.some.avg10', 'host']['value'], 1.0)
+        self.assertEqual(latest['disk.read_bytes_per_second', 'disk:sda']['value'], 8)
+
     @staticmethod
     def _only(name):
         groups = (
             'cpu', 'memory', 'swap', 'volumes', 'disk', 'swap_activity',
-            'network', 'cores', 'temperature', 'smart')
+            'network', 'cores', 'temperature', 'smart', 'pressure')
         lines = ['[storage]', 'path = "metrics.sqlite3"']
         for group in groups:
             if group == name:

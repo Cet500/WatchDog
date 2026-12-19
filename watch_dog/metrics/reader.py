@@ -15,6 +15,51 @@ def read_latest(path):
     return _rows(path, 'SELECT * FROM metrics_latest_v1 ORDER BY metric, target_id')
 
 
+def read_device_links(path):
+    """Device, name, connection and volume associations.
+
+    A database written before this view existed returns an empty list. History
+    windows stay under their original ``target_id``.
+    """
+    conn = _open(path)
+    try:
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='view' AND name='metrics_device_links_v1'").fetchone()
+        if not found:
+            return []
+        rows = conn.execute(
+            '''SELECT kind, device_key, source, system_name, connection,
+                      seen_from, confirmed_at, seen_until, reliable, boundary, span_id,
+                      series_target, volume_id, mount_path
+               FROM metrics_device_links_v1
+               ORDER BY kind, system_name, seen_from, volume_id, mount_path''')
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def read_smart_baselines(path):
+    """Reset boundaries of cumulative SMART counters.
+
+    A database written before this view existed returns an empty list. The stored
+    counter itself stays in ``metrics_history_v1`` under its original key.
+    """
+    conn = _open(path)
+    try:
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='view' AND name='metrics_smart_baselines_v1'"
+        ).fetchone()
+        if not found:
+            return []
+        rows = conn.execute(
+            '''SELECT metric, target_id, observed_at, observed_at_utc, value, span_id, device_key, reason
+               FROM metrics_smart_baselines_v1
+               ORDER BY metric, target_id, observed_at''')
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
 def read_latest_details(path):
     """Latest values with optional metadata. Old readers and databases still work."""
     conn = _open(path)

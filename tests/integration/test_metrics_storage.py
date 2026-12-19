@@ -735,6 +735,141 @@ enabled = false
         wal = Path(str(store.config.storage.path) + '-wal')
         self.assertEqual(wal.stat().st_size if wal.exists() else 0, 0)
 
+    def test_pressure_history_keeps_old_rows_zero_gap_decrease_and_rollup(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from watch_dog.metrics.config import SERIES_BY_GROUP
+        from watch_dog.metrics.extended import ExtendedSources
+        from watch_dog.metrics.pressure import parse_pressure
+        from watch_dog.metrics.reader import read_history, read_latest, read_series
+        from watch_dog.metrics.runner import _poll_extended
+        from watch_dog.metrics.screen import MetricsScreen
+
+        legacy = MetricsStore(self.config(self._pressure_text('omit')))
+        self.addCleanup(legacy.close)
+        legacy.commit_poll('cpu', 1_000_000, 10, 1_000_000, (Observation('cpu.utilization', 3, None),))
+        self.assertEqual(list(legacy.conn.execute(
+            "SELECT metric FROM series WHERE metric LIKE 'pressure.%'")), [])
+        legacy.close()
+
+        store = MetricsStore(self.config(self._pressure_text('on')))
+        self.addCleanup(store.close)
+        self.assertEqual(
+            [row['max'] for row in read_history(store.config.storage.path, 'cpu.utilization', 'host')], [3])
+        log = SimpleNamespace(line=lambda text: None)
+        commits = []
+        original = store.commit_poll
+
+        def wrapped(*args, **kwargs):
+            commits.append(args[0])
+            return original(*args, **kwargs)
+
+        store.commit_poll = wrapped
+        group = store.config.group('pressure')
+        sources = ExtendedSources()
+
+        def poll(total, wall):
+            with patch('watch_dog.metrics.extended.read_pressure', return_value=self._pressure_points(total)):
+                _poll_extended(store, group, sources, store.config, wall, log)
+
+        poll(0, 1_000_000)
+        rows = list(store.conn.execute(
+            '''SELECT metric, target_id, value, unit, reason, state
+               FROM metrics_latest_v1
+               WHERE metric LIKE 'pressure.%' AND target_id = 'host'
+               ORDER BY metric'''))
+        self.assertEqual(len(rows), 20)
+        self.assertEqual([row['metric'] for row in rows], sorted(SERIES_BY_GROUP['pressure']))
+        self.assertEqual(sum(row['unit'] == 'percent' for row in rows), 15)
+        self.assertEqual(sum(row['unit'] == 'seconds' for row in rows), 5)
+        self.assertTrue(all(
+            row['value'] == 0 and row['reason'] is None and row['state'] == 'ok' for row in rows))
+        poll(5_000_000, 1_000_010)
+        poll(1_000_000, 1_000_020)
+        metric = 'pressure.cpu.some.total_seconds'
+        before = read_history(store.config.storage.path, metric, 'host')
+        failed = tuple(Observation(name, None, 'source_error') for name in SERIES_BY_GROUP['pressure'])
+        with patch('watch_dog.metrics.extended.read_pressure', return_value=failed):
+            _poll_extended(store, group, sources, store.config, 1_000_030, log)
+        after = read_history(store.config.storage.path, metric, 'host')
+        self.assertEqual(before, after)
+        self.assertEqual([row['bucket_start'] for row in after], [1_000_000, 1_000_010, 1_000_020])
+        self.assertEqual([row['max'] for row in after], [0, 5, 1])
+        self.assertEqual(commits, ['pressure', 'pressure', 'pressure', 'pressure'])
+        latest = {
+            row['metric']: row for row in read_latest(store.config.storage.path)
+            if row['metric'].startswith('pressure.')}
+        self.assertEqual(len(latest), 20)
+        self.assertTrue(all(row['value'] is None and row['reason'] == 'source_error' for row in latest.values()))
+        self.assertGreaterEqual(store.rollup(1_000_120), 20)
+        rolled = read_history(store.config.storage.path, metric, 'host')
+        parent = next(row for row in rolled if row['bucket_seconds'] == 20)
+        self.assertEqual((parent['min'], parent['max'], parent['sum'], parent['count']), (0, 5, 5, 2))
+        raw = next(row for row in rolled if row['bucket_start'] == 1_000_020)
+        self.assertEqual((raw['bucket_seconds'], raw['max']), (10, 1))
+        self.assertTrue(all(row['bucket_start'] != 1_000_030 for row in rolled))
+        self.assertEqual(
+            [row['max'] for row in read_history(store.config.storage.path, 'cpu.utilization', 'host')], [3])
+        store.close()
+
+        restarted = MetricsStore(self.config(self._pressure_text('on')))
+        self.addCleanup(restarted.close)
+        self.assertEqual(
+            [row['max'] for row in read_history(restarted.config.storage.path, metric, 'host')], [5, 1])
+        with patch(
+                'watch_dog.metrics.extended.read_pressure',
+                return_value=self._pressure_points(2_000_000)):
+            _poll_extended(
+                restarted, restarted.config.group('pressure'), ExtendedSources(),
+                restarted.config, 1_000_040, log)
+        self.assertEqual(
+            [row['max'] for row in read_history(restarted.config.storage.path, metric, 'host')], [5, 1, 2])
+        restarted.close()
+        with self.assertRaises(MetricsStorageError):
+            MetricsStore(self.config(self._pressure_text('interval')))
+
+        quiet = MetricsStore(self.config(self._pressure_text('off')))
+        self.addCleanup(quiet.close)
+        path = quiet.config.storage.path
+        self.assertEqual([row['max'] for row in read_history(path, 'cpu.utilization', 'host')], [3])
+        self.assertEqual([row['max'] for row in read_history(path, metric, 'host')], [5, 1, 2])
+        self.assertIn(metric, {row['metric'] for row in read_series(path)})
+        screen = MetricsScreen(path)
+        screen.refresh()
+        self.assertTrue(any(row.get('metric') == 'cpu.utilization' for row in screen.rows))
+        self.assertFalse(any(row.get('title') == 'pressure' for row in screen.rows))
+
+    def _pressure_text(self, mode):
+        lines = [
+            '[storage]', 'path = "metrics.sqlite3"', 'retention_seconds = 100000',
+            '[[storage.stages]]', 'start_age_seconds = 0', 'bucket_seconds = 10',
+            '[[storage.stages]]', 'start_age_seconds = 100', 'bucket_seconds = 20',
+            '[cpu]', 'interval_seconds = 10',
+        ]
+        for name in (
+                'memory', 'swap', 'volumes', 'disk', 'swap_activity',
+                'network', 'cores', 'temperature', 'smart'):
+            lines.extend((f'[{name}]', 'enabled = false'))
+        if mode == 'on':
+            lines.extend(('[pressure]', 'enabled = true', 'interval_seconds = 10'))
+        elif mode == 'off':
+            lines.extend(('[pressure]', 'enabled = false', 'interval_seconds = 10'))
+        elif mode == 'interval':
+            lines.extend(('[pressure]', 'enabled = true', 'interval_seconds = 20'))
+        elif mode != 'omit':
+            raise AssertionError(mode)
+        return '\n'.join(lines) + '\n'
+
+    @staticmethod
+    def _pressure_points(total):
+        from watch_dog.metrics.pressure import parse_pressure
+        some = f'some avg10=0 avg60=0 avg300=0 total={total}\n'
+        both = some + f'full avg10=0 avg60=0 avg300=0 total={total}\n'
+        return (
+            *parse_pressure('cpu', some + 'full avg10=0 avg60=0 avg300=0 total=0\n'),
+            *parse_pressure('memory', both),
+            *parse_pressure('io', both))
+
 
 if __name__ == '__main__':
     unittest.main()

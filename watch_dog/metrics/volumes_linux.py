@@ -1,5 +1,10 @@
-"""Local Linux filesystems from the mount table, not from the path name alone."""
+"""Local Linux filesystems from the mount table, not from the path name alone.
+
+Inode totals come from one statvfs of the mount point. Ext4 error counters are
+read from sysfs. Nothing here writes, walks the tree, or runs fsck.
+"""
 from dataclasses import dataclass, replace
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -41,6 +46,24 @@ class MountRecord:
     read_error: str | None = None
     mount_id: int | None = None
     parent_id: int | None = None
+    sample: 'FilesystemSample | None' = None
+
+
+@dataclass(frozen=True)
+class FilesystemSample:
+    """One mount's inode and ext4 facts. Unchecked fields are left off the series."""
+
+    checked_inodes: bool = False
+    inodes_total: int | None = None
+    inodes_free: int | None = None
+    inode_reason: str | None = None
+    checked_ext4: bool = False
+    ext4_errors: int | None = None
+    ext4_first_error_time: int | None = None
+    ext4_last_error_time: int | None = None
+    ext4_errors_reason: str | None = None
+    ext4_first_reason: str | None = None
+    ext4_last_reason: str | None = None
 
 
 def unescape_mount(value):
@@ -101,6 +124,52 @@ def is_local(mount):
     if fstype in LOCAL_FSTYPES:
         return True
     return mount.source.startswith('/dev/')
+
+
+def mount_mode(options):
+    """`rw` or `ro` from one mount's own flags. Both or neither is unknown."""
+    flags = options or ()
+    writable = 'rw' in flags
+    readonly = 'ro' in flags
+    if writable == readonly:
+        return None
+    return 'rw' if writable else 'ro'
+
+
+def block_holder_name(major, minor, root=None):
+    """Whole-disk kernel name for a major:minor node, or None when sysfs has no node.
+
+    A partition resolves to its holder. The serial number is not read.
+    """
+    if isinstance(major, bool) or isinstance(minor, bool):
+        return None
+    if not isinstance(major, int) or not isinstance(minor, int):
+        return None
+    node = Path(root or '/sys/dev/block') / f'{major}:{minor}'
+    try:
+        if not node.exists():
+            return None
+        resolved = node.resolve()
+        if (resolved / 'partition').is_file():
+            name = resolved.parent.name
+        else:
+            name = resolved.name
+    except OSError:
+        return None
+    if not name or name in {'block', 'dev'} or len(name) > 128:
+        return None
+    if any(char in name for char in '\x00\r\n/\\'):
+        return None
+    return name
+
+
+def volume_id_for(mount, uuid):
+    """Same identity the volume series uses. UUID wins over the device numbers."""
+    if uuid:
+        return f'fs:{uuid}', True
+    if mount.major is not None and mount.minor is not None:
+        return f'dev:{mount.major}:{mount.minor}', False
+    return f'path:{mount.mount_point}', False
 
 
 def is_volume_mount(mount, is_directory):
@@ -169,8 +238,12 @@ def mounts_to_probe(mounts, include):
     return tuple(chosen)
 
 
-def census_from_mounts(mounts, include, path_kind, free_bytes, uuid_for):
-    """Classify visible mounts and touch only selected local directories."""
+def census_from_mounts(mounts, include, path_kind, free_bytes, uuid_for, facts=None):
+    """Classify visible mounts and touch only selected local directories.
+
+    `facts` reads inode and ext4 counters for one directory mount. A failure
+    there stays on that mount. Network and unselected mounts are not passed to it.
+    """
     normalized = tuple(replace(mount, mount_point=_point(mount.mount_point)) for mount in mounts)
     mounts = visible_mounts(normalized)
     probed = {(mount.mount_point, mount.major, mount.minor) for mount in mounts_to_probe(mounts, include)}
@@ -190,7 +263,8 @@ def census_from_mounts(mounts, include, path_kind, free_bytes, uuid_for):
             filled.append(replace(current, fs_uuid=uuid, read_error='unreadable'))
             continue
         free, error = free_bytes(point)
-        filled.append(replace(current, fs_uuid=uuid, free_bytes=free, read_error=error))
+        sample = _facts_for(facts, current)
+        filled.append(replace(current, fs_uuid=uuid, free_bytes=free, read_error=error, sample=sample))
     census = classify_mounts(filled, include)
     if include is None:
         return census
@@ -209,7 +283,8 @@ def census_linux(include):
         text = Path('/proc/self/mountinfo').read_text(encoding='utf-8')
     except OSError:
         return VolumeCensus(False, 'enumeration_failed', (), ())
-    return census_from_mounts(parse_mountinfo(text), include, _path_kind, _free_bytes, _uuid_for)
+    return census_from_mounts(
+        parse_mountinfo(text), include, _path_kind, _free_bytes, _uuid_for, _facts)
 
 
 def _mount_reachable(mount, by_id, cover):
@@ -261,17 +336,13 @@ def _group(mounts):
     groups = _members(mounts)
     order = list(groups)
     volumes = []
-    for key in order:
-        members = groups[key]
+    for _key in order:
+        members = groups[_key]
         points = tuple(dict.fromkeys(mount.mount_point for mount in members))
         display = '/' if '/' in points else sorted(points, key=lambda item: (len(item), item))[0]
         uuid = next((mount.fs_uuid for mount in members if mount.fs_uuid), None)
-        if uuid:
-            target, stable = f'fs:{uuid}', True
-        elif key[0] == 'dev':
-            target, stable = f'dev:{key[1]}:{key[2]}', False
-        else:
-            target, stable = f'path:{display}', False
+        anchor = next((mount for mount in members if mount.mount_point == display), members[0])
+        target, stable = volume_id_for(anchor, uuid)
         readable = [mount for mount in members if mount.read_error is None and mount.free_bytes is not None]
         preferred = next((mount for mount in readable if mount.mount_point == display), None)
         chosen = preferred or (readable[0] if readable else None)
@@ -280,7 +351,26 @@ def _group(mounts):
             free = None
         else:
             reason, free = None, int(chosen.free_bytes)
-        volumes.append(VolumeInfo(target, display, points, free, reason, stable))
+        modes = []
+        seen_paths = set()
+        for mount in members:
+            if mount.mount_point in seen_paths:
+                continue
+            seen_paths.add(mount.mount_point)
+            mode = mount_mode(mount.options)
+            if mode is not None:
+                modes.append((mount.mount_point, mode))
+        inodes = _pick_inodes(members, chosen)
+        ext4 = _pick_ext4(members)
+        volumes.append(VolumeInfo(
+            target, display, points, free, reason, stable,
+            mount_modes=tuple(modes),
+            inodes_total=inodes[0], inodes_free=inodes[1], inode_reason=inodes[2],
+            inode_checked=inodes[3],
+            ext4_errors=ext4[0], ext4_first_error_time=ext4[1], ext4_last_error_time=ext4[2],
+            ext4_errors_reason=ext4[3], ext4_first_reason=ext4[4], ext4_last_reason=ext4[5],
+            ext4_checked=ext4[6],
+            holder=block_holder_name(anchor.major, anchor.minor)))
     return tuple(volumes)
 
 
@@ -314,3 +404,198 @@ def _free_bytes(path):
         return shutil.disk_usage(path).free, None
     except OSError:
         return None, 'unreadable'
+
+
+def _facts(mount):
+    return sample_filesystem(mount, os.statvfs, _ext4_files)
+
+
+def _facts_for(facts, mount):
+    if facts is None:
+        return None
+    try:
+        return facts(mount)
+    except OSError as exc:
+        return FilesystemSample(checked_inodes=True, inode_reason=_stat_reason(exc))
+    except Exception:
+        return FilesystemSample(checked_inodes=True, inode_reason='source_error')
+
+
+def _ext4_files(mount):
+    return read_ext4_files(mount.major, mount.minor, mount.fstype, os.readlink, _read_sysfs_text, os.path.isdir)
+
+
+def _read_sysfs_text(path):
+    return Path(path).read_text(encoding='ascii')
+
+
+def sample_filesystem(mount, statvfs, ext4_files):
+    """statvfs plus, for ext4 only, the sysfs error counter. No directory walk."""
+    try:
+        counted = inodes_from_statvfs(statvfs(mount.mount_point))
+    except OSError as exc:
+        counted = FilesystemSample(checked_inodes=True, inode_reason=_stat_reason(exc))
+    ext4 = None
+    if (mount.fstype or '').lower() == 'ext4' and ext4_files is not None:
+        try:
+            ext4 = ext4_files(mount)
+        except OSError as exc:
+            reason = _sysfs_reason(exc)
+            ext4 = _ext4_gap(reason)
+    return _merge_sample(counted, ext4)
+
+
+def inodes_from_statvfs(stat_result):
+    return inodes_from_counts(getattr(stat_result, 'f_files', None), getattr(stat_result, 'f_ffree', None))
+
+
+def inodes_from_counts(files, free):
+    """`files == 0` means the filesystem does not account inodes. That is not zero free."""
+    if isinstance(files, bool) or not isinstance(files, int):
+        return FilesystemSample(checked_inodes=True, inode_reason='invalid_reading')
+    if files <= 0:
+        return FilesystemSample(checked_inodes=True, inode_reason='unsupported')
+    if isinstance(free, bool) or not isinstance(free, int) or free < 0 or free > files:
+        return FilesystemSample(checked_inodes=True, inode_reason='invalid_reading')
+    return FilesystemSample(checked_inodes=True, inodes_total=files, inodes_free=free)
+
+
+def read_ext4_files(major, minor, fstype, read_link, read_text, is_dir):
+    """Read errors_count and the two error times. Never writes and never calls fsck.
+
+    A non-ext4 filesystem returns None so no series is created. A missing sysfs
+    node is `unavailable`. Permission and a bad integer stay on that field only.
+    """
+    if (fstype or '').lower() != 'ext4':
+        return None
+    if major is None or minor is None:
+        return _ext4_gap('unavailable')
+    link_path = f'/sys/dev/block/{major}:{minor}'
+    try:
+        link = read_link(link_path)
+    except OSError as exc:
+        return _ext4_gap(_sysfs_reason(exc))
+    name = _link_name(link)
+    if name is None:
+        return _ext4_gap('unavailable')
+    base = f'/sys/fs/ext4/{name}'
+    try:
+        present = is_dir(base)
+    except OSError as exc:
+        return _ext4_gap(_sysfs_reason(exc))
+    if not present:
+        return _ext4_gap('unavailable')
+    errors, errors_reason = _read_counter(read_text, f'{base}/errors_count')
+    first, first_reason = _read_counter(read_text, f'{base}/first_error_time')
+    last, last_reason = _read_counter(read_text, f'{base}/last_error_time')
+    return FilesystemSample(
+        checked_ext4=True,
+        ext4_errors=errors, ext4_first_error_time=first, ext4_last_error_time=last,
+        ext4_errors_reason=errors_reason, ext4_first_reason=first_reason,
+        ext4_last_reason=last_reason)
+
+
+def parse_sysfs_counter(text):
+    """Unsigned integer as published by sysfs. Zero is a real reading."""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw or len(raw) > 20 or not raw.isascii() or not raw.isdigit():
+        return None
+    return int(raw)
+
+
+def _read_counter(read_text, path):
+    try:
+        payload = read_text(path)
+    except OSError as exc:
+        return None, _sysfs_reason(exc)
+    if isinstance(payload, bytes):
+        payload = payload.decode('ascii', 'replace')
+    value = parse_sysfs_counter(payload)
+    if value is None:
+        return None, 'source_error'
+    return value, None
+
+
+def _ext4_gap(reason):
+    return FilesystemSample(
+        checked_ext4=True,
+        ext4_errors_reason=reason, ext4_first_reason=reason, ext4_last_reason=reason)
+
+
+def _merge_sample(inodes, ext4):
+    if ext4 is None:
+        return inodes
+    if inodes is None:
+        return ext4
+    return replace(
+        inodes,
+        checked_ext4=ext4.checked_ext4,
+        ext4_errors=ext4.ext4_errors,
+        ext4_first_error_time=ext4.ext4_first_error_time,
+        ext4_last_error_time=ext4.ext4_last_error_time,
+        ext4_errors_reason=ext4.ext4_errors_reason,
+        ext4_first_reason=ext4.ext4_first_reason,
+        ext4_last_reason=ext4.ext4_last_reason)
+
+
+def _pick_inodes(members, chosen):
+    def usable(mount):
+        sample = mount.sample
+        return (
+            sample is not None and sample.checked_inodes and sample.inode_reason is None
+            and sample.inodes_total is not None and sample.inodes_free is not None)
+
+    picked = chosen if chosen is not None and usable(chosen) else next((mount for mount in members if usable(mount)), None)
+    if picked is not None:
+        sample = picked.sample
+        return sample.inodes_total, sample.inodes_free, None, True
+    checked = [mount.sample for mount in members if mount.sample is not None and mount.sample.checked_inodes]
+    if not checked:
+        return None, None, None, False
+    return None, None, checked[0].inode_reason or 'unreadable', True
+
+
+def _pick_ext4(members):
+    checked = [mount.sample for mount in members if mount.sample is not None and mount.sample.checked_ext4]
+    if not checked:
+        return (None, None, None, None, None, None, False)
+
+    def pick(value_name, reason_name):
+        for sample in checked:
+            value = getattr(sample, value_name)
+            reason = getattr(sample, reason_name)
+            if reason is None and value is not None:
+                return value, None
+        return None, getattr(checked[0], reason_name) or 'unavailable'
+
+    errors, errors_reason = pick('ext4_errors', 'ext4_errors_reason')
+    first, first_reason = pick('ext4_first_error_time', 'ext4_first_reason')
+    last, last_reason = pick('ext4_last_error_time', 'ext4_last_reason')
+    return errors, first, last, errors_reason, first_reason, last_reason, True
+
+
+def _link_name(link):
+    text = str(link).replace('\\', '/').rstrip('/')
+    if not text:
+        return None
+    name = text.rsplit('/', 1)[-1]
+    if not name or name in ('.', '..') or '/' in name:
+        return None
+    return name
+
+
+def _stat_reason(exc):
+    if getattr(exc, 'errno', None) in (errno.EACCES, errno.EPERM):
+        return 'permission_denied'
+    return 'unreadable'
+
+
+def _sysfs_reason(exc):
+    err = getattr(exc, 'errno', None)
+    if err in (errno.EACCES, errno.EPERM):
+        return 'permission_denied'
+    if err in (errno.ENOENT, errno.ENOTDIR):
+        return 'unavailable'
+    return 'source_error'

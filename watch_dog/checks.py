@@ -661,6 +661,11 @@ def probe(kind,options,timeout=5,stop=None):
         finally:
             client.close()
         return ProbeResult('ok','reachable','PING / optional SET-GET accepted')
+    if kind=='filesystem':
+        from .filesystem import probe_filesystem
+        baseline=options.get('_baseline')
+        cleaned={key: value for key, value in options.items() if key != '_baseline'}
+        return probe_filesystem(cleaned, baseline)
     if kind=='disk':
         usage=shutil.disk_usage(options['path'])
         pct=100*usage.free/usage.total if usage.total else 0

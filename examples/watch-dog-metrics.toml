@@ -45,10 +45,17 @@ interval_seconds = 5
 enabled = true
 interval_seconds = 5
 
+# Same 60s poll as free space. Inodes, per-mount rw/ro and the ext4 error
+# counter are stored when the OS provides them. No extra settings.
 [volumes]
 enabled = true
 interval_seconds = 60
 
+# Linux reads /proc/diskstats once per poll. In-flight, queue, utilization,
+# discard and flush are stored only when that file has the fields. Partitions
+# stay separate from the parent disk. Rates use the elapsed sample gap.
+# A unique kernel WWID keeps the same device across a port change. The WWID
+# text and serial numbers are not stored. No extra settings.
 [disk]
 enabled = true
 interval_seconds = 5
@@ -70,6 +77,18 @@ enabled = true
 interval_seconds = 30
 # exclude = ["temp:nouveau:0"]
 
+# Read-only smartctl --scan and smartctl -a. No self-test and no disk setting
+# changes. Counters are stored as absolute values; a drop starts a new baseline.
+# The series key stays smart:<path>|<type>. Identity comes from the disk WWID
+# already collected for /dev/<name>. Serial numbers are not stored.
 [smart]
 enabled = true
 interval_seconds = 3600
+
+# Linux PSI for the whole host: /proc/pressure/cpu, memory and io.
+# Leave this off unless enabled is set true. An older file that omits the
+# section does not sample it. cpu full is not stored. avg10/60/300 are the
+# kernel percentages. total_seconds is accumulated stall time, not a rate.
+[pressure]
+enabled = false
+interval_seconds = 5

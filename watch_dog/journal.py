@@ -195,6 +195,14 @@ class Journal:
             maximum, maximum_at = duration_ms, at
         return minimum, minimum_at, maximum, maximum_at, row['duration_sum_ms'] + duration_ms
 
+    def last_detail(self, check_id):
+        row = self.conn.execute(
+            'SELECT detail FROM intervals WHERE check_id=? ORDER BY id DESC LIMIT 1',
+            (check_id,)).fetchone()
+        if row is None:
+            return None
+        return row['detail']
+
     def record(self, spec, result, at, duration_ms, *, commit=True):
         value = stamp(at)
         try:

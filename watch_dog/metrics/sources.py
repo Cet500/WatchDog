@@ -37,6 +37,19 @@ class VolumeInfo:
     free_bytes: int | None
     reason: str | None
     stable: bool
+    mount_modes: tuple[tuple[str, str], ...] = ()
+    inodes_total: int | None = None
+    inodes_free: int | None = None
+    inode_reason: str | None = None
+    inode_checked: bool = False
+    ext4_errors: int | None = None
+    ext4_first_error_time: int | None = None
+    ext4_last_error_time: int | None = None
+    ext4_errors_reason: str | None = None
+    ext4_first_reason: str | None = None
+    ext4_last_reason: str | None = None
+    ext4_checked: bool = False
+    holder: str | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +68,18 @@ class KnownVolume:
     display_path: str
     mount_paths: tuple[str, ...]
     available: float | None
+    reason: str | None
+    metrics: tuple[str, ...] = ('volume.free', 'volume.available')
+
+
+@dataclass(frozen=True)
+class KnownMount:
+    """One mount-point series. `volume.mount_rw` uses 0 for read-only, not for absence."""
+
+    target_id: str
+    display_path: str
+    volume_id: str | None
+    value: float | None
     reason: str | None
 
 
@@ -132,29 +157,49 @@ def host_observations(reading):
     return tuple(items)
 
 
-def plan_volume_observations(include, census, previous):
+def mount_target(path):
+    """Series id of one mount point. Several mounts of one volume stay distinct."""
+    return 'mount:' + path
+
+
+def plan_volume_observations(include, census, previous, known_mounts=()):
     """Decide volume rows for one successful or failed census.
 
     `previous` remembers the id together with every selected mount path, not only
     the display path. A known volume that disappears is closed once on that same
     id. Later polls do not append another zero. A path that is still listed in
     mountinfo but cannot be stated stays a gap, not `missing`.
+
+    Inodes and the ext4 counter stay on the volume id. `volume.mount_rw` is one
+    series per mount point, because flags of the same volume can differ. A gap on
+    one volume does not drop the others. `known_mounts` closes a removed mount
+    once; 0 remains read-only and is never used for absence.
     """
     known = tuple(_as_known(item) for item in previous)
+    remembered = tuple(known_mounts)
     if not census.ok:
         reason = census.reason or 'enumeration_failed'
-        return tuple(
+        points = [
             Observation(metric, None, reason, item.target_id, item.display_path, item.mount_paths)
             for item in known
             if not _confirmed_missing(item)
-            for metric in ('volume.free', 'volume.available'))
+            for metric in _gap_metrics(item)]
+        points.extend(
+            Observation(
+                'volume.mount_rw', None, reason, mount.target_id, mount.display_path, (),
+                _mount_meta(mount.volume_id))
+            for mount in remembered
+            if not _mount_already_missing(mount))
+        return tuple(points)
     points = []
     seen = set()
     covered = set(census.excluded)
+    current_paths = set()
     for volume in census.volumes:
         seen.add(volume.target_id)
         covered.update(volume.mount_points)
         covered.add(volume.display_path)
+        current_paths.update(volume.mount_points)
         mounts = volume.mount_points
         if volume.reason is not None or volume.free_bytes is None:
             reason = volume.reason or 'unreadable'
@@ -165,32 +210,109 @@ def plan_volume_observations(include, census, previous):
                 'volume.free', float(volume.free_bytes), None, volume.target_id, volume.display_path, mounts))
             points.append(Observation(
                 'volume.available', 1.0, None, volume.target_id, volume.display_path, mounts))
+        points.extend(_filesystem_points(volume))
     owners = {}
     for item in known:
         for path in item.mount_paths:
             owners.setdefault(path, item.target_id)
+    closing = set()
     for item in known:
         if item.target_id in seen or not _selected(include, item):
             continue
         if _confirmed_missing(item):
             continue
+        closing.add(item.target_id)
         points.append(Observation(
             'volume.available', 0.0, 'missing', item.target_id, item.display_path, item.mount_paths))
         points.append(Observation(
             'volume.free', None, 'missing', item.target_id, item.display_path, item.mount_paths))
+        for metric in _gap_metrics(item):
+            if metric in ('volume.free', 'volume.available'):
+                continue
+            points.append(Observation(
+                metric, None, 'missing', item.target_id, item.display_path, item.mount_paths))
     if include is not None:
         for path in include:
             if path in covered or path in owners:
                 continue
             points.append(Observation('volume.available', 0.0, 'missing', f'path:{path}', path, (path,)))
             points.append(Observation('volume.free', None, 'missing', f'path:{path}', path, (path,)))
+    wanted = None if include is None else set(include)
+    for mount in remembered:
+        if mount.display_path in current_paths or _mount_already_missing(mount):
+            continue
+        if not _mount_selected(wanted, mount, seen, closing):
+            continue
+        points.append(Observation(
+            'volume.mount_rw', None, 'missing', mount.target_id, mount.display_path, (),
+            _mount_meta(mount.volume_id)))
     return tuple(points)
+
+
+def _filesystem_points(volume):
+    """Inode, ext4 and per-mount mode rows. Unchecked facts add nothing."""
+    points = []
+    identity = (volume.target_id, volume.display_path, volume.mount_points)
+    if volume.inode_checked:
+        if volume.inode_reason or volume.inodes_total is None or volume.inodes_free is None:
+            reason = volume.inode_reason or 'unreadable'
+            points.append(Observation('volume.inodes_total', None, reason, *identity))
+            points.append(Observation('volume.inodes_free', None, reason, *identity))
+        else:
+            points.append(Observation('volume.inodes_total', float(volume.inodes_total), None, *identity))
+            points.append(Observation('volume.inodes_free', float(volume.inodes_free), None, *identity))
+    if volume.ext4_checked:
+        meta = {'fstype': 'ext4'}
+        fields = (
+            ('volume.ext4_errors', volume.ext4_errors, volume.ext4_errors_reason),
+            ('volume.ext4_first_error_time', volume.ext4_first_error_time, volume.ext4_first_reason),
+            ('volume.ext4_last_error_time', volume.ext4_last_error_time, volume.ext4_last_reason),
+        )
+        for metric, value, reason in fields:
+            if reason or value is None:
+                points.append(Observation(metric, None, reason or 'unavailable', *identity, meta))
+            else:
+                points.append(Observation(metric, float(value), None, *identity, meta))
+    for path, mode in volume.mount_modes:
+        points.append(Observation(
+            'volume.mount_rw', 1.0 if mode == 'rw' else 0.0, None,
+            mount_target(path), path, (),
+            {'volume_id': volume.target_id, 'mode': mode}))
+    return points
+
+
+def _gap_metrics(item):
+    extras = [
+        metric for metric in item.metrics
+        if metric not in ('volume.free', 'volume.available', 'volume.mount_rw')]
+    return ('volume.free', 'volume.available', *extras)
+
+
+def _mount_meta(volume_id):
+    if not volume_id:
+        return None
+    return {'volume_id': volume_id}
+
+
+def _mount_already_missing(mount):
+    return mount.value is None and mount.reason == 'missing'
+
+
+def _mount_selected(include, mount, current_ids, closing_ids):
+    if include is None:
+        return True
+    if mount.display_path in include:
+        return True
+    if mount.volume_id and (mount.volume_id in current_ids or mount.volume_id in closing_ids):
+        return True
+    return False
 
 
 def require_psutil(config, importer=None):
     """Fail at startup when a psutil-backed group is enabled and psutil is not installed.
 
-    Volumes and SMART do not use psutil. SMART looks for ``smartctl`` at sample time.
+    Volumes, SMART and PSI do not use psutil. SMART looks for ``smartctl`` at sample time.
+    PSI reads Linux pressure files and does not import psutil.
     """
     needed = [
         group.name for group in config.groups

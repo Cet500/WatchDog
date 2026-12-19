@@ -12,12 +12,15 @@ from ..processes.config import (
 from .document import _plain
 
 
-_BOOLEANS = {'enabled', 'tls', 'roundtrip', 'require_usable', 'require_complete', 'strict_body_limit'}
+_BOOLEANS = {
+    'enabled', 'tls', 'roundtrip', 'require_usable', 'require_complete', 'strict_body_limit',
+    'require_rw', 'ext4_errors',
+}
 _SEQUENCES = {
     'argv', 'env', 'destinations', 'integrity_methods', 'restore_methods',
     'include', 'exclude', 'external', 'docker',
 }
-_CORE_INTS = {'port', 'db', 'allowed_redirects'}
+_CORE_INTS = {'port', 'db', 'allowed_redirects', 'min_free_inodes'}
 _ROOT_ORDER = (
     'project_id', 'journal_path', 'interval_seconds', 'gap_seconds', 'timeout_seconds', 'log_path',
 )
@@ -143,6 +146,22 @@ _HINTS = {
     'path': ('File or directory to watch.', 'Файл или каталог для наблюдения.'),
     'min_free_bytes': ('Warn when fewer bytes are free.', 'Предупреждать, когда свободно меньше байтов.'),
     'min_free_pct': ('Warn when the free share falls below this percent.', 'Предупреждать, когда свободная доля ниже этого процента.'),
+    'min_free_inodes': (
+        'Warn when fewer inodes are free. No tree walk and no write probe.',
+        'Предупреждать, когда свободно меньше inode. Без обхода дерева и пробной записи.',
+    ),
+    'volume': (
+        'Expected volume id at path, such as fs:<uuid>. The parent after unmount does not match.',
+        'Ожидаемый идентификатор тома в path, например fs:<uuid>. Родитель после размонтирования не подходит.',
+    ),
+    'require_rw': (
+        'Require the rw flag of this mount. It does not try to write or fsync.',
+        'Требовать флаг rw этой точки. Запись и fsync не выполняются.',
+    ),
+    'ext4_errors': (
+        'Report growth of the ext4 error counter. A stable count is not a new event.',
+        'Сообщать о росте счётчика ошибок ext4. Стабильное значение не новое событие.',
+    ),
     'max_age_seconds': ('Warn when the heartbeat file is older than this.', 'Предупреждать, когда файл heartbeat старше этого.'),
     'argv': ('Program and arguments, one on each line.', 'Программа и аргументы, по одному на строку.'),
     'env': ('Names of environment variables to pass through.', 'Имена переменных окружения, которые нужно передать.'),
@@ -397,6 +416,7 @@ def _check_rows(session, index):
     order = (
         'id', 'kind', 'enabled', 'interval_seconds', 'timeout_seconds', 'warn_after_ms',
         'host', 'url', 'expected', 'max_body_bytes', 'strict_body_limit', 'allowed_redirects',
+        'path', 'min_free_inodes', 'volume', 'require_rw', 'ext4_errors',
     )
     names = [name for name in order if name in fields]
     names.extend(sorted(fields - set(names)))

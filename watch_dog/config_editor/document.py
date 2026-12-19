@@ -8,7 +8,7 @@ import tomllib
 
 from ..config import ConfigError, config_from_mapping
 from ..metrics.config import (
-    DEFAULT_INTERVALS, MetricsConfigError, metrics_from_mapping,
+    DEFAULT_INTERVALS, MetricsConfigError, group_enabled_by_default, metrics_from_mapping,
 )
 from ..processes.config import (
     DEFAULT_CENSUS_SECONDS, DEFAULT_CENSUS_TIMEOUT, DEFAULT_DOCKER_SECONDS,
@@ -33,6 +33,7 @@ _CHECK_TEMPLATES = {
     'clickhouse': {'url': 'http://127.0.0.1:8123'},
     'elasticsearch': {'url': 'http://127.0.0.1:9200', 'index': 'site'},
     'disk': {'path': '.', 'min_free_pct': 10},
+    'filesystem': {'path': '/', 'min_free_inodes': 1000, 'require_rw': True, 'ext4_errors': False},
     'file': {'path': '.'},
     'heartbeat': {'path': 'heartbeat.json', 'max_age_seconds': 300},
     'command': {'argv': ['python', '-c', 'import sys; sys.exit(0)']},
@@ -244,7 +245,7 @@ class EditSession:
             raise ConfigEditError('unknown metrics group')
         tomlkit = _tomlkit()
         table = tomlkit.table()
-        table.add('enabled', True)
+        table.add('enabled', group_enabled_by_default(name))
         table.add('interval_seconds', DEFAULT_INTERVALS[name])
         self.doc[name] = table
         self._commit(lambda: self.doc.__delitem__(name))

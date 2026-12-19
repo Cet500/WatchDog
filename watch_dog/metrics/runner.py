@@ -9,7 +9,7 @@ from .sources import HostReading, Observation, host_observations, plan_volume_ob
 from .storage import MetricsStorageError
 
 _HOST_GROUPS = frozenset({'cpu', 'memory', 'swap'})
-_FAST_GROUPS = frozenset({'disk', 'swap_activity', 'network', 'cores', 'temperature'})
+_FAST_GROUPS = frozenset({'disk', 'swap_activity', 'network', 'cores', 'temperature', 'pressure'})
 _SLOW_GROUPS = frozenset({'volumes', 'smart'})
 if set(GROUPS) != _HOST_GROUPS | _FAST_GROUPS | _SLOW_GROUPS:
     raise RuntimeError('a metrics group has no poll path')
@@ -131,20 +131,24 @@ def _poll_extended(store, group, extended, config, wall, log):
     counter_reader = getattr(extended, 'read_counters', None) if group.name in ('disk', 'network') else None
     targets = {} if counter_reader is not None else None
     census_ok = True
+    device_sightings = None
     try:
         if counter_reader is None:
             observations = tuple(extended.read(group.name, config, wall))
         else:
             poll = counter_reader(group.name, config, wall)
             observations, targets = poll.observations, poll.targets
+            if group.name == 'disk':
+                device_sightings = tuple(getattr(poll, 'devices', ()) or ())
     except Exception:
         census_ok = False
+        device_sightings = None
         observations = _extended_errors(group.name)
         log.line(f'watch-dog-metrics: {group.name} sample failed')
     try:
         store.commit_poll(
             group.name, slot, group.interval_seconds, int(wall), observations,
-            census_ok=census_ok, counter_targets=targets)
+            census_ok=census_ok, counter_targets=targets, device_sightings=device_sightings)
     except MetricsStorageError:
         log.line(f'watch-dog-metrics: {group.name} sample was not stored')
 
@@ -205,8 +209,15 @@ def _start_volumes(job, store, config, slot, wall, volumes, log):
             log.line('watch-dog-metrics: volume enumeration failed')
         try:
             previous = store.volume_memory()
-            observations = plan_volume_observations(include, census, previous)
-            store.commit_poll('volumes', slot, interval, int(wall), observations, census_ok=census.ok)
+            known_mounts = store.mount_memory() if hasattr(store, 'mount_memory') else ()
+            observations = plan_volume_observations(include, census, previous, known_mounts)
+            placements = None
+            if census.ok:
+                placements = tuple(
+                    (item.target_id, item.mount_points, item.holder) for item in census.volumes)
+            store.commit_poll(
+                'volumes', slot, interval, int(wall), observations,
+                census_ok=census.ok, volume_placements=placements)
         except MetricsStorageError:
             log.line('watch-dog-metrics: volume sample was not stored')
 

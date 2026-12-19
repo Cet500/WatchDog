@@ -84,6 +84,18 @@ enabled = false
 url = "http://127.0.0.1:9200"
 index = "site"
 
+# Mount identity, rw and free inodes. Disabled: it does not write or walk the tree.
+# ext4_errors reports a growing counter only. A stable non-zero count is not an event.
+[[checks]]
+id = "filesystem"
+kind = "filesystem"
+enabled = false
+path = "/"
+volume = "fs:example"
+require_rw = true
+min_free_inodes = 1000
+ext4_errors = true
+
 # Opt-in reader of DataSaver's public health JSON. It does not start a backup.
 [[checks]]
 id = "datasaver"

@@ -39,6 +39,7 @@ KINDS = {
     'clickhouse': {'url', 'username', 'password_env', 'ca_file'},
     'elasticsearch': {'url', 'index', 'username', 'password_env', 'ca_file'},
     'disk': {'path', 'min_free_bytes', 'min_free_pct'},
+    'filesystem': {'path', 'min_free_inodes', 'volume', 'require_rw', 'ext4_errors'},
     'file': {'path'},
     'heartbeat': {'path', 'max_age_seconds'},
     'command': {'argv', 'env', 'cwd'},
@@ -111,6 +112,12 @@ def _body_limit(value, field):
         return 'auto'
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ConfigError(f'{field}: positive integer or "auto" required')
+    return value
+
+
+def _whole_count(value, field):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ConfigError(f'{field}: whole number >= 0 required')
     return value
 
 
@@ -287,6 +294,29 @@ def config_from_mapping(data, path, *, require_runtime=True):
         if kind in ('disk', 'file', 'heartbeat', 'datasaver'):
             p = options.get('path', '.') if kind == 'disk' else options.get('path')
             options['path'] = str((path.parent / text(p, 'check.path')).resolve())
+        if kind == 'filesystem':
+            from .metrics.config import MetricsConfigError, normalize_mount_path
+            try:
+                options['path'] = normalize_mount_path(options.get('path'), f'checks.{cid}.path')
+            except MetricsConfigError as exc:
+                raise ConfigError(str(exc)) from None
+            if 'min_free_inodes' in options:
+                options['min_free_inodes'] = _whole_count(
+                    options['min_free_inodes'], f'checks.{cid}.min_free_inodes')
+            if 'volume' in options:
+                options['volume'] = text(options['volume'], f'checks.{cid}.volume')
+            for field in ('require_rw', 'ext4_errors'):
+                if field in options and not isinstance(options[field], bool):
+                    raise ConfigError(f'checks.{cid}.{field} must be boolean')
+            watching = (
+                'min_free_inodes' in options
+                or 'volume' in options
+                or options.get('require_rw') is True
+                or options.get('ext4_errors') is True
+            )
+            if not watching:
+                raise ConfigError(
+                    f'check {cid}: filesystem check needs an explicit condition')
         if kind == 'datasaver':
             text(options.get('project_id'), 'check.project_id')
             text(options.get('instance_id'), 'check.instance_id')

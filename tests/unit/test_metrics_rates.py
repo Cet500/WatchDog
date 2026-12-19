@@ -41,9 +41,24 @@ class RateTests(unittest.TestCase):
         restarted = disk_observations(book, [('sda', _disk(50, 0, 0, 0, 1, 0))], 1012)
         self.assertEqual(restarted[0].value, 25)
         stuck = disk_observations(book, [('sda', _disk(80, 0, 0, 0, 3, 0))], 1014)
-        self.assertEqual(
-            [item.metric for item in stuck],
-            ['disk.read_bytes_per_second', 'disk.write_bytes_per_second'])
+        stuck_names = [item.metric for item in stuck]
+        self.assertEqual(stuck_names[:2], [
+            'disk.read_bytes_per_second', 'disk.write_bytes_per_second'])
+        self.assertNotIn('disk.read_latency_seconds', stuck_names)
+        self.assertNotIn('disk.read_time_seconds', stuck_names)
+        self.assertNotIn('disk.read_time_completions', stuck_names)
+        stuck_by_metric = {item.metric: item for item in stuck}
+        self.assertEqual(stuck_by_metric['disk.read_completions'].value, 2)
+        self.assertEqual(stuck_by_metric['disk.write_completions'].value, 0)
+        self.assertEqual(stuck_by_metric['disk.write_time_seconds'].value, 0)
+
+    def test_disk_read_latency_is_not_clipped_by_the_poll_period(self):
+        book = RateBook()
+        self.assertEqual(disk_observations(book, [('sda', _disk(100, 50, 10, 20, 2, 1))], 1000), ())
+        points = disk_observations(book, [('sda', _disk(100, 50, 24294, 20, 4, 1))], 1005)
+        by_metric = {item.metric: item for item in points}
+        self.assertEqual(by_metric['disk.read_latency_seconds'].value, 12.142)
+        self.assertNotIn('disk.write_latency_seconds', by_metric)
 
     def test_one_reset_disk_does_not_drop_another(self):
         book = RateBook()
@@ -693,7 +708,8 @@ class RateTests(unittest.TestCase):
 
         config = SimpleNamespace(disk_include=None, network_include=None, network_external=None, network_docker=None)
         sources = ExtendedSources()
-        with patch.object(psutil, 'disk_io_counters', disk_io_counters), \
+        with patch.object(sys, 'platform', 'win32'), \
+                patch.object(psutil, 'disk_io_counters', disk_io_counters), \
                 patch.object(psutil, 'net_io_counters', net_io_counters):
             disks['sda'] = disk(200)
             self.assertEqual(sources.read('disk', config, 0), ())

@@ -1,4 +1,4 @@
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -32,7 +32,7 @@ def child_env(spec):
 def run_check(spec,stop=None):
     start=time.monotonic()
     ping_duration=None
-    if spec.kind in ('disk','file','heartbeat','ping'):
+    if spec.kind in ('disk','file','heartbeat','ping','filesystem'):
         # Ping stays in-process: one ICMP gate serializes echoes across threads,
         # and a worker process would only add startup noise around the RTT.
         from . import checks as checks_mod
@@ -96,7 +96,7 @@ def _pass(config,journal,stop):
     for spec in config.checks:
         if stop.is_set(): break
         if spec.enabled:
-            result,duration=run_check(spec,stop)
+            result,duration=run_check(_with_baseline(journal, spec),stop)
         else:
             result,duration=ProbeResult('disabled','config_disabled',''),None
         if stop.is_set(): break  # Planned shutdown is not a service failure.
@@ -164,7 +164,20 @@ def _reap(inflight, journal, done):
     return wrote
 
 
+def _with_baseline(journal, spec):
+    """Pass the previous detail into a filesystem check without changing its definition."""
+    if journal is None or spec.kind != 'filesystem':
+        return spec
+    detail = journal.last_detail(spec.id)
+    if not detail:
+        return spec
+    options = dict(spec.options)
+    options['_baseline'] = detail
+    return replace(spec, options=options)
+
+
 def _spawn(spec, inflight, stop, execute, done, clock, on_start, journal=None, inline=False):
+    spec = _with_baseline(journal, spec)
     if inline:
         if on_start is not None:
             on_start(spec, clock.monotonic())

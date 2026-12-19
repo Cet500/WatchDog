@@ -1,4 +1,4 @@
-"""OS readings for disk, swap activity, network, cores, temperature and SMART.
+"""OS readings for disk, swap activity, network, cores, temperature, SMART and PSI.
 
 Cores use ``cpu_times`` and their own baseline. That stays independent of the
 aggregate ``cpu_percent`` primer in the host reader.
@@ -14,8 +14,10 @@ import sys
 
 from .rates import (
     CoreBook, RateBook, core_observations, disk_observations, is_loopback, network_observations,
-    scan_devices, smart_points, split_cpu_time, swap_observations, temperature_observations,
+    parse_diskstats, scan_devices, smart_points, split_cpu_time, swap_observations,
+    temperature_observations,
 )
+from .pressure import read_pressure
 from .sources import Observation
 
 _SMART_LIMIT = 32
@@ -31,6 +33,7 @@ _OPEN_DENIED = re.compile(
 class CounterPoll:
     observations: tuple[Observation, ...]
     targets: dict[str, bool]
+    devices: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,8 @@ class ExtendedSources:
             return temperature_observations(_temperatures(), include_missing=True)
         if group == 'smart':
             return self.read_smart().observations
+        if group == 'pressure':
+            return read_pressure()
         raise KeyError(group)
 
     def read_smart(self):
@@ -74,7 +79,10 @@ class ExtendedSources:
             if group == 'disk':
                 devices = _disk_devices()
                 selected = _select(devices, config.disk_include, _is_loop_disk)
+                if sys.platform == 'linux':
+                    selected = _label_disks(selected)
                 points = disk_observations(self._rates, selected, at)
+                sightings = _disk_sightings(selected)
             else:
                 devices = _network_devices()
                 links = _linux_links()
@@ -86,8 +94,10 @@ class ExtendedSources:
         except Exception:
             self._rates.drop_absent(prefix, ())
             raise
-        active = {name for name, _ in selected}
-        return CounterPoll(points, {name: name in active for name, _ in devices})
+        active = {item[0] for item in selected}
+        return CounterPoll(
+            points, {name: name in active for name, _ in devices},
+            sightings if group == 'disk' else ())
 
 
 def _select(devices, include, default_excluded):
@@ -228,9 +238,27 @@ def collect_smart(run):
     return _poll_smart(run).observations
 
 
+_SMART_BLOCKED = frozenset({
+    '-t', '--test', '-s', '--set', '--smart', '-X', '--abort', '-C', '--captive',
+    '--offlineauto', '--saveauto',
+})
+
+
+def _assert_smart_read(args):
+    """Hourly SMART is a read. Self-tests and device settings are never sent."""
+    for arg in args:
+        if not isinstance(arg, str):
+            raise ValueError('smartctl argument is not text')
+        head = arg.split('=', 1)[0]
+        if head in _SMART_BLOCKED or head.startswith('--test') or head.startswith('--set'):
+            raise ValueError('smartctl self-test and device settings are not used')
+
+
 def _poll_smart(run):
     try:
-        payload = json.loads(run(['--scan', '-j']))
+        args = ['--scan', '-j']
+        _assert_smart_read(args)
+        payload = json.loads(run(args))
     except Exception:
         payload = None
     devices = scan_devices(payload) if _smart_read_error(payload) is None else None
@@ -270,6 +298,7 @@ def _poll_smart(run):
 
 def _smart_report(run, args):
     try:
+        _assert_smart_read(args)
         payload = json.loads(run(args))
     except _SmartOpenDenied:
         return None, 'permission_denied'
@@ -311,13 +340,133 @@ def _smart_identity(name, dev_type):
     return f'smart:{name}|{dev_type}', f'{name} {dev_type}'
 
 
+def _label_disks(devices):
+    """Attach a WWID and, for a partition, its holder. Counters already come from one diskstats read."""
+    labeled = []
+    for item in devices:
+        if len(item) >= 3:
+            labeled.append(item)
+            continue
+        name, counters = item[0], item[1]
+        labeled.append((
+            name, counters, read_disk_identity(_SYS_BLOCK, name), read_disk_holder(_SYS_BLOCK, name)))
+    return labeled
+
+
+def _disk_sightings(selected):
+    """Name, WWID, connection and holder for the identity ledger.
+
+    The WWID stays in the collector. Storage keeps only an opaque host key.
+    """
+    sightings = []
+    for item in selected:
+        name = item[0]
+        token = item[2] if len(item) >= 3 else None
+        holder = item[3] if len(item) >= 4 else None
+        connection = None
+        if sys.platform == 'linux':
+            connection = read_disk_connection(_SYS_BLOCK, holder or name)
+        sightings.append((name, token, connection, holder))
+    return tuple(sightings)
+
+
+def read_disk_identity(sys_block, name):
+    """WWID of a block device, or None.
+
+    Partitions use the holder's WWID. A serial number is not opened and is not
+    returned. The token stays in the rate baseline; it is not a series field.
+    """
+    block = Path(sys_block) / name
+    try:
+        partitioned = (block / 'partition').is_file()
+    except OSError:
+        return None
+    if partitioned:
+        try:
+            holder = block.resolve().parent
+        except OSError:
+            return None
+    else:
+        holder = block
+    for relative in ('wwid', Path('device') / 'wwid'):
+        token = _wwid_text(holder / relative)
+        if token:
+            return token
+    return None
+
+
+def read_disk_holder(sys_block, name):
+    """Kernel name of the whole disk that contains a partition, or None.
+
+    A whole disk returns None. The serial attribute is not opened.
+    """
+    block = Path(sys_block) / name
+    try:
+        if not (block / 'partition').is_file():
+            return None
+        holder = block.resolve().parent.name
+    except OSError:
+        return None
+    if not holder or holder == name or len(holder) > 128:
+        return None
+    return holder
+
+
+def read_disk_connection(sys_block, name):
+    """Directory name of the kernel device link, such as a SCSI address.
+
+    This is the attachment, not an identifier. A serial file is not opened.
+    """
+    block = Path(sys_block) / name
+    try:
+        if (block / 'partition').is_file():
+            block = block.resolve().parent
+        link = block / 'device'
+        if not link.exists():
+            return None
+        target = link.resolve().name
+    except OSError:
+        return None
+    if not target or target in {name, 'device', 'block'} or len(target) > 128:
+        return None
+    if any(char in target for char in '\x00\r\n/\\'):
+        return None
+    return target
+
+
+def _wwid_text(path):
+    try:
+        raw = path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    token = raw.strip()
+    if not token or len(token) > 256 or any(char in token for char in '\x00\r\n'):
+        return None
+    return token
+
+
+def _read_proc_diskstats():
+    return Path('/proc/diskstats').read_text(encoding='utf-8', errors='replace')
+
+
 def _disk_devices():
+    if sys.platform == 'linux':
+        try:
+            text = _read_proc_diskstats()
+        except OSError as exc:
+            raise OSError('disk counters are unavailable') from exc
+        parsed = parse_diskstats(text)
+        if parsed is None:
+            raise OSError('disk counters are unavailable')
+        return parsed
     import psutil
     raw = psutil.disk_io_counters(perdisk=True, nowrap=False)
     if raw is None:
         raise OSError('disk counters are unavailable')
     devices = []
     for name, item in raw.items():
+        # busy_time and merged counts are not mapped: on platforms without
+        # diskstats a zero there is not a measured idle device.
         devices.append((str(name), {
             'read_bytes': item.read_bytes,
             'write_bytes': item.write_bytes,

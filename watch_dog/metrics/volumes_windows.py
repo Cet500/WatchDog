@@ -19,6 +19,7 @@ class DriveRecord:
     volume_guid: str | None = None
     free_bytes: int | None = None
     read_error: str | None = None
+    read_only: bool | None = None
 
 
 def classify_drives(drives, include):
@@ -51,8 +52,12 @@ def drives_to_measure(drives, include):
     return tuple(chosen)
 
 
-def census_from_drives(drives, include, free_bytes):
-    """Fill free space only for `drives_to_measure`, then classify."""
+def census_from_drives(drives, include, free_bytes, read_only=None):
+    """Fill free space only for `drives_to_measure`, then classify.
+
+    `read_only` is the volume flag, not a write probe. A failure leaves the mode
+    unknown and does not drop the free-space reading.
+    """
     chosen = {(drive.letter.upper(), drive.volume_guid) for drive in drives_to_measure(drives, include)}
     filled = []
     for drive in drives:
@@ -61,8 +66,15 @@ def census_from_drives(drives, include, free_bytes):
             continue
         if (drive.letter.upper(), drive.volume_guid) not in chosen:
             continue
-        free, error = free_bytes(f'{drive.letter.upper()}:\\')
-        filled.append(DriveRecord(drive.letter, drive.drive_type, drive.volume_guid, free, error))
+        path = f'{drive.letter.upper()}:\\'
+        free, error = free_bytes(path)
+        flag = None
+        if read_only is not None:
+            try:
+                flag = read_only(path)
+            except Exception:
+                flag = None
+        filled.append(DriveRecord(drive.letter, drive.drive_type, drive.volume_guid, free, error, flag))
     return classify_drives(filled, include)
 
 
@@ -74,7 +86,8 @@ def census_windows(include):
     except OSError:
         return VolumeCensus(False, 'enumeration_failed', (), ())
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    return census_from_drives(drives, include, lambda path: _free_bytes(kernel, path))
+    return census_from_drives(
+        drives, include, lambda path: _free_bytes(kernel, path), lambda path: _read_only(kernel, path))
 
 
 def _buckets(drives):
@@ -83,6 +96,12 @@ def _buckets(drives):
         key = ('vol', drive.volume_guid) if drive.volume_guid else ('letter', drive.letter.upper())
         buckets.setdefault(key, []).append(drive)
     return buckets
+
+
+def drive_volume_id(drive):
+    if drive.volume_guid:
+        return f'vol:{drive.volume_guid}', True
+    return f'letter:{drive.letter.upper()}', False
 
 
 def _group(drives):
@@ -97,11 +116,18 @@ def _group(drives):
         else:
             target, stable = f'letter:{key[1]}', False
         readable = [drive for drive in members if drive.read_error is None and drive.free_bytes is not None]
+        modes = tuple(
+            (f'{drive.letter.upper()}:\\', 'ro' if drive.read_only else 'rw')
+            for drive in members if drive.read_only is not None)
+        inode_checked = bool(readable)
         if not readable:
             reason = next((drive.read_error for drive in members if drive.read_error), 'unreadable')
-            volumes.append(VolumeInfo(target, display, paths, None, reason, stable))
+            volumes.append(VolumeInfo(
+                target, display, paths, None, reason, stable, mount_modes=modes))
         else:
-            volumes.append(VolumeInfo(target, display, paths, int(readable[0].free_bytes), None, stable))
+            volumes.append(VolumeInfo(
+                target, display, paths, int(readable[0].free_bytes), None, stable,
+                mount_modes=modes, inode_reason='unsupported', inode_checked=inode_checked))
     return tuple(volumes)
 
 
@@ -129,6 +155,18 @@ def _volume_guid(kernel, path):
         return None
     match = _GUID.search(name.value)
     return match.group(1).lower() if match else None
+
+
+def _read_only(kernel, path):
+    """FILE_READ_ONLY_VOLUME. None when the flag cannot be read. This does not write."""
+    try:
+        flags = ctypes.c_uint()
+        ok = kernel.GetVolumeInformationW(path, None, 0, None, None, ctypes.byref(flags), None, 0)
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+    if not ok:
+        return None
+    return bool(flags.value & 0x00080000)
 
 
 def _free_bytes(kernel, path):

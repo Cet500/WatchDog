@@ -1,19 +1,86 @@
 """Metrics SQLite: one writer, numeric windows, and the public views."""
+from dataclasses import replace
 import json
+import math
 import sqlite3
 import threading
 
 from ..journal import JournalError
 from ..lock import WriterLock
 from ..storage import connect_database
-from .config import PRODUCT_ID, SCHEMA_VERSION, SERIES_BY_GROUP, UNITS, Stage, effective_stages
+from .config import (
+    PRODUCT_ID, SCHEMA_VERSION, SERIES_BY_GROUP, SMART_CUMULATIVE, UNITS, Stage, effective_stages,
+)
 from .rates import is_loopback
 from .retention import BATCH_PARENTS, deletable
-from .sources import KnownVolume, Observation
+from .identity import (
+    DeviceBinding, IdentityLedger, SmartLink, VolumeLink, fold_disks, fold_smart, fold_volumes,
+    smart_block_name, span_at,
+)
+from .sources import KnownMount, KnownVolume, Observation
 
 
 class MetricsStorageError(RuntimeError):
     pass
+
+
+_IDENTITY_TABLES = (
+    '''CREATE TABLE IF NOT EXISTS device_bindings(
+        binding_id INTEGER PRIMARY KEY,
+        device_key TEXT NOT NULL,
+        source TEXT NOT NULL,
+        system_name TEXT NOT NULL,
+        connection TEXT,
+        seen_from INTEGER NOT NULL,
+        confirmed_at INTEGER NOT NULL,
+        seen_until INTEGER,
+        reliable INTEGER NOT NULL,
+        boundary INTEGER NOT NULL,
+        span_id TEXT NOT NULL)''',
+    '''CREATE TABLE IF NOT EXISTS device_volumes(
+        volume_id TEXT NOT NULL,
+        mount_path TEXT NOT NULL,
+        device_key TEXT,
+        source TEXT NOT NULL,
+        system_name TEXT,
+        connection TEXT,
+        seen_from INTEGER NOT NULL,
+        confirmed_at INTEGER NOT NULL,
+        seen_until INTEGER,
+        reliable INTEGER NOT NULL,
+        boundary INTEGER NOT NULL,
+        span_id TEXT NOT NULL,
+        series_target TEXT NOT NULL)''',
+    '''CREATE TABLE IF NOT EXISTS device_smart(
+        series_target TEXT NOT NULL,
+        device_key TEXT NOT NULL,
+        source TEXT NOT NULL,
+        system_name TEXT,
+        connection TEXT,
+        seen_from INTEGER NOT NULL,
+        confirmed_at INTEGER NOT NULL,
+        seen_until INTEGER,
+        reliable INTEGER NOT NULL,
+        boundary INTEGER NOT NULL,
+        span_id TEXT NOT NULL)''',
+    '''CREATE TABLE IF NOT EXISTS smart_counters(
+        metric TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        value REAL NOT NULL,
+        span_id TEXT,
+        device_key TEXT,
+        observed_at INTEGER NOT NULL,
+        PRIMARY KEY(metric, target_id))''',
+    '''CREATE TABLE IF NOT EXISTS smart_baselines(
+        metric TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        observed_at INTEGER NOT NULL,
+        value REAL NOT NULL,
+        span_id TEXT,
+        device_key TEXT,
+        reason TEXT NOT NULL,
+        PRIMARY KEY(metric, target_id, observed_at))''',
+)
 
 
 _SCHEMA = (
@@ -51,8 +118,11 @@ _SCHEMA = (
         PRIMARY KEY(target_id, mount_path))''',
     'CREATE INDEX windows_by_metric_width ON windows(metric, bucket_seconds, bucket_start)',
     'CREATE INDEX windows_by_start ON windows(bucket_start)',
+    *_IDENTITY_TABLES,
 )
 _VIEWS = (
+    'DROP VIEW IF EXISTS metrics_smart_baselines_v1',
+    'DROP VIEW IF EXISTS metrics_device_links_v1',
     'DROP VIEW IF EXISTS metrics_latest_details_v1',
     'DROP VIEW IF EXISTS metrics_series_v1',
     'DROP VIEW IF EXISTS metrics_latest_v1',
@@ -82,6 +152,27 @@ _VIEWS = (
                value_min AS "min", value_max AS "max", value_sum AS "sum",
                sample_count AS "count", CAST(value_sum AS REAL) / sample_count AS average
         FROM windows''',
+    '''CREATE VIEW metrics_device_links_v1 AS
+        SELECT 'disk' AS kind, device_key, source, system_name, connection,
+               seen_from, confirmed_at, seen_until, reliable, boundary, span_id,
+               'disk:' || system_name AS series_target,
+               NULL AS volume_id, NULL AS mount_path
+        FROM device_bindings
+        UNION ALL
+        SELECT 'volume' AS kind, device_key, source, system_name, connection,
+               seen_from, confirmed_at, seen_until, reliable, boundary, span_id,
+               series_target, volume_id, mount_path
+        FROM device_volumes
+        UNION ALL
+        SELECT 'smart' AS kind, device_key, source, system_name, connection,
+               seen_from, confirmed_at, seen_until, reliable, boundary, span_id,
+               series_target, NULL AS volume_id, NULL AS mount_path
+        FROM device_smart''',
+    '''CREATE VIEW metrics_smart_baselines_v1 AS
+        SELECT metric, target_id, observed_at,
+               strftime('%Y-%m-%dT%H:%M:%SZ', observed_at, 'unixepoch') AS observed_at_utc,
+               value, span_id, device_key, reason
+        FROM smart_baselines''',
 )
 _KIND_MESSAGES = {
     'service': 'refusing the service journal',
@@ -132,11 +223,18 @@ class MetricsStore:
         self.close()
 
     def commit_poll(self, group, slot, interval, observed_at, observations, *,
-                    census_ok=True, counter_targets=None, smart_targets=None):
+                    census_ok=True, counter_targets=None, smart_targets=None,
+                    device_sightings=None, volume_placements=None):
         def work():
             if interval <= 0 or slot % interval != 0:
                 raise MetricsStorageError('slot is not aligned to the collection period')
-            points = self._temperature_poll(observations, census_ok) if group == 'temperature' else observations
+            if group == 'temperature':
+                points = self._temperature_poll(observations, census_ok)
+            elif group == 'smart':
+                points = self._annotate_smart(
+                    observations, census_ok, observed_at, slot, interval, smart_targets)
+            else:
+                points = observations
             for observation in points:
                 self._observe(observation, slot, interval, observed_at)
             if counter_targets is not None:
@@ -147,6 +245,10 @@ class MetricsStore:
             if group == 'volumes' and not failed:
                 self._remember_mounts(observations)
                 self._retire_finished_volumes()
+            if device_sightings is not None:
+                self._apply_disk_identity(device_sightings, observed_at)
+            if volume_placements is not None:
+                self._apply_volume_identity(volume_placements, observed_at)
             self._set_cursor(group, slot)
         self._tx(work)
 
@@ -178,11 +280,37 @@ class MetricsStore:
             for row in self.conn.execute(
                     'SELECT target_id, mount_path FROM volume_mounts ORDER BY mount_path'):
                 mounts.setdefault(row['target_id'], []).append(row['mount_path'])
+            metrics = {}
+            for row in self.conn.execute(
+                    '''SELECT target_id, metric FROM latest
+                       WHERE metric LIKE 'volume.%' AND target_id NOT LIKE 'mount:%'
+                       ORDER BY metric'''):
+                metrics.setdefault(row['target_id'], []).append(row['metric'])
             remembered = []
             for row in rows:
                 paths = tuple(mounts.get(row['target_id']) or ((row['display_path'],) if row['display_path'] else ()))
                 remembered.append(KnownVolume(
-                    row['target_id'], row['display_path'], paths, row['value'], row['reason']))
+                    row['target_id'], row['display_path'], paths, row['value'], row['reason'],
+                    tuple(metrics.get(row['target_id']) or ('volume.free', 'volume.available'))))
+            return tuple(remembered)
+
+    def mount_memory(self):
+        with self._write:
+            rows = self.conn.execute(
+                '''SELECT target_id, display_path, value, reason, details FROM latest
+                   WHERE metric='volume.mount_rw' ORDER BY target_id''')
+            remembered = []
+            for row in rows:
+                volume_id = None
+                if row['details']:
+                    try:
+                        payload = json.loads(row['details'])
+                    except (TypeError, ValueError):
+                        payload = None
+                    if isinstance(payload, dict) and isinstance(payload.get('volume_id'), str):
+                        volume_id = payload['volume_id']
+                remembered.append(KnownMount(
+                    row['target_id'], row['display_path'], volume_id, row['value'], row['reason']))
             return tuple(remembered)
 
     def windows(self):
@@ -335,6 +463,103 @@ class MetricsStore:
                 Observation(row['metric'], None, reason, target, row['display_path'], metadata=metadata),
                 observed_at)
 
+    def _annotate_smart(self, observations, census_ok, observed_at, slot, interval, targets):
+        """Record which device a SMART series belongs to, and where a counter restarts.
+
+        Cumulative series keep the absolute reading. The first reading, a decrease,
+        or a different identity span is a baseline: it is not a count of new events.
+        """
+        ledger = self._load_ledger()
+        if targets is not None:
+            updated = fold_smart(ledger, targets, observed_at, census_ok=census_ok)
+            if updated != ledger:
+                self._save_ledger(updated)
+                ledger = updated
+        if not census_ok:
+            return observations
+        links = {
+            link.series_target: link
+            for link in ledger.smart if link.seen_until is None}
+        annotated = []
+        for observation in observations:
+            link = links.get(observation.target_id)
+            meta = dict(observation.metadata or {})
+            if link is not None:
+                meta['span_id'] = link.span_id
+                meta['device_key'] = link.device_key
+                meta['source'] = link.source
+            already = self.conn.execute(
+                '''SELECT 1 FROM windows
+                   WHERE metric=? AND target_id=? AND bucket_start=? AND bucket_seconds=?''',
+                (observation.metric, observation.target_id, slot, interval)).fetchone()
+            if (
+                already is None
+                and observation.metric in SMART_CUMULATIVE
+                and observation.reason is None
+                and observation.value is not None
+                and math.isfinite(observation.value)
+            ):
+                reason = self._smart_baseline(ledger, observation, link, slot)
+                meta['baseline'] = reason is not None
+                if reason is not None:
+                    meta['baseline_reason'] = reason
+                    self.conn.execute(
+                        '''INSERT INTO smart_baselines(
+                               metric, target_id, observed_at, value, span_id, device_key, reason)
+                           VALUES(?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(metric, target_id, observed_at) DO NOTHING''',
+                        (
+                            observation.metric, observation.target_id, slot, float(observation.value),
+                            None if link is None else link.span_id,
+                            None if link is None else link.device_key, reason,
+                        ))
+                self.conn.execute(
+                    '''INSERT INTO smart_counters(
+                           metric, target_id, value, span_id, device_key, observed_at)
+                       VALUES(?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(metric, target_id) DO UPDATE SET
+                         value=excluded.value, span_id=excluded.span_id,
+                         device_key=excluded.device_key, observed_at=excluded.observed_at
+                       WHERE excluded.observed_at >= smart_counters.observed_at''',
+                    (
+                        observation.metric, observation.target_id, float(observation.value),
+                        None if link is None else link.span_id,
+                        None if link is None else link.device_key, slot,
+                    ))
+            annotated.append(replace(observation, metadata=meta or None))
+        return tuple(annotated)
+
+    def _smart_baseline(self, ledger, observation, link, slot):
+        row = self.conn.execute(
+            '''SELECT value, span_id FROM smart_counters
+               WHERE metric=? AND target_id=?''',
+            (observation.metric, observation.target_id)).fetchone()
+        if row is not None:
+            previous_value = float(row['value'])
+            previous_span = row['span_id']
+        else:
+            previous_value, previous_span = self._legacy_smart_value(
+                ledger, observation.metric, observation.target_id, slot)
+        if previous_value is None:
+            return 'first'
+        current_span = None if link is None else link.span_id
+        if previous_span is not None and previous_span != current_span:
+            return 'identity'
+        if float(observation.value) < previous_value:
+            return 'decrease'
+        return None
+
+    def _legacy_smart_value(self, ledger, metric, target, slot):
+        row = self.conn.execute(
+            '''SELECT value_min, value_max, sample_count, bucket_start FROM windows
+               WHERE metric=? AND target_id=? AND bucket_start < ?
+               ORDER BY bucket_start DESC LIMIT 1''',
+            (metric, target, slot)).fetchone()
+        if row is None or int(row['sample_count']) != 1 or float(row['value_min']) != float(row['value_max']):
+            return None, None
+        return float(row['value_min']), span_at(
+            ledger, target, smart_block_name(target), int(row['bucket_start']))
+
     def _reconcile_smart(self, observations, targets, census_ok, observed_at):
         observed = {(point.metric, point.target_id) for point in observations}
         health = {point.target_id: point.reason for point in observations if point.metric == 'smart.passed'}
@@ -430,6 +655,8 @@ class MetricsStore:
             '''CREATE INDEX IF NOT EXISTS windows_by_metric_width
                ON windows(metric, bucket_seconds, bucket_start)''')
         self.conn.execute('CREATE INDEX IF NOT EXISTS windows_by_start ON windows(bucket_start)')
+        for statement in _IDENTITY_TABLES:
+            self.conn.execute(statement)
 
     def _rollup_stage(self, metric, child, parent, now, remaining):
         """Aggregate and absorb up to `remaining` parents in one transaction.
@@ -543,18 +770,151 @@ class MetricsStore:
                 [(observation.target_id, path) for path in observation.mount_points])
 
     def _retire_finished_volumes(self):
+        """Drop a confirmed-missing volume once its free/available windows are gone.
+
+        The pair stays together while either window remains, as before. Inode and
+        ext4 rows of that volume go with it when they have no windows of their own.
+        A missing mount point has no numeric window; its latest row stays so the
+        removal is not written again.
+        """
+        pair = ('volume.free', 'volume.available')
+        extras = tuple(
+            metric for metric in SERIES_BY_GROUP['volumes']
+            if metric not in pair and metric != 'volume.mount_rw')
         rows = list(self.conn.execute(
             '''SELECT target_id FROM latest
-               WHERE metric='volume.available' AND value=0 AND reason='missing'
-                 AND target_id NOT IN (
-                     SELECT target_id FROM windows
-                     WHERE metric IN ('volume.free', 'volume.available'))'''))
+               WHERE metric='volume.available' AND value=0 AND reason='missing' '''))
         for row in rows:
+            target = row['target_id']
+            if self._has_volume_windows(target, pair):
+                continue
+            for metric in (*pair, *extras):
+                if self._has_volume_windows(target, (metric,)):
+                    continue
+                self.conn.execute(
+                    'DELETE FROM latest WHERE target_id=? AND metric=?', (target, metric))
+            left = self.conn.execute(
+                'SELECT 1 FROM latest WHERE target_id=? LIMIT 1', (target,)).fetchone()
+            if left is None:
+                self.conn.execute('DELETE FROM volume_mounts WHERE target_id=?', (target,))
+
+    def _has_volume_windows(self, target, metrics):
+        binds = ','.join('?' for _ in metrics)
+        return self.conn.execute(
+            f'SELECT 1 FROM windows WHERE target_id=? AND metric IN ({binds}) LIMIT 1',
+            (target, *metrics)).fetchone() is not None
+
+    def _apply_disk_identity(self, sightings, observed_at):
+        ledger = self._load_ledger()
+        updated = fold_disks(ledger, sightings, observed_at, census_ok=True)
+        if updated != ledger:
+            self._save_ledger(updated)
+
+    def _apply_volume_identity(self, placements, observed_at):
+        ledger = self._load_ledger()
+        updated = fold_volumes(ledger, placements, observed_at, census_ok=True)
+        if updated != ledger:
+            self._save_ledger(updated)
+
+    def _load_ledger(self):
+        bindings = tuple(
+            DeviceBinding(
+                row['device_key'], row['source'], row['system_name'], row['connection'],
+                int(row['seen_from']), int(row['confirmed_at']),
+                None if row['seen_until'] is None else int(row['seen_until']),
+                bool(row['reliable']), bool(row['boundary']), row['span_id'])
+            for row in self.conn.execute(
+                '''SELECT device_key, source, system_name, connection, seen_from, confirmed_at,
+                          seen_until, reliable, boundary, span_id
+                   FROM device_bindings
+                   ORDER BY seen_from, system_name, device_key, span_id, binding_id'''))
+        volumes = tuple(
+            VolumeLink(
+                row['volume_id'], row['mount_path'], row['device_key'], row['source'],
+                row['system_name'], row['connection'], int(row['seen_from']), int(row['confirmed_at']),
+                None if row['seen_until'] is None else int(row['seen_until']),
+                bool(row['reliable']), bool(row['boundary']), row['span_id'], row['series_target'])
+            for row in self.conn.execute(
+                '''SELECT volume_id, mount_path, device_key, source, system_name, connection,
+                          seen_from, confirmed_at, seen_until, reliable, boundary, span_id, series_target
+                   FROM device_volumes
+                   ORDER BY volume_id, mount_path, seen_from, system_name'''))
+        smart = tuple(
+            SmartLink(
+                row['series_target'], row['device_key'], row['source'], row['system_name'],
+                row['connection'], int(row['seen_from']), int(row['confirmed_at']),
+                None if row['seen_until'] is None else int(row['seen_until']),
+                bool(row['reliable']), bool(row['boundary']), row['span_id'])
+            for row in self.conn.execute(
+                '''SELECT series_target, device_key, source, system_name, connection,
+                          seen_from, confirmed_at, seen_until, reliable, boundary, span_id
+                   FROM device_smart
+                   ORDER BY series_target, seen_from, span_id'''))
+        blocked = self._blocked_keys()
+        return IdentityLedger(
+            bindings, volumes,
+            _ledger_counter(self._meta_optional('identity_episode')),
+            _ledger_counter(self._meta_optional('identity_span')),
+            blocked, smart)
+
+    def _save_ledger(self, ledger):
+        self.conn.execute('DELETE FROM device_bindings')
+        self.conn.execute('DELETE FROM device_volumes')
+        self.conn.executemany(
+            '''INSERT INTO device_bindings(
+                   device_key, source, system_name, connection, seen_from, confirmed_at,
+                   seen_until, reliable, boundary, span_id)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+            [(
+                item.device_key, item.source, item.system_name, item.connection,
+                item.seen_from, item.confirmed_at, item.seen_until,
+                int(item.reliable), int(item.boundary), item.span_id,
+            ) for item in ledger.bindings])
+        self.conn.executemany(
+            '''INSERT INTO device_volumes(
+                   volume_id, mount_path, device_key, source, system_name, connection,
+                   seen_from, confirmed_at, seen_until, reliable, boundary, span_id, series_target)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+            [(
+                item.volume_id, item.mount_path, item.device_key, item.source, item.system_name,
+                item.connection, item.seen_from, item.confirmed_at, item.seen_until,
+                int(item.reliable), int(item.boundary), item.span_id, item.series_target,
+            ) for item in ledger.volumes])
+        self.conn.execute('DELETE FROM device_smart')
+        self.conn.executemany(
+            '''INSERT INTO device_smart(
+                   series_target, device_key, source, system_name, connection,
+                   seen_from, confirmed_at, seen_until, reliable, boundary, span_id)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+            [(
+                item.series_target, item.device_key, item.source, item.system_name, item.connection,
+                item.seen_from, item.confirmed_at, item.seen_until,
+                int(item.reliable), int(item.boundary), item.span_id,
+            ) for item in ledger.smart])
+        for key, value in (
+                ('identity_episode', str(ledger.next_episode)),
+                ('identity_span', str(ledger.next_span)),
+                ('identity_blocked', json.dumps(sorted(ledger.blocked), ensure_ascii=True))):
             self.conn.execute(
-                '''DELETE FROM latest
-                   WHERE target_id=? AND metric IN ('volume.free', 'volume.available')''',
-                (row['target_id'],))
-            self.conn.execute('DELETE FROM volume_mounts WHERE target_id=?', (row['target_id'],))
+                '''INSERT INTO metadata(key, value) VALUES(?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value''',
+                (key, value))
+
+    def _blocked_keys(self):
+        raw = self._meta_optional('identity_blocked')
+        if not raw:
+            return frozenset()
+        try:
+            loaded = json.loads(raw)
+        except (TypeError, ValueError):
+            return frozenset()
+        if not isinstance(loaded, list):
+            return frozenset()
+        return frozenset(item for item in loaded if isinstance(item, str))
+
+    def _meta_optional(self, key):
+        row = self.conn.execute('SELECT value FROM metadata WHERE key=?', (key,)).fetchone()
+        return None if row is None else row['value']
 
     def _cursor(self, group):
         row = self.conn.execute(
@@ -635,3 +995,11 @@ def _kind(conn):
 
 def _profile(encoded):
     return tuple(Stage(age, width) for age, width in json.loads(encoded))
+
+
+def _ledger_counter(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 1
+    return number if number >= 1 else 1

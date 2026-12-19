@@ -34,8 +34,10 @@ class MetricsConfigTests(unittest.TestCase):
         config = load_metrics_config(path)
         self.assertEqual(
             [group.interval_seconds for group in config.groups],
-            [5, 5, 5, 60, 5, 5, 5, 5, 30, 3600])
-        self.assertTrue(all(group.enabled for group in config.groups))
+            [5, 5, 5, 60, 5, 5, 5, 5, 30, 3600, 5])
+        enabled = {group.name: group.enabled for group in config.groups}
+        self.assertFalse(enabled.pop('pressure'))
+        self.assertTrue(all(enabled.values()))
         self.assertIsNone(config.volume_include)
         self.assertIsNone(config.network_include)
         self.assertEqual(config.storage.retention_seconds, 31536000)
@@ -129,6 +131,9 @@ class MetricsConfigTests(unittest.TestCase):
         self.assertEqual(config.storage.path.name, 'watch-dog-metrics.sqlite3')
         self.assertEqual(config.storage.path.parent.name, 'data')
         self.assertNotEqual(config.storage.path.name, 'watch-dog.sqlite3')
+        self.assertFalse(config.group('pressure').enabled)
+        self.assertEqual(config.group('pressure').interval_seconds, 5)
+        self.assertTrue(all(group.enabled for group in config.groups if group.name != 'pressure'))
 
     def test_service_config_and_cli_stay_unchanged(self):
         service = self.write('project_id="test"\njournal_path="journal.db"\n', 'watch-dog.toml')
@@ -155,6 +160,75 @@ class MetricsConfigTests(unittest.TestCase):
             cwd=self.root, capture_output=True, text=True, timeout=30)
         self.assertEqual(rejected.returncode, 2, rejected.stderr)
         self.assertFalse((self.root / 'data' / 'watch-dog-metrics.sqlite3').exists())
+
+    def test_pressure_is_off_until_enabled_and_names_are_fixed(self):
+        from watch_dog.config_editor.document import EditSession
+        from watch_dog.metrics.config import SERIES_BY_GROUP, UNITS
+
+        old = load_metrics_config(self.write('[cpu]\nenabled=true\n'))
+        self.assertFalse(old.group('pressure').enabled)
+        self.assertEqual(old.group('pressure').interval_seconds, 5)
+        self.assertTrue(old.group('cpu').enabled)
+        self.assertEqual(old.group('volumes').interval_seconds, 60)
+        self.assertEqual(old.group('temperature').interval_seconds, 30)
+        self.assertEqual(old.group('smart').interval_seconds, 3600)
+        self.assertEqual(old.group('disk').interval_seconds, 5)
+        self.assertTrue(all(group.enabled for group in old.groups if group.name != 'pressure'))
+
+        self.assertFalse(load_metrics_config(self.write('[pressure]\n')).group('pressure').enabled)
+        explicit = load_metrics_config(self.write('[pressure]\nenabled=false\ninterval_seconds=15\n'))
+        self.assertFalse(explicit.group('pressure').enabled)
+        self.assertEqual(explicit.group('pressure').interval_seconds, 15)
+        enabled = load_metrics_config(self.write('[pressure]\nenabled=true\n'))
+        self.assertTrue(enabled.group('pressure').enabled)
+        self.assertEqual(enabled.group('pressure').interval_seconds, 5)
+
+        names = SERIES_BY_GROUP['pressure']
+        self.assertEqual(len(names), 20)
+        self.assertEqual(len(set(names)), 20)
+        self.assertEqual(
+            {name.rsplit('.', 1)[0] for name in names},
+            {
+                'pressure.cpu.some',
+                'pressure.memory.some', 'pressure.memory.full',
+                'pressure.io.some', 'pressure.io.full',
+            })
+        self.assertEqual(sum(UNITS[name] == 'percent' for name in names), 15)
+        self.assertEqual(sum(UNITS[name] == 'seconds' for name in names), 5)
+        self.assertNotIn('pressure.cpu.full.avg10', names)
+
+        rejected = (
+            '[pressure]\nenabled="yes"\n',
+            '[pressure]\ninterval_seconds=0\n',
+            '[pressure]\ninterval_seconds=1.5\n',
+            '[pressure]\ninterval_seconds=true\n',
+            '[pressure]\ninterval_seconds="5"\n',
+            '[pressure]\ncolor="red"\n',
+        )
+        for text in rejected:
+            with self.subTest(text=text):
+                with self.assertRaises(MetricsConfigError):
+                    load_metrics_config(self.write(text))
+
+        untouched = self.write('[cpu]\nenabled = true\ninterval_seconds = 5\n')
+        session = EditSession.open('metrics', untouched)
+        self.assertFalse(session.validate().group('pressure').enabled)
+        self.assertEqual(session.save().status, 'unchanged')
+        self.assertNotIn('pressure', untouched.read_text(encoding='utf-8'))
+
+        bare = self.write('# old file\n')
+        session = EditSession.open('metrics', bare)
+        session.add_group('cpu')
+        session.add_group('pressure')
+        saved = session.validate()
+        self.assertTrue(saved.group('cpu').enabled)
+        self.assertFalse(saved.group('pressure').enabled)
+        self.assertEqual(session.save().status, 'saved')
+        reloaded = load_metrics_config(bare)
+        self.assertTrue(reloaded.group('cpu').enabled)
+        self.assertFalse(reloaded.group('pressure').enabled)
+        self.assertEqual(reloaded.group('cpu').interval_seconds, 5)
+        self.assertEqual(reloaded.group('pressure').interval_seconds, 5)
 
 
 if __name__ == '__main__':
