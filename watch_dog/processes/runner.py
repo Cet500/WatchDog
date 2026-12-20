@@ -3,6 +3,7 @@
 Subscription modes keep the full walk off the tracked tick. The presence loop
 owns startup, recovery, mixed intervals, and a coalesced manual reconcile.
 """
+from dataclasses import replace
 import sys
 import threading
 import time
@@ -178,17 +179,23 @@ def _tracked_from_presence(config, host, services, book, timeout, log):
     """
     snap = book.snapshot()
     report = _service_report(config, services, timeout, log)
-    listed = ProcessList(snap.state, snap.processes, snap.state == 'ok', snap.detail)
+    listed = snap
     sampled_facts = ()
     if snap.processes and hasattr(host, 'sample_processes'):
         groups, _closed = plan_tracked(
             config.rules, snap.processes, report.starts_us,
             platform=config.platform, host_id=config.host_id, process_state=snap.state,
-            service_state=report.state, cgroup_complete=snap.state == 'ok',
+            service_state=report.state, cgroup_complete=snap.cgroup_complete,
             track_engine=config.docker.enabled)
         keys = {key for group in groups for key in group.member_keys}
+        # A service may enter its cgroup after fork/exec. MainPID is only
+        # a sampling hint: sample_processes checks birth time and reads the
+        # current unit, then _tracked replans membership from those facts.
+        main_pids = set(report.main_pids.values())
+        hint = main_pids.union(_unattributed_descendants(snap.processes, main_pids))
         wanted = tuple(
-            fact for fact in snap.processes if process_identity(config.host_id, fact) in keys)
+            fact for fact in snap.processes
+            if fact.pid in hint or process_identity(config.host_id, fact) in keys)
         if wanted:
             try:
                 sampled = host.sample_processes(wanted, timeout)
@@ -203,8 +210,52 @@ def _tracked_from_presence(config, host, services, book, timeout, log):
             if sampled.state != 'ok' and state == 'ok':
                 state = 'partial'
             listed = ProcessList(
-                state, merged, state == 'ok' and sampled.cgroup_complete, snap.detail or sampled.detail)
+                state, merged, snap.cgroup_complete and sampled.cgroup_complete,
+                snap.detail or sampled.detail)
+    if report.main_pids:
+        # Never attach the previous generation to an unconfirmed MainPID.
+        # Only merged facts matched by both PID and birth time can confirm it.
+        confirmed = {(fact.unit, fact.pid, fact.started_us) for fact in sampled_facts}
+        missing = set(report.main_pids)
+        for fact in listed.processes:
+            if (report.main_pids.get(fact.unit) == fact.pid
+                    and (fact.unit, fact.pid, fact.started_us) in confirmed):
+                missing.discard(fact.unit)
+        if missing:
+            merged = tuple(
+                replace(fact, unit=None) if fact.unit in missing else fact
+                for fact in listed.processes)
+            state = 'partial' if listed.state == 'ok' else listed.state
+            listed = ProcessList(state, merged, False, listed.detail or 'main_pid_unconfirmed')
     return listed, report, sampled_facts
+
+
+def _unattributed_descendants(processes, root_pids):
+    """Children of MainPID that still have no unit. One parent index, no /proc walk."""
+    if not root_pids:
+        return
+    by_pid = {}
+    children = {}
+    for fact in processes:
+        by_pid[fact.pid] = fact
+        if fact.ppid is not None:
+            children.setdefault(fact.ppid, []).append(fact)
+    seen = set(root_pids)
+    stack = list(root_pids)
+    while stack:
+        pid = stack.pop()
+        parent = by_pid.get(pid)
+        if parent is None:
+            continue
+        for child in children.get(pid, ()):
+            if child.pid in seen:
+                continue
+            if child.started_us < parent.started_us:
+                continue
+            seen.add(child.pid)
+            stack.append(child.pid)
+            if child.unit is None:
+                yield child.pid
 
 
 def _host_and_services(config, host, services, timeout, log):

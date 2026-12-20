@@ -71,13 +71,14 @@ class SystemctlServices:
     def lookup(self, units, timeout):
         from .sources import ServiceReport
         starts = {}
+        main_pids = {}
         invalid = False
         per_call = max(timeout, 1)
         for unit in units:
             try:
                 completed = subprocess.run(
                     ['systemctl', 'show', unit, '-p', 'ActiveState', '-p', 'InvocationID',
-                     '-p', 'ActiveEnterTimestamp'],
+                     '-p', 'ActiveEnterTimestamp', '-p', 'MainPID'],
                     capture_output=True, text=True, timeout=per_call, check=False,
                     env=_utc_env())
             except (OSError, subprocess.TimeoutExpired):
@@ -92,10 +93,13 @@ class SystemctlServices:
                 starts[unit] = None
             else:
                 starts[unit] = (token, parse_active_enter(_field(completed.stdout, 'ActiveEnterTimestamp')))
+                pid = _field(completed.stdout, 'MainPID')
+                if pid.isdecimal() and int(pid) > 0:
+                    main_pids[unit] = int(pid)
         if invalid:
             state = 'partial' if starts else 'unavailable'
-            return ServiceReport(state, starts, 'service_lookup_invalid')
-        return ServiceReport('ok', starts, None)
+            return ServiceReport(state, starts, 'service_lookup_invalid', main_pids)
+        return ServiceReport('ok', starts, None, main_pids)
 
 
 def _field(text, name):

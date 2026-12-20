@@ -6,7 +6,7 @@ attribution source that is both per-process and reliable.
 Group memory is the sum of the resident set of confirmed members.
 Shared pages are counted once per member. It is not proportional set size.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import os
 import sys
 import time
@@ -58,6 +58,7 @@ class ServiceReport:
     state: str
     starts_us: dict
     detail: str | None = None
+    main_pids: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

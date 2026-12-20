@@ -22,6 +22,8 @@ class KernelEvent:
     at: int | None = None
     thread: bool = False
     event_us: int | None = None
+    # None means unknown. A confirmed (text, None) clears an inherited unit.
+    membership: tuple[str | None, str | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,7 @@ class ReconcileResult:
     changes: tuple
     complete: bool
     detail: str | None = None
+    cgroup_complete: bool | None = None
 
 
 class PresenceBook:
@@ -46,18 +49,22 @@ class PresenceBook:
         self._lock = threading.Lock()
         self.facts = ()
         self.complete = False
+        self.cgroup_complete = True
         self.state = 'unavailable'
         self.detail = 'starting'
 
     def snapshot(self):
         with self._lock:
             from .sources import ProcessList
-            return ProcessList(self.state, self.facts, self.complete, self.detail)
+            return ProcessList(self.state, self.facts, self.complete and self.cgroup_complete, self.detail)
 
     def replace(self, result):
         with self._lock:
             self.facts = tuple(sorted(result.facts, key=lambda fact: (fact.pid, fact.started_us, fact.name)))
             self.complete = result.complete
+            # Events alone cannot repair missing cgroup information from a scan.
+            if result.cgroup_complete is not None:
+                self.cgroup_complete = result.cgroup_complete
             self.detail = result.detail
             if result.complete:
                 self.state = 'ok'
@@ -69,8 +76,11 @@ class PresenceBook:
 
 def reconcile(previous, scan, events, observed_at):
     """Fold trusted events into a walk. `scan` is None when only events arrived."""
+    events = tuple(events)
     previous_map = _index(previous)
     changes = []
+    if any(event.kind == 'lost' for event in events):
+        return ReconcileResult(tuple(previous_map.values()), (), False, 'event_loss')
     if scan is None:
         current = dict(previous_map)
         ambiguous = _apply_events(current, previous_map, events, changes, observed_at)
@@ -95,7 +105,7 @@ def reconcile(previous, scan, events, observed_at):
     _note_renames(current, previous_map, changes, observed_at)
     if ambiguous:
         return ReconcileResult(tuple(current.values()), tuple(changes), False, 'ambiguous_event')
-    return ReconcileResult(tuple(current.values()), tuple(changes), True, None)
+    return ReconcileResult(tuple(current.values()), tuple(changes), True, None, scan.cgroup_complete)
 
 
 def _apply_events(current, previous, events, changes, observed_at):
@@ -120,13 +130,15 @@ def _start(current, previous, event, changes, observed_at):
         if key not in previous and not _has(changes, 'discovered', key):
             changes.append(PresenceChange('discovered', current[key], _when(event, observed_at)))
         return
-    parent = _parent(current, event.ppid)
+    parent = _parent(current, event.ppid, key[1])
+    membership = event.membership
+    if membership is None:
+        membership = (parent.cgroup, parent.unit) if parent else (None, None)
     fact = ProcessFact(
         event.pid, key[1], event.name or (parent.name if parent else ''),
         event.executable or (parent.executable if parent else None),
         event.ppid if event.ppid is not None else (parent.pid if parent else None),
-        cgroup=parent.cgroup if parent else None,
-        unit=parent.unit if parent else None,
+        cgroup=membership[0], unit=membership[1],
     )
     current[key] = fact
     changes.append(PresenceChange('discovered', fact, _when(event, observed_at)))
@@ -139,12 +151,10 @@ def _exec(current, previous, event, changes, observed_at):
         return
     name = event.name if event.name is not None else fact.name
     executable = event.executable if event.executable is not None else fact.executable
-    if name == fact.name and executable == fact.executable:
+    cgroup, unit = event.membership or (fact.cgroup, fact.unit)
+    updated = replace(fact, name=name, executable=executable, cgroup=cgroup, unit=unit)
+    if updated == fact:
         return
-    updated = ProcessFact(
-        fact.pid, fact.started_us, name, executable, fact.ppid, fact.threads,
-        fact.cpu_seconds, fact.memory_bytes, fact.read_bytes, fact.write_bytes,
-        fact.disk_confirmed, fact.cgroup, fact.unit)
     current[key] = updated
     changes.append(PresenceChange('updated', updated, _when(event, observed_at)))
 
@@ -260,10 +270,13 @@ def _is_thread(event):
         and event.pid != event.tgid and event.kind in ('start', 'exit', 'exec'))
 
 
-def _parent(current, ppid):
-    if not isinstance(ppid, int):
+def _parent(current, ppid, child_started):
+    if not isinstance(ppid, int) or not isinstance(child_started, int):
         return None
-    matches = [fact for (pid, _started), fact in current.items() if pid == ppid]
+    matches = [
+        fact for (pid, started), fact in current.items()
+        if pid == ppid and started <= child_started
+    ]
     if len(matches) == 1:
         return matches[0]
     return None

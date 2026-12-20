@@ -14,7 +14,7 @@ import sys
 import time
 
 from .presence import KernelEvent
-from .sources import same_start
+from .sources import _cgroup, same_start
 
 
 NETLINK_CONNECTOR = 11
@@ -62,7 +62,8 @@ class LinuxEventSource:
         if self._sock is None:
             return []
         events = []
-        while len(events) < _QUEUE_LIMIT:
+        reads = 0
+        while reads < _QUEUE_LIMIT and len(events) < _QUEUE_LIMIT:
             try:
                 blob = self._sock.recv(65536)
             except BlockingIOError:
@@ -70,10 +71,21 @@ class LinuxEventSource:
             except OSError:
                 self.close()
                 return [KernelEvent('lost', at=_now())]
+            reads += 1
             events.extend(parse_connector_datagram(blob, self._identify, self._boot))
-        if len(events) >= _QUEUE_LIMIT:
+        if reads >= _QUEUE_LIMIT or len(events) >= _QUEUE_LIMIT:
             return [KernelEvent('lost', at=_now())]
-        return bind_process_runs(events, self._runs)
+        bound = bind_process_runs(events, self._runs)
+        return [self._with_cgroup(event) for event in bound]
+
+    def _with_cgroup(self, event):
+        if event.thread or event.kind not in ('start', 'exec') or event.started_us is None:
+            return event
+        # A PID can be reused between the connector message and the proc read.
+        text, unit, ok = _cgroup(event.pid)
+        if not ok or not same_start(event.started_us, _started_us(event.pid, self._boot, self._hz)):
+            return event
+        return replace(event, membership=(text, unit))
 
     def close(self):
         sock = self._sock
@@ -132,7 +144,7 @@ def bind_process_runs(events, runs):
             continue
         if event.started_us is not None:
             if _older_than_its_start(event):
-                bound.append(replace(event, started_us=None))
+                bound.append(replace(event, started_us=None, name=None, executable=None))
                 continue
             if event.kind == 'exit' and runs.get(event.pid) == event.started_us:
                 runs.pop(event.pid, None)
