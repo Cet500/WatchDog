@@ -10,11 +10,17 @@ from .storage import MetricsStorageError
 
 _HOST_GROUPS = frozenset({'cpu', 'memory', 'swap'})
 _FAST_GROUPS = frozenset({'disk', 'swap_activity', 'network', 'cores', 'temperature', 'pressure'})
-_COMBINE_FAST_GROUPS = frozenset({'disk', 'network', 'cores', 'pressure', 'temperature'})
+# All due fast groups of one cycle share a commit. Including swap_activity keeps
+# GROUPS order inside the batch and avoids flushing disk into a lone transaction.
+# A later hung read still publishes already collected polls after this delay.
+_COMBINE_FAST_GROUPS = frozenset({'disk', 'swap_activity', 'network', 'cores', 'pressure', 'temperature'})
+_FAST_BATCH_DELAY = 0.25
 _SLOW_GROUPS = frozenset({'volumes', 'smart'})
 _combined_fallback_noted = False
 if set(GROUPS) != _HOST_GROUPS | _FAST_GROUPS | _SLOW_GROUPS:
     raise RuntimeError('a metrics group has no poll path')
+if _COMBINE_FAST_GROUPS != _FAST_GROUPS:
+    raise RuntimeError('fast combine set drifted from fast poll groups')
 
 
 def slot_to_sample(wall_time, interval, last_slot):
@@ -51,7 +57,7 @@ class SystemClock:
 
 
 def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_pause=None, extended=None,
-                combine_fast=False):
+                combine_fast=True):
     require_psutil(config)
     extended = ExtendedSources() if extended is None else extended
     log = log or ObserverLog(None)
@@ -147,26 +153,121 @@ def poll_fast_groups(store, groups, extended, config, wall, log, *, combine=True
     """Collect due fast groups, then store. combine=False restores per-group commits.
 
     Reads stay off the write transaction. Slow volume/SMART jobs are not started
-    or joined here. swap_activity keeps its own commit so group order is unchanged.
+    or joined here. Compatible fast groups already collected for this cycle share
+    one commit; group order follows config.GROUPS. If a later fast read stalls,
+    already collected polls are stored about 250 ms after the first ready poll.
     """
+    groups = tuple(groups)
     pending = []
+    batch = None
+    if combine and sum(1 for group in groups if group.name in _COMBINE_FAST_GROUPS) >= 2:
+        batch = _FastBatch(store, log, _FAST_BATCH_DELAY)
 
     def flush():
         if pending:
             _commit_polls(store, tuple(pending), log)
             pending.clear()
 
-    for group in groups:
-        if group.name not in _FAST_GROUPS:
-            continue
-        if combine and group.name in _COMBINE_FAST_GROUPS:
-            poll = _extended_poll(store, group, extended, config, wall, log)
-            if poll is not None:
-                pending.append(poll)
-            continue
-        flush()
-        _poll_extended(store, group, extended, config, wall, log)
-    flush()
+    try:
+        for group in groups:
+            if group.name not in _FAST_GROUPS:
+                continue
+            if combine and group.name in _COMBINE_FAST_GROUPS:
+                poll = _extended_poll(store, group, extended, config, wall, log)
+                if poll is not None:
+                    if batch is not None:
+                        batch.add(poll)
+                    else:
+                        pending.append(poll)
+                continue
+            if batch is not None:
+                batch.finish()
+                batch = None
+            else:
+                flush()
+            _poll_extended(store, group, extended, config, wall, log)
+        if batch is not None:
+            batch.finish()
+            batch = None
+        else:
+            flush()
+    finally:
+        if batch is not None:
+            batch.abort()
+
+
+class _FastBatch:
+    """Hold combined fast polls and publish them if a later source stalls."""
+
+    def __init__(self, store, log, delay):
+        self._store = store
+        self._log = log
+        self._delay = delay
+        self._lock = threading.Lock()
+        self._pending = []
+        self._timer = None
+        self._error = None
+        self._closed = False
+
+    def add(self, poll):
+        with self._lock:
+            self._raise_locked()
+            self._pending.append(poll)
+            self._arm_locked()
+
+    def finish(self):
+        self._shutdown(flush=True, propagate=True)
+
+    def abort(self):
+        self._shutdown(flush=False, propagate=False)
+
+    def _shutdown(self, flush, propagate):
+        with self._lock:
+            self._closed = True
+            timer = self._timer
+            self._timer = None
+        if timer is not None:
+            timer.cancel()
+            timer.join()
+        if propagate:
+            with self._lock:
+                self._raise_locked()
+        if flush:
+            self._flush()
+
+    def _arm_locked(self):
+        if self._closed or not self._pending or self._timer is not None:
+            return
+        timer = threading.Timer(self._delay, self._on_timer)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+
+    def _on_timer(self):
+        try:
+            self._flush()
+        except Exception as exc:
+            with self._lock:
+                if self._error is None:
+                    self._error = exc
+        finally:
+            with self._lock:
+                if self._timer is threading.current_thread():
+                    self._timer = None
+                if not self._closed and self._error is None:
+                    self._arm_locked()
+
+    def _flush(self):
+        with self._lock:
+            if not self._pending:
+                return
+            polls = tuple(self._pending)
+            self._pending.clear()
+        _commit_polls(self._store, polls, self._log)
+
+    def _raise_locked(self):
+        if self._error is not None:
+            raise self._error
 
 
 def _poll_extended(store, group, extended, config, wall, log):

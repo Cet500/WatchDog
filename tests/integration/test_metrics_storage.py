@@ -9,7 +9,7 @@ import time
 from watch_dog.metrics.config import load_metrics_config
 from watch_dog.metrics.reader import read_history
 from watch_dog.metrics.sources import Observation, VolumeCensus, VolumeInfo, plan_volume_observations
-from watch_dog.metrics.storage import MetricsStorageError, MetricsStore
+from watch_dog.metrics.storage import WINDOW_CHILD_MIN_SQL, MetricsStorageError, MetricsStore
 
 
 NOW = 1_800_000_000
@@ -678,11 +678,15 @@ enabled = false
         store.insert_windows(rows)
         plan = ' '.join(
             str(tuple(row)) for row in store.conn.execute(
-                '''EXPLAIN QUERY PLAN
-                   SELECT MIN(bucket_start) FROM windows
-                   WHERE metric=? AND bucket_seconds=? AND bucket_start < ?''',
-                ('cpu.utilization', 10, 5000)))
-        self.assertIn('windows_by_metric_width', plan)
+                'EXPLAIN QUERY PLAN ' + WINDOW_CHILD_MIN_SQL,
+                ('cpu.utilization', 'host', 0, 5000, 10)))
+        compact = plan.replace(' ', '').upper()
+        self.assertIn('SEARCH', compact)
+        self.assertNotIn('SCAN', compact)
+        self.assertTrue(
+            'SQLITE_AUTOINDEX_WINDOWS_1' in compact or 'PRIMARY KEY' in plan, plan)
+        self.assertNotIn('windows_by_metric_width', plan)
+        self.assertNotIn('windows_by_start', plan)
         started = threading.Event()
         release = threading.Event()
         finished = threading.Event()

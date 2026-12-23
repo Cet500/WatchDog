@@ -92,37 +92,92 @@ LIMIT :limit
 '''
 
 
+_WINDOWS_COLUMNS = (
+    'metric', 'target_id', 'bucket_start', 'bucket_seconds',
+    'value_min', 'value_max', 'value_sum', 'sample_count',
+)
+_WINDOWS_PRIMARY_KEY = ('metric', 'target_id', 'bucket_start', 'bucket_seconds')
+
+
 def read_history(path, metric, target_id=None, start=None, end=None, limit=1000, newest=False, after=None):
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
         raise ValueError('limit out of range')
     if start is not None and end is not None and int(start) >= int(end):
         _rows(path, 'SELECT 1 FROM metadata WHERE key=?', ('product_id',))
         return []
-    sql = 'SELECT * FROM metrics_history_v1 WHERE metric=?'
-    args = [metric]
-    if target_id is not None:
-        sql += ' AND target_id=?'
-        args.append(target_id)
-    if start is not None and end is not None:
-        sql += ' AND ? < ?'
-        args.extend((int(start), int(end)))
-    if start is not None:
-        sql += ' AND bucket_end>?'
-        args.append(int(start))
-    if end is not None:
-        sql += ' AND bucket_start<?'
-        args.append(int(end))
-    if after is not None:
-        after_start, after_width = after
-        sql += ' AND (bucket_start>? OR (bucket_start=? AND bucket_seconds>?))'
-        args.extend((int(after_start), int(after_start), int(after_width)))
-    direction = 'DESC' if newest else 'ASC'
-    sql += f' ORDER BY bucket_start {direction}, bucket_seconds {direction} LIMIT ?'
-    args.append(limit)
-    rows = _rows(path, sql, args)
+    conn = _open(path)
+    try:
+        # Ties on the same start and width appear only without target_id. The
+        # primary key already orders one target, so that path stays on the view.
+        tie_by_rowid = target_id is None and _watchdog_windows_table(conn)
+        if tie_by_rowid:
+            history = 'metrics_history_v1'
+            sql = (
+                'SELECT metrics_history_v1.* FROM metrics_history_v1 '
+                'JOIN windows ON windows.metric=metrics_history_v1.metric '
+                'AND windows.target_id=metrics_history_v1.target_id '
+                'AND windows.bucket_start=metrics_history_v1.bucket_start '
+                'AND windows.bucket_seconds=metrics_history_v1.bucket_seconds '
+                'WHERE metrics_history_v1.metric=?'
+            )
+        else:
+            history = ''
+            sql = 'SELECT * FROM metrics_history_v1 WHERE metric=?'
+        args = [metric]
+        if target_id is not None:
+            sql += ' AND target_id=?'
+            args.append(target_id)
+        if start is not None and end is not None:
+            sql += ' AND ? < ?'
+            args.extend((int(start), int(end)))
+        if start is not None:
+            sql += f' AND {history}.bucket_end>?' if history else ' AND bucket_end>?'
+            args.append(int(start))
+        if end is not None:
+            sql += f' AND {history}.bucket_start<?' if history else ' AND bucket_start<?'
+            args.append(int(end))
+        if after is not None:
+            after_start, after_width = after
+            if history:
+                sql += (
+                    ' AND (metrics_history_v1.bucket_start>? OR '
+                    '(metrics_history_v1.bucket_start=? AND metrics_history_v1.bucket_seconds>?))'
+                )
+            else:
+                sql += ' AND (bucket_start>? OR (bucket_start=? AND bucket_seconds>?))'
+            args.extend((int(after_start), int(after_start), int(after_width)))
+        direction = 'DESC' if newest else 'ASC'
+        if tie_by_rowid:
+            sql += (
+                f' ORDER BY metrics_history_v1.bucket_start {direction}, '
+                f'metrics_history_v1.bucket_seconds {direction}, windows.rowid {direction} LIMIT ?'
+            )
+        else:
+            sql += f' ORDER BY bucket_start {direction}, bucket_seconds {direction} LIMIT ?'
+        args.append(limit)
+        rows = [dict(row) for row in conn.execute(sql, args)]
+    finally:
+        conn.close()
     if newest:
         rows.reverse()
     return rows
+
+
+def _watchdog_windows_table(conn):
+    """True when windows is the WatchDog rowid table behind metrics_history_v1."""
+    found = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='windows'").fetchone()
+    if found is None:
+        return False
+    sql = found['sql'] or ''
+    if 'WITHOUT ROWID' in sql.upper():
+        return False
+    info = list(conn.execute('PRAGMA table_info(windows)'))
+    columns = tuple(row['name'] for row in info)
+    if columns != _WINDOWS_COLUMNS:
+        return False
+    keyed = tuple(row['name'] for row in sorted(info, key=lambda row: row['pk']) if row['pk'])
+    return keyed == _WINDOWS_PRIMARY_KEY
 
 
 def _rows(path, sql, args=()):

@@ -647,15 +647,25 @@ class AcceptMetricsTests(unittest.TestCase):
             [row['max'] for row in read_history(
                 combined.config.storage.path, 'disk.read_bytes_per_second', 'disk:sda')])
 
-    def test_fast_combine_skips_same_slot_and_leaves_swap_independent(self):
+    def test_fast_combine_skips_same_slot_and_batches_swap_with_peers(self):
         store = self.open(FAST)
         log = _Log()
         source = _FastSource()
         groups = [store.config.group(name) for name in (
             'disk', 'swap_activity', 'network', 'cores', 'temperature', 'pressure')]
+        commits = []
+        original = store.commit_polls
+
+        def wrapped(polls):
+            commits.append(tuple(poll[0] for poll in polls))
+            return original(polls)
+
+        store.commit_polls = wrapped
         poll_fast_groups(store, groups, source, store.config, 1_000_000, log)
         self.assertEqual(source.order, [
             'disk', 'swap_activity', 'network', 'cores', 'temperature', 'pressure'])
+        self.assertEqual(commits, [(
+            'disk', 'swap_activity', 'network', 'cores', 'temperature', 'pressure')])
         first_cursors = {name: store.cursor(name) for name in (
             'disk', 'swap_activity', 'network', 'cores', 'temperature', 'pressure')}
         poll_fast_groups(store, groups, source, store.config, 1_000_000, log)
@@ -696,7 +706,7 @@ class AcceptMetricsTests(unittest.TestCase):
         self.assertEqual(again.cursor('pressure'), cursor)
         self.assertIsNone(slot_to_sample(cursor, 5, again.cursor('pressure')))
 
-    def test_default_loop_still_polls_fast_groups_separately(self):
+    def test_default_loop_batches_due_fast_groups(self):
         config = self.config(DISK_NET)
         store = MetricsStore(config)
         self.addCleanup(store.close)
@@ -712,6 +722,25 @@ class AcceptMetricsTests(unittest.TestCase):
         run_metrics(
             config, threading.Event(), host=HostReading, volumes=lambda include: None,
             clock=_Clock(), store=store, extended=source)
+        self.assertTrue(commits)
+        self.assertTrue(any(item == ('disk', 'network') for item in commits))
+
+    def test_opt_out_loop_still_polls_fast_groups_separately(self):
+        config = self.config(DISK_NET.replace('metrics.sqlite3', 'separate.sqlite3'), 'separate.toml')
+        store = MetricsStore(config)
+        self.addCleanup(store.close)
+        source = _RateSource()
+        commits = []
+        original = store.commit_polls
+
+        def wrapped(polls):
+            commits.append(tuple(poll[0] for poll in polls))
+            return original(polls)
+
+        store.commit_polls = wrapped
+        run_metrics(
+            config, threading.Event(), host=HostReading, volumes=lambda include: None,
+            clock=_Clock(), store=store, extended=source, combine_fast=False)
         self.assertTrue(commits)
         self.assertTrue(all(len(item) == 1 for item in commits))
 
@@ -733,6 +762,14 @@ class AcceptMetricsTests(unittest.TestCase):
             clock=_Clock(), store=store, extended=source, combine_fast=True)
         self.assertTrue(any(item == ('disk', 'network') for item in commits))
         self.assertEqual(source.order[:2], ['disk', 'network'])
+
+    def test_entry_point_enables_combine_fast(self):
+        import inspect
+        from watch_dog.metrics import __main__ as metrics_main
+        source = inspect.getsource(metrics_main.main)
+        self.assertIn('combine_fast=True', source)
+        self.assertEqual(
+            inspect.signature(run_metrics).parameters['combine_fast'].default, True)
 
 
 class _RateSource:

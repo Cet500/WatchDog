@@ -1,5 +1,6 @@
 """Metrics SQLite: one writer, numeric windows, and the public views."""
 from dataclasses import replace
+import heapq
 import json
 import math
 import sqlite3
@@ -116,8 +117,6 @@ _SCHEMA = (
         target_id TEXT NOT NULL,
         mount_path TEXT NOT NULL,
         PRIMARY KEY(target_id, mount_path))''',
-    'CREATE INDEX windows_by_metric_width ON windows(metric, bucket_seconds, bucket_start)',
-    'CREATE INDEX windows_by_start ON windows(bucket_start)',
     *_IDENTITY_TABLES,
 )
 _VIEWS = (
@@ -179,6 +178,44 @@ _KIND_MESSAGES = {
     'foreign': 'not a metrics database',
     'unsupported': 'unsupported metrics schema',
 }
+# Secondary indexes on windows used to be rewritten on every sample. The primary
+# key (metric, target_id, bucket_start, bucket_seconds) answers the same reads
+# when each statement names a metric, a target and a bucket_start bound.
+_RETIRED_WINDOW_INDEXES = ('windows_by_metric_width', 'windows_by_start')
+_WIDTH_BOUND_UNKNOWN = object()
+WINDOW_WIDTH_MIN_SQL = (
+    'SELECT MIN(bucket_start) AS bucket_start FROM windows WHERE metric=? AND bucket_seconds=?')
+WINDOW_TARGET_FROM_SQL = (
+    'SELECT target_id FROM windows WHERE metric=? AND target_id>=? ORDER BY target_id LIMIT 1')
+WINDOW_TARGET_AFTER_SQL = (
+    'SELECT target_id FROM windows WHERE metric=? AND target_id>? ORDER BY target_id LIMIT 1')
+WINDOW_CHILD_MIN_SQL = (
+    'SELECT bucket_start FROM windows WHERE metric=? AND target_id=? '
+    'AND bucket_start>=? AND bucket_start<? AND bucket_seconds=? '
+    'ORDER BY bucket_start LIMIT 1')
+WINDOW_CHILD_MIN_OPEN_SQL = (
+    'SELECT bucket_start FROM windows WHERE metric=? AND target_id=? '
+    'AND bucket_start>=? AND bucket_seconds=? ORDER BY bucket_start LIMIT 1')
+WINDOW_CHILD_FIRST_SQL = (
+    'SELECT bucket_start FROM windows WHERE metric=? AND target_id=? '
+    'AND bucket_seconds=? ORDER BY bucket_start LIMIT 1')
+WINDOW_CHILD_SPAN_SQL = (
+    'SELECT MIN(value_min) AS value_min, MAX(value_max) AS value_max, '
+    'SUM(value_sum) AS value_sum, SUM(sample_count) AS sample_count FROM windows '
+    'WHERE metric=? AND target_id=? AND bucket_start>=? AND bucket_start<? AND bucket_seconds=?')
+WINDOW_EXPIRED_HEAD_SQL = (
+    'SELECT bucket_start, bucket_seconds FROM windows WHERE metric=? AND target_id=? '
+    'AND bucket_start<? ORDER BY bucket_start, bucket_seconds LIMIT 1')
+WINDOW_EXPIRED_SAME_SQL = (
+    'SELECT bucket_seconds FROM windows WHERE metric=? AND target_id=? '
+    'AND bucket_start=? AND bucket_seconds>? ORDER BY bucket_seconds LIMIT 1')
+WINDOW_EXPIRED_LATER_SQL = (
+    'SELECT bucket_start, bucket_seconds FROM windows WHERE metric=? AND target_id=? '
+    'AND bucket_start>? AND bucket_start<? ORDER BY bucket_start, bucket_seconds LIMIT 1')
+
+
+def _width_bound_key(metric, width):
+    return f'wmin:{int(width)}:{metric}'
 
 
 class MetricsStore:
@@ -189,6 +226,7 @@ class MetricsStore:
         self.conn = None
         self._lock = None
         self._write = threading.RLock()
+        self._width_min = {}
         path = config.storage.path
         try:
             self._reject_foreign_before_lock(path)
@@ -656,6 +694,7 @@ class MetricsStore:
                    metric, target_id, bucket_start, bucket_seconds, value_min, value_max, value_sum, sample_count)
                VALUES(?, ?, ?, ?, ?, ?, ?, ?)''',
             (metric, target_id, bucket_start, bucket_seconds, value_min, value_max, value_sum, count))
+        self._note_inserted_window(metric, bucket_seconds, bucket_start)
 
     def _upsert_latest(self, observation, observed_at):
         details = json.dumps(observation.metadata, ensure_ascii=False) if observation.metadata is not None else None
@@ -692,12 +731,9 @@ class MetricsStore:
                    target_id TEXT NOT NULL,
                    mount_path TEXT NOT NULL,
                    PRIMARY KEY(target_id, mount_path))''')
-        self.conn.execute(
-            '''CREATE INDEX IF NOT EXISTS windows_by_metric_width
-               ON windows(metric, bucket_seconds, bucket_start)''')
-        self.conn.execute('CREATE INDEX IF NOT EXISTS windows_by_start ON windows(bucket_start)')
         for statement in _IDENTITY_TABLES:
             self.conn.execute(statement)
+        self._retire_window_indexes()
 
     def _rollup_stage(self, metric, child, parent, now, remaining):
         """Aggregate and absorb up to `remaining` parents.
@@ -710,6 +746,9 @@ class MetricsStore:
         cutoff = now - parent.start_age_seconds
         width = parent.bucket_seconds
         child_width = child.bucket_seconds
+        # previous_storage returns before any parent search while cutoff < width.
+        # That keeps a closed pre-epoch parent unpublished until the same clock
+        # at which a non-negative parent of this width could close.
         if width <= 0 or cutoff < width or remaining <= 0:
             return 0
         upper = (cutoff // width) * width
@@ -718,27 +757,22 @@ class MetricsStore:
         self.before_aggregate = None
         if hook is not None:
             hook(self.conn)
+        targets = self._window_targets(metric)
+        try:
+            return self._rollup_parents(
+                metric, child_width, width, cutoff, upper, remaining, targets, published)
+        finally:
+            self._persist_width_bound(metric, child_width)
+
+    def _rollup_parents(self, metric, child_width, width, cutoff, upper, remaining, targets, published):
         while published < remaining:
-            oldest = self.conn.execute(
-                '''SELECT MIN(bucket_start) AS bucket_start FROM windows
-                   WHERE metric=? AND bucket_seconds=? AND bucket_start < ?''',
-                (metric, child_width, upper)).fetchone()
-            if oldest is None or oldest['bucket_start'] is None:
+            oldest = self._min_child_start(metric, child_width, upper, targets)
+            if oldest is None:
                 return published
-            start = (int(oldest['bucket_start']) // width) * width
+            start = (int(oldest) // width) * width
             if start + width > cutoff:
                 return published
-            groups = self.conn.execute(
-                '''SELECT target_id,
-                          MIN(value_min) AS value_min,
-                          MAX(value_max) AS value_max,
-                          SUM(value_sum) AS value_sum,
-                          SUM(sample_count) AS sample_count
-                   FROM windows
-                   WHERE metric=? AND bucket_seconds=? AND bucket_start>=? AND bucket_start<?
-                   GROUP BY target_id
-                   ORDER BY target_id''',
-                (metric, child_width, start, start + width)).fetchall()
+            groups = self._child_groups(metric, child_width, start, start + width, targets)
             if not groups:
                 return published
             for group in groups:
@@ -775,28 +809,243 @@ class MetricsStore:
         profiles = {
             row['metric']: _profile(row['profile'])
             for row in self.conn.execute('SELECT metric, profile FROM series')}
+        cutoff = now - retention
+        heads = []
+        for metric in profiles:
+            for target in self._window_targets(metric):
+                head = self._expired_head(metric, target, cutoff)
+                if head is not None:
+                    start, width, rowid = head
+                    heapq.heappush(heads, (start, rowid, metric, target, width))
         doomed = []
-        cursor = self.conn.execute(
-            '''SELECT metric, target_id, bucket_start, bucket_seconds
-               FROM windows
-               WHERE bucket_start < ?
-               ORDER BY bucket_start''',
-            (now - retention,))
-        try:
-            for row in cursor:
-                profile = profiles.get(row['metric'], ())
-                if deletable(row['bucket_start'], row['bucket_seconds'], profile, now, retention):
-                    doomed.append((
-                        row['metric'], row['target_id'], row['bucket_start'], row['bucket_seconds']))
-                if len(doomed) >= batch_limit:
-                    break
-        finally:
-            cursor.close()
+        while heads and len(doomed) < batch_limit:
+            start, rowid, metric, target, width = heapq.heappop(heads)
+            if deletable(start, width, profiles.get(metric, ()), now, retention):
+                doomed.append((metric, target, start, width))
+            nxt = self._expired_after(metric, target, start, rowid, cutoff)
+            if nxt is not None:
+                heapq.heappush(heads, (nxt[0], nxt[2], metric, target, nxt[1]))
         self.conn.executemany(
             '''DELETE FROM windows
                WHERE metric=? AND target_id=? AND bucket_start=? AND bucket_seconds=?''',
             doomed)
         self._retire_finished_volumes()
+
+    def _retire_window_indexes(self):
+        """Drop the secondary windows indexes once their minimums are recorded.
+
+        An existing file still has the indexes, so the minimum is an index
+        lookup. The same transaction drops them. A second open finds nothing
+        to drop. Opening the file with the previous code recreates the indexes.
+        """
+        present = {
+            row[0] for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name IN (?, ?)",
+                _RETIRED_WINDOW_INDEXES)}
+        if 'windows_by_metric_width' in present:
+            self._seed_width_bounds()
+        for name in _RETIRED_WINDOW_INDEXES:
+            if name in present:
+                self.conn.execute(f'DROP INDEX {name}')
+
+    def _seed_width_bounds(self):
+        series = list(self.conn.execute('SELECT metric, profile FROM series'))
+        for row in series:
+            seen = set()
+            for stage in _profile(row['profile']):
+                width = int(stage.bucket_seconds)
+                if width in seen:
+                    continue
+                seen.add(width)
+                found = self.conn.execute(
+                    WINDOW_WIDTH_MIN_SQL, (row['metric'], width)).fetchone()
+                start = None if found is None or found['bucket_start'] is None else int(found['bucket_start'])
+                self._write_width_bound(row['metric'], width, start)
+
+    def _window_targets(self, metric):
+        targets = []
+        row = self.conn.execute(WINDOW_TARGET_FROM_SQL, (metric, '')).fetchone()
+        while row is not None:
+            target = row['target_id']
+            targets.append(target)
+            row = self.conn.execute(WINDOW_TARGET_AFTER_SQL, (metric, target)).fetchone()
+        return targets
+
+    def _seek_min_from(self, metric, width, start, before=None, targets=None):
+        if targets is None:
+            targets = self._window_targets(metric)
+        best = None
+        for target in targets:
+            if before is None:
+                row = self.conn.execute(
+                    WINDOW_CHILD_MIN_OPEN_SQL,
+                    (metric, target, int(start), int(width))).fetchone()
+            else:
+                row = self.conn.execute(
+                    WINDOW_CHILD_MIN_SQL,
+                    (metric, target, int(start), int(before), int(width))).fetchone()
+            if row is None:
+                continue
+            value = int(row['bucket_start'])
+            if best is None or value < best:
+                best = value
+        return best
+
+    def _min_child_start(self, metric, width, upper, targets):
+        bound = self._ensure_width_bound(metric, width)
+        if bound is None or bound >= upper:
+            return None
+        found = self._seek_min_from(metric, width, bound, before=upper, targets=targets)
+        if found == bound:
+            return found
+        if found is None:
+            self._set_width_bound(metric, width, self._seek_min_from(
+                metric, width, upper, targets=targets), persist=False)
+            return None
+        self._set_width_bound(metric, width, found, persist=False)
+        return found
+
+    def _child_groups(self, metric, width, start, end, targets):
+        groups = []
+        for target in targets:
+            row = self.conn.execute(
+                WINDOW_CHILD_SPAN_SQL, (metric, target, start, end, width)).fetchone()
+            if row is None or row['sample_count'] is None or int(row['sample_count']) <= 0:
+                continue
+            groups.append({
+                'target_id': target,
+                'value_min': row['value_min'],
+                'value_max': row['value_max'],
+                'value_sum': row['value_sum'],
+                'sample_count': row['sample_count'],
+            })
+        return groups
+
+    def _expired_head(self, metric, target, cutoff):
+        row = self.conn.execute(WINDOW_EXPIRED_HEAD_SQL, (metric, target, cutoff)).fetchone()
+        if row is None:
+            return None
+        start = int(row['bucket_start'])
+        chosen = self._expired_rowid_at(metric, target, start)
+        if chosen is None:
+            return None
+        return start, chosen[1], chosen[0]
+
+    def _expired_after(self, metric, target, start, rowid, cutoff):
+        chosen = self._expired_rowid_at(metric, target, start, after_rowid=rowid)
+        if chosen is not None:
+            return start, chosen[1], chosen[0]
+        row = self.conn.execute(
+            WINDOW_EXPIRED_LATER_SQL, (metric, target, start, cutoff)).fetchone()
+        if row is None:
+            return None
+        later = int(row['bucket_start'])
+        chosen = self._expired_rowid_at(metric, target, later)
+        if chosen is None:
+            return None
+        return later, chosen[1], chosen[0]
+
+    def _expired_rowid_at(self, metric, target, start, after_rowid=None):
+        """Pick the windows row at one start by insertion order.
+
+        previous_storage walks `ORDER BY bucket_start` through windows_by_start.
+        Equal starts then follow rowid. The primary key orders the same start by
+        bucket_seconds, so the tied row is chosen here from the few widths that
+        share this metric, target and start.
+        """
+        chosen = None
+        for row in self.conn.execute(
+                '''SELECT rowid, bucket_seconds FROM windows
+                   WHERE metric=? AND target_id=? AND bucket_start=?''',
+                (metric, target, int(start))):
+            found = int(row['rowid'])
+            if after_rowid is not None and found <= after_rowid:
+                continue
+            if chosen is None or found < chosen[0]:
+                chosen = (found, int(row['bucket_seconds']))
+        return chosen
+
+    def _note_inserted_window(self, metric, width, start):
+        key = (metric, int(width))
+        start = int(start)
+        if key not in self._width_min:
+            self._width_min[key] = self._read_width_bound(metric, width)
+        current = self._width_min[key]
+        # Unknown means older rows may already exist. Guessing this start would hide them.
+        if current is _WIDTH_BOUND_UNKNOWN:
+            return
+        if current is None or start < current:
+            self._set_width_bound(metric, width, start)
+
+    def _earliest_child_start(self, metric, width):
+        best = None
+        for target in self._window_targets(metric):
+            row = self.conn.execute(
+                WINDOW_CHILD_FIRST_SQL, (metric, target, int(width))).fetchone()
+            if row is None:
+                continue
+            value = int(row['bucket_start'])
+            if best is None or value < best:
+                best = value
+        return best
+
+    def _ensure_width_bound(self, metric, width):
+        key = (metric, int(width))
+        if key not in self._width_min:
+            self._width_min[key] = self._read_width_bound(metric, width)
+        current = self._width_min[key]
+        if current is not _WIDTH_BOUND_UNKNOWN:
+            return current
+        found = self._earliest_child_start(metric, width)
+        self._set_width_bound(metric, width, found)
+        return found
+
+    def _read_width_bound(self, metric, width):
+        raw = self._meta_optional(_width_bound_key(metric, width))
+        if raw is None:
+            return _WIDTH_BOUND_UNKNOWN
+        if raw == '-':
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return _WIDTH_BOUND_UNKNOWN
+
+    def _set_width_bound(self, metric, width, start, *, persist=True):
+        key = (metric, int(width))
+        if key in self._width_min and self._width_min[key] == start:
+            if not persist:
+                return
+            stored = self._read_width_bound(metric, width)
+            if stored == start:
+                return
+        elif not persist:
+            self._width_min[key] = start
+            return
+        self._write_width_bound(metric, width, start)
+
+    def _persist_width_bound(self, metric, width):
+        key = (metric, int(width))
+        if key not in self._width_min:
+            return
+        current = self._width_min[key]
+        if current is _WIDTH_BOUND_UNKNOWN:
+            return
+        if self._read_width_bound(metric, width) == current:
+            return
+        self._write_width_bound(metric, width, current)
+
+    def _write_width_bound(self, metric, width, start):
+        token = '-' if start is None else str(int(start))
+        meta_key = _width_bound_key(metric, width)
+        if self._meta_optional(meta_key) == token:
+            self._width_min[(metric, int(width))] = start
+            return
+        self.conn.execute(
+            '''INSERT INTO metadata(key, value) VALUES(?, ?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value''',
+            (meta_key, token))
+        self._width_min[(metric, int(width))] = start
 
     def _remember_mounts(self, observations):
         seen = set()
@@ -1119,6 +1368,7 @@ class MetricsStore:
                     work()
                     self.conn.execute('COMMIT')
                 except BaseException:
+                    self._width_min.clear()
                     try:
                         self.conn.execute('ROLLBACK')
                     except sqlite3.Error:

@@ -49,7 +49,9 @@ def main(argv=None):
             except (ValueError, OSError):
                 pass
         with MetricsStore(config) as store:
-            run_metrics(config, stop, host=PsutilHost(), volumes=read_volumes, clock=SystemClock(), store=store)
+            run_metrics(
+                config, stop, host=PsutilHost(), volumes=read_volumes,
+                clock=SystemClock(), store=store, combine_fast=True)
         return 0
     except MetricsConfigError as exc:
         print(f'configuration/input error: {exc}', file=sys.stderr)
