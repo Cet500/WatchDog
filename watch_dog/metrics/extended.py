@@ -6,6 +6,7 @@ aggregate ``cpu_percent`` primer in the host reader.
 from collections import Counter
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -34,6 +35,21 @@ class CounterPoll:
     observations: tuple[Observation, ...]
     targets: dict[str, bool]
     devices: tuple = ()
+    sampled_wall: float | None = None
+    sampled_mono: float | None = None
+
+
+@dataclass(frozen=True)
+class DiskCapture:
+    """Counters and stamps from one disk read. The rate book is still unchanged."""
+
+    devices: tuple
+    selected: tuple
+    rate_at: float
+    targets: dict[str, bool]
+    sightings: tuple
+    sampled_wall: float | None = None
+    sampled_mono: float | None = None
 
 
 @dataclass(frozen=True)
@@ -47,9 +63,16 @@ class _SmartOpenDenied(OSError):
 
 
 class ExtendedSources:
-    def __init__(self):
+    def __init__(self, clock=None):
         self._rates = RateBook()
+        self._disk_rates = RateBook()
         self._cores = CoreBook()
+        self._clock = clock
+        self._disk_hold = None
+
+    def bind_clock(self, clock):
+        """Use the collector clock for disk sample stamps. Other groups keep ``at``."""
+        self._clock = clock
 
     def read(self, group, config, at):
         if group in _COUNTER_PREFIX:
@@ -77,27 +100,95 @@ class ExtendedSources:
         prefix = _COUNTER_PREFIX[group]
         try:
             if group == 'disk':
-                devices = _disk_devices()
-                selected = _select(devices, config.disk_include, _is_loop_disk)
-                if sys.platform == 'linux':
-                    selected = _label_disks(selected)
-                points = disk_observations(self._rates, selected, at)
-                sightings = _disk_sightings(selected)
-            else:
-                devices = _network_devices()
-                links = _linux_links()
-                selected = _select(devices, config.network_include, lambda name: (
-                    is_loopback(name) or _link_kind(links.get(name, {})) == 'veth'))
-                # The census already applied the include rules, including loopback overrides.
-                points = network_observations(self._rates, selected, at, tuple(name for name, _ in selected))
-                points += _network_summaries(points, config, devices, links)
+                return self.observe_disk(self.capture_disk(config, at))
+            devices = _network_devices()
+            links = _linux_links()
+            selected = _select(devices, config.network_include, lambda name: (
+                is_loopback(name) or _link_kind(links.get(name, {})) == 'veth'))
+            # The census already applied the include rules, including loopback overrides.
+            points = network_observations(self._rates, selected, at, tuple(name for name, _ in selected))
+            points += _network_summaries(points, config, devices, links)
         except Exception:
-            self._rates.drop_absent(prefix, ())
+            (self._disk_rates if group == 'disk' else self._rates).drop_absent(prefix, ())
             raise
         active = {item[0] for item in selected}
+        return CounterPoll(points, {name: name in active for name, _ in devices})
+
+    def capture_disk(self, config, at):
+        """Read disk counters and stamp the sample. Do not touch the rate book.
+
+        The collector uses this so a hung read can choose the slot after the
+        counters arrive. A skipped or rolled-back slot then leaves the previous
+        baseline in place. A failed read also leaves the book unchanged until
+        the runner knows whether that slot will be stored.
+        """
+        stamped = {}
+
+        def stamp():
+            rate_at, sample_wall, sample_mono = self._disk_stamps(at)
+            stamped['rate_at'] = rate_at
+            stamped['sample_wall'] = sample_wall
+            stamped['sample_mono'] = sample_mono
+
+        devices = _disk_devices(stamp)
+        if 'rate_at' not in stamped:
+            stamp()
+        selected = _select(devices, config.disk_include, _is_loop_disk)
+        if sys.platform == 'linux':
+            selected = _label_disks(selected)
+        active = {item[0] for item in selected}
+        return DiskCapture(
+            tuple(devices), tuple(selected), stamped['rate_at'],
+            {name: name in active for name, _ in devices},
+            _disk_sightings(selected),
+            stamped['sample_wall'], stamped['sample_mono'])
+
+    def observe_disk(self, capture):
+        """Turn a captured disk sample into rates. Call only for a slot that will be stored."""
+        try:
+            points = disk_observations(self._disk_rates, capture.selected, capture.rate_at)
+        except Exception:
+            self._disk_rates.drop_absent('disk:', ())
+            raise
         return CounterPoll(
-            points, {name: name in active for name, _ in devices},
-            sightings if group == 'disk' else ())
+            points, capture.targets, capture.sightings,
+            capture.sampled_wall, capture.sampled_mono)
+
+    def reset_disk_rates(self):
+        """Drop disk baselines after a failed read that will be stored as source_error."""
+        self._disk_rates.drop_absent('disk:', ())
+
+    def begin_disk_slot(self, cursor, slot):
+        """Undo an unpublished sample before observing the next slot.
+
+        The SQLite cursor advances only after commit, including batch fallback.
+        Keep network and swap baselines independent of disk retries.
+        """
+        if self._disk_hold is not None:
+            previous_slot, state = self._disk_hold
+            if cursor is None or cursor < previous_slot:
+                self._disk_rates.restore(state)
+        self._disk_hold = (slot, self._disk_rates.snapshot())
+
+    def _disk_stamps(self, at):
+        """Monotonic elapsed and wall time at the disk counter read.
+
+        Without a clock the caller stamp ``at`` stays in charge, so existing
+        ``read_counters(..., at)`` tests keep the same pairs. A bound clock
+        replaces that stamp: wall may have aged during an earlier commit.
+        A failed or non-finite clock sample is unknown, not a guessed gap.
+        """
+        clock = self._clock
+        if clock is None:
+            return at, None, None
+        try:
+            mono = float(clock.monotonic())
+            wall = float(clock.wall())
+        except Exception as exc:
+            raise OSError('disk sample time is unavailable') from exc
+        if not math.isfinite(mono) or not math.isfinite(wall):
+            raise OSError('disk sample time is unavailable')
+        return mono, wall, mono
 
 
 def _select(devices, include, default_excluded):
@@ -449,18 +540,22 @@ def _read_proc_diskstats():
     return Path('/proc/diskstats').read_text(encoding='utf-8', errors='replace')
 
 
-def _disk_devices():
+def _disk_devices(after_read=None):
     if sys.platform == 'linux':
         try:
             text = _read_proc_diskstats()
         except OSError as exc:
             raise OSError('disk counters are unavailable') from exc
+        if after_read is not None:
+            after_read()
         parsed = parse_diskstats(text)
         if parsed is None:
             raise OSError('disk counters are unavailable')
         return parsed
     import psutil
     raw = psutil.disk_io_counters(perdisk=True, nowrap=False)
+    if after_read is not None:
+        after_read()
     if raw is None:
         raise OSError('disk counters are unavailable')
     devices = []

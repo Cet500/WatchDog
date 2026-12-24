@@ -90,6 +90,16 @@ class RateBook:
             del self._previous[key]
             self._optional_deltas.pop(key, None)
 
+    def snapshot(self):
+        """Shallow copy of pair state. Stored counter maps are replaced, not mutated."""
+        return dict(self._previous), dict(self._optional_deltas)
+
+    def restore(self, state):
+        """Return to a snapshot taken before an unpublished advance."""
+        previous, optional = state
+        self._previous = dict(previous)
+        self._optional_deltas = dict(optional)
+
 
 class CoreBook:
     """Per-core busy time. A changed core count starts the pair over."""

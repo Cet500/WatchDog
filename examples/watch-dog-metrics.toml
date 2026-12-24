@@ -53,7 +53,7 @@ interval_seconds = 60
 
 # Linux reads /proc/diskstats once per poll. In-flight, queue, utilization,
 # discard and flush are stored only when that file has the fields. Partitions
-# stay separate from the parent disk. Rates use the elapsed sample gap.
+# stay separate from the parent disk. Rates use the monotonic gap at that read.
 # A unique kernel WWID keeps the same device across a port change. The WWID
 # text and serial numbers are not stored. No extra settings.
 [disk]

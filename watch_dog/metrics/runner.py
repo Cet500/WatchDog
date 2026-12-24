@@ -59,7 +59,10 @@ class SystemClock:
 def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_pause=None, extended=None,
                 combine_fast=True):
     require_psutil(config)
-    extended = ExtendedSources() if extended is None else extended
+    extended = ExtendedSources(clock) if extended is None else extended
+    bind = getattr(extended, 'bind_clock', None)
+    if bind is not None:
+        bind(clock)
     log = log or ObserverLog(None)
     log_profile(config, log)
     volume_job = _Job()
@@ -88,7 +91,7 @@ def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_p
                     continue
                 due_fast.append(group)
             if due_fast:
-                poll_fast_groups(store, due_fast, extended, config, wall, log)
+                poll_fast_groups(store, due_fast, extended, config, wall, log, clock=clock)
                 for group in due_fast:
                     next_due[group.name] = mono + group.interval_seconds
         else:
@@ -97,7 +100,7 @@ def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_p
                     continue
                 if mono + 1e-9 < next_due.get(group.name, mono + 1):
                     continue
-                _poll_extended(store, group, extended, config, wall, log)
+                _poll_extended(store, group, extended, config, wall, log, clock=clock)
                 next_due[group.name] = mono + group.interval_seconds
         volumes_group = config.group('volumes')
         if volumes_group.enabled and mono + 1e-9 >= next_due.get('volumes', mono + 1):
@@ -149,7 +152,7 @@ def _host_polls(store, groups, host, wall, log):
     return polls
 
 
-def poll_fast_groups(store, groups, extended, config, wall, log, *, combine=True):
+def poll_fast_groups(store, groups, extended, config, wall, log, *, combine=True, clock=None):
     """Collect due fast groups, then store. combine=False restores per-group commits.
 
     Reads stay off the write transaction. Slow volume/SMART jobs are not started
@@ -173,7 +176,7 @@ def poll_fast_groups(store, groups, extended, config, wall, log, *, combine=True
             if group.name not in _FAST_GROUPS:
                 continue
             if combine and group.name in _COMBINE_FAST_GROUPS:
-                poll = _extended_poll(store, group, extended, config, wall, log)
+                poll = _extended_poll(store, group, extended, config, wall, log, clock=clock)
                 if poll is not None:
                     if batch is not None:
                         batch.add(poll)
@@ -185,7 +188,7 @@ def poll_fast_groups(store, groups, extended, config, wall, log, *, combine=True
                 batch = None
             else:
                 flush()
-            _poll_extended(store, group, extended, config, wall, log)
+            _poll_extended(store, group, extended, config, wall, log, clock=clock)
         if batch is not None:
             batch.finish()
             batch = None
@@ -270,35 +273,131 @@ class _FastBatch:
             raise self._error
 
 
-def _poll_extended(store, group, extended, config, wall, log):
-    poll = _extended_poll(store, group, extended, config, wall, log)
+def _poll_extended(store, group, extended, config, wall, log, clock=None):
+    poll = _extended_poll(store, group, extended, config, wall, log, clock=clock)
     if poll is not None:
         _commit_polls(store, (poll,), log)
 
 
-def _extended_poll(store, group, extended, config, wall, log):
+def _disk_wall(clock, wall):
+    """Wall clock at the disk poll. Cycle-start wall may have aged during host commit."""
+    if clock is None:
+        return wall
+    try:
+        sampled = float(clock.wall())
+    except Exception:
+        return wall
+    if sampled != sampled or sampled in (float('inf'), float('-inf')):
+        return wall
+    return sampled
+
+
+def _extended_poll(store, group, extended, config, wall, log, clock=None):
+    if group.name == 'disk':
+        return _disk_poll(store, group, extended, config, wall, log, clock=clock)
     slot = slot_to_sample(wall, group.interval_seconds, store.cursor(group.name))
     if slot is None:
         return None
-    counter_reader = getattr(extended, 'read_counters', None) if group.name in ('disk', 'network') else None
+    counter_reader = getattr(extended, 'read_counters', None) if group.name == 'network' else None
     targets = {} if counter_reader is not None else None
     census_ok = True
-    device_sightings = None
     try:
         if counter_reader is None:
             observations = tuple(extended.read(group.name, config, wall))
         else:
             poll = counter_reader(group.name, config, wall)
             observations, targets = poll.observations, poll.targets
-            if group.name == 'disk':
-                device_sightings = tuple(getattr(poll, 'devices', ()) or ())
     except Exception:
         census_ok = False
-        device_sightings = None
         observations = _extended_errors(group.name)
         log.line(f'watch-dog-metrics: {group.name} sample failed')
     return (
         group.name, slot, group.interval_seconds, int(wall), observations, {
+            'census_ok': census_ok,
+            'counter_targets': targets,
+            'device_sightings': None,
+        })
+
+
+def _disk_poll(store, group, extended, config, wall, log, clock=None):
+    """Read disk counters first, then bind the slot to that sample.
+
+    Cursor and diskstats may stall. The published slot follows the wall clock
+    taken with the counters, not the cycle start and not a stamp from before
+    the wait. A repeated or rolled-back slot is not stored, and the rate book
+    stays on the last published baseline.
+    """
+    sample_wall = wall
+    capture = None
+    poll = None
+    targets = {}
+    census_ok = True
+    device_sightings = None
+    observations = None
+    capture_disk = getattr(extended, 'capture_disk', None)
+    observe_disk = getattr(extended, 'observe_disk', None)
+    if capture_disk is None or observe_disk is None:
+        # Legacy readers update their own baseline during read_counters.
+        # Avoid consuming a duplicate slot and pass a fresh timestamp.
+        cursor = store.cursor(group.name)
+        wall = _disk_wall(clock, wall)
+        if slot_to_sample(wall, group.interval_seconds, cursor) is None:
+            return None
+    try:
+        if capture_disk is not None and observe_disk is not None:
+            capture = capture_disk(config, wall)
+            sampled = getattr(capture, 'sampled_wall', None)
+            if sampled is not None:
+                sample_wall = sampled
+            elif clock is not None:
+                sample_wall = _disk_wall(clock, wall)
+        else:
+            counter_reader = getattr(extended, 'read_counters', None)
+            if counter_reader is None:
+                observations = tuple(extended.read(group.name, config, wall))
+                targets = None
+                if clock is not None:
+                    sample_wall = _disk_wall(clock, wall)
+            else:
+                poll = counter_reader(group.name, config, wall)
+                observations, targets = poll.observations, poll.targets
+                device_sightings = tuple(getattr(poll, 'devices', ()) or ())
+                sampled = getattr(poll, 'sampled_wall', None)
+                if sampled is not None:
+                    sample_wall = sampled
+                elif clock is not None:
+                    sample_wall = _disk_wall(clock, wall)
+    except Exception:
+        census_ok = False
+        capture = None
+        device_sightings = None
+        observations = _extended_errors(group.name)
+        targets = {}
+        log.line(f'watch-dog-metrics: {group.name} sample failed')
+        if clock is not None:
+            sample_wall = _disk_wall(clock, sample_wall)
+    cursor = store.cursor(group.name)
+    slot = slot_to_sample(sample_wall, group.interval_seconds, cursor)
+    if slot is None:
+        return None
+    begin = getattr(extended, 'begin_disk_slot', None)
+    if begin is not None:
+        begin(cursor, slot)
+        if capture is None and not census_ok:
+            extended.reset_disk_rates()
+    if capture is not None:
+        try:
+            poll = observe_disk(capture)
+            observations, targets = poll.observations, poll.targets
+            device_sightings = tuple(getattr(poll, 'devices', ()) or ())
+        except Exception:
+            census_ok = False
+            device_sightings = None
+            observations = _extended_errors(group.name)
+            targets = {}
+            log.line(f'watch-dog-metrics: {group.name} sample failed')
+    return (
+        group.name, slot, group.interval_seconds, int(sample_wall), observations, {
             'census_ok': census_ok,
             'counter_targets': targets,
             'device_sightings': device_sightings,
