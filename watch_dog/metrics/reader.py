@@ -3,6 +3,7 @@ import json
 import sqlite3
 
 from ..storage import connect_database
+from .compact import HOT_SLOTS
 from .config import PRODUCT_ID, SCHEMA_VERSION
 from .storage import MetricsStorageError, _kind
 
@@ -109,7 +110,9 @@ def read_history(path, metric, target_id=None, start=None, end=None, limit=1000,
     try:
         # Ties on the same start and width appear only without target_id. The
         # primary key already orders one target, so that path stays on the view.
+        # Classic ties follow rowid. Compact ties follow the packed insertion ordinal.
         tie_by_rowid = target_id is None and _watchdog_windows_table(conn)
+        tie_by_ord = target_id is None and not tie_by_rowid and _compact_windows_view(conn)
         if tie_by_rowid:
             history = 'metrics_history_v1'
             sql = (
@@ -118,6 +121,17 @@ def read_history(path, metric, target_id=None, start=None, end=None, limit=1000,
                 'AND windows.target_id=metrics_history_v1.target_id '
                 'AND windows.bucket_start=metrics_history_v1.bucket_start '
                 'AND windows.bucket_seconds=metrics_history_v1.bucket_seconds '
+                'WHERE metrics_history_v1.metric=?'
+            )
+        elif tie_by_ord:
+            history = 'metrics_history_v1'
+            sql = (
+                'SELECT metrics_history_v1.* FROM metrics_history_v1 '
+                'JOIN (' + _packed_ord_sql() + ') AS packed '
+                'ON packed.metric=metrics_history_v1.metric '
+                'AND packed.target_id=metrics_history_v1.target_id '
+                'AND packed.bucket_start=metrics_history_v1.bucket_start '
+                'AND packed.bucket_seconds=metrics_history_v1.bucket_seconds '
                 'WHERE metrics_history_v1.metric=?'
             )
         else:
@@ -152,6 +166,11 @@ def read_history(path, metric, target_id=None, start=None, end=None, limit=1000,
                 f' ORDER BY metrics_history_v1.bucket_start {direction}, '
                 f'metrics_history_v1.bucket_seconds {direction}, windows.rowid {direction} LIMIT ?'
             )
+        elif tie_by_ord:
+            sql += (
+                f' ORDER BY metrics_history_v1.bucket_start {direction}, '
+                f'metrics_history_v1.bucket_seconds {direction}, packed.ord {direction} LIMIT ?'
+            )
         else:
             sql += f' ORDER BY bucket_start {direction}, bucket_seconds {direction} LIMIT ?'
         args.append(limit)
@@ -161,6 +180,32 @@ def read_history(path, metric, target_id=None, start=None, end=None, limit=1000,
     if newest:
         rows.reverse()
     return rows
+
+
+def _packed_ord_sql():
+    parts = []
+    for table in ('window_hot', 'window_cold'):
+        for slot in range(HOT_SLOTS):
+            parts.append(
+                'SELECT k.metric AS metric, k.target_id AS target_id, '
+                f'p.base_start + {slot} * p.stride AS bucket_start, '
+                'p.bucket_seconds AS bucket_seconds, '
+                f'p.ord{slot} AS ord '
+                f'FROM series_keys AS k JOIN {table} AS p ON p.series_id = k.series_id '
+                f'WHERE (p.present & {1 << slot}) != 0'
+            )
+    return ' UNION ALL '.join(parts)
+
+
+def _compact_windows_view(conn):
+    """True when windows is the packed compact view."""
+    found = conn.execute(
+        "SELECT type FROM sqlite_master WHERE name='windows'").fetchone()
+    if found is None or found[0] != 'view':
+        return False
+    hot = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='window_hot'").fetchone()
+    return hot is not None
 
 
 def _watchdog_windows_table(conn):

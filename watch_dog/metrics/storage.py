@@ -18,6 +18,20 @@ from .identity import (
     DeviceBinding, IdentityLedger, SmartLink, VolumeLink, fold_disks, fold_smart, fold_volumes,
     smart_block_name, span_at,
 )
+from .compact import (
+    COPY_BATCH, CompactError, LAYOUT_NAME, abort_migration, append_window as _append_packed_window,
+    begin_migration, child_span as _packed_child_span, classic_pending, copy_classic_batch,
+    covers_slot as _packed_covers_slot, delete_window_range as _delete_packed_range,
+    detect_layout as _detect_layout, expired_after as _packed_expired_after,
+    expired_head as _packed_expired_head,
+    finish_migration, first_child_start as _packed_first_child, forget_cache as _forget_cache,
+    forget_ord as _forget_ord,
+    has_metric_windows as _packed_metric_windows,
+    has_window as _packed_has_window, install_windows_view,
+    latest_before as _packed_latest_before, min_child_start as _packed_min_child,
+    min_width_start as _packed_min_width, register as _register_compact,
+    restore_classic as _restore_classic, window_targets as _packed_window_targets,
+)
 from .sources import KnownMount, KnownVolume, Observation
 
 
@@ -219,14 +233,20 @@ def _width_bound_key(metric, width):
 
 
 class MetricsStore:
-    def __init__(self, config):
+    def __init__(self, config, *, layout=None):
+        if layout not in (None, 'classic', 'compact'):
+            raise MetricsStorageError('unsupported metrics layout')
         self.config = config
+        self._requested_layout = layout
+        self._layout = 'classic'
         self.after_parent_insert = None
         self.before_aggregate = None
         self.conn = None
         self._lock = None
         self._write = threading.RLock()
         self._width_min = {}
+        self._series_rows = None
+        self._tx_depth = 0
         path = config.storage.path
         try:
             self._reject_foreign_before_lock(path)
@@ -248,6 +268,8 @@ class MetricsStore:
 
     def close(self):
         if self.conn is not None:
+            _forget_ord(self.conn)
+            _forget_cache(self.conn)
             self.conn.close()
             self.conn = None
         if self._lock is not None:
@@ -411,20 +433,112 @@ class MetricsStore:
 
     def _prepare(self):
         kind = _kind(self.conn)
+        requested = self._requested_layout
+        wanted = requested or 'classic'
         if kind == 'empty':
+            self._layout = wanted
+
             def create():
-                for statement in _SCHEMA:
+                for statement in _schema_for(self._layout):
                     self.conn.execute(statement)
+                rows = [('product_id', PRODUCT_ID), ('schema_version', SCHEMA_VERSION)]
+                if self._layout == 'compact':
+                    rows.append(('layout', LAYOUT_NAME))
+                    install_windows_view(self.conn)
                 self.conn.executemany(
-                    'INSERT INTO metadata(key, value) VALUES(?, ?)',
-                    (('product_id', PRODUCT_ID), ('schema_version', SCHEMA_VERSION)))
+                    'INSERT INTO metadata(key, value) VALUES(?, ?)', rows)
+                for statement in _VIEWS:
+                    self.conn.execute(statement)
             self._tx(create)
         elif kind != 'metrics':
             raise MetricsStorageError(_KIND_MESSAGES[kind])
+        else:
+            try:
+                actual = _detect_layout(self.conn)
+            except CompactError as exc:
+                raise MetricsStorageError(str(exc)) from exc
+            if actual == 'migrating':
+                # Classic remains the source of truth until the swap. Drop a
+                # partial pack so a crash, or a classic writer from the previous
+                # version, cannot resume from a stale copy cursor.
+                self._tx(lambda: abort_migration(self.conn))
+                actual = 'classic'
+            try:
+                if requested == 'classic' and actual == 'compact':
+                    def restore():
+                        _restore_classic(self.conn)
+                        self._layout = 'classic'
+                        self._install_views()
+                    self._tx(restore)
+                    actual = 'classic'
+                elif requested == 'compact' and actual == 'classic':
+                    self._migrate_classic()
+                    actual = 'compact'
+                elif requested not in (None, actual):
+                    raise MetricsStorageError('metrics layout does not match the existing database')
+            except CompactError as exc:
+                raise MetricsStorageError(str(exc)) from exc
+            self._layout = actual
+            if self._layout == 'compact':
+                _register_compact(self.conn)
         self.conn.execute('PRAGMA journal_mode=WAL')
         self._tx(self._ensure_extras)
-        self._tx(lambda: [self.conn.execute(statement) for statement in _VIEWS])
+        self._tx(self._install_views)
         self._sync_config()
+
+    def _install_views(self):
+        if self._layout == 'compact':
+            install_windows_view(self.conn)
+        for statement in _VIEWS:
+            self.conn.execute(statement)
+
+    def _packed(self, fn, *args):
+        try:
+            return fn(self.conn, *args)
+        except CompactError as exc:
+            raise MetricsStorageError(str(exc)) from exc
+
+    def _migrate_classic(self):
+        """Copy classic windows into packed pages without one long write lock.
+
+        Each batch commits on its own. The classic table stays readable until
+        the final swap, so a crash leaves a file the previous layout can open
+        after the migrating mark is cleared.
+        """
+        self.conn.execute('PRAGMA journal_mode=WAL')
+        try:
+            self._tx(lambda: begin_migration(self.conn))
+            while True:
+                copied = {'n': 0}
+
+                def step():
+                    copied['n'] = copy_classic_batch(self.conn, COPY_BATCH)
+
+                self._tx(step)
+                if copied['n'] == 0:
+                    break
+            pending = {'n': 1}
+
+            def check():
+                pending['n'] = classic_pending(self.conn)
+
+            self._tx(check)
+            if pending['n'] != 0:
+                self._tx(lambda: abort_migration(self.conn))
+                raise MetricsStorageError('compact migration did not copy every window')
+            def finish():
+                finish_migration(self.conn)
+                self._layout = 'compact'
+                self._install_views()
+            self._tx(finish)
+        except CompactError as exc:
+            try:
+                self._tx(lambda: abort_migration(self.conn))
+            except (CompactError, sqlite3.Error):
+                pass
+            raise MetricsStorageError(str(exc)) from exc
+        self._layout = 'compact'
+        _register_compact(self.conn)
 
     def _sync_config(self):
         def work():
@@ -449,6 +563,8 @@ class MetricsStore:
                         continue
                     if current['interval_seconds'] == group.interval_seconds and current['profile'] == encoded:
                         continue
+                    if self._series_rows is not None:
+                        self._series_rows.pop(metric, None)
                     stored = self.conn.execute(
                         'SELECT COUNT(*) AS n FROM windows WHERE metric=?', (metric,)).fetchone()
                     if stored['n']:
@@ -557,12 +673,10 @@ class MetricsStore:
                 meta['span_id'] = link.span_id
                 meta['device_key'] = link.device_key
                 meta['source'] = link.source
-            already = self.conn.execute(
-                '''SELECT 1 FROM windows
-                   WHERE metric=? AND target_id=? AND bucket_start=? AND bucket_seconds=?''',
-                (observation.metric, observation.target_id, slot, interval)).fetchone()
+            already = self._has_window(
+                observation.metric, observation.target_id, slot, interval)
             if (
-                already is None
+                not already
                 and observation.metric in SMART_CUMULATIVE
                 and observation.reason is None
                 and observation.value is not None
@@ -619,11 +733,14 @@ class MetricsStore:
         return None
 
     def _legacy_smart_value(self, ledger, metric, target, slot):
-        row = self.conn.execute(
-            '''SELECT value_min, value_max, sample_count, bucket_start FROM windows
-               WHERE metric=? AND target_id=? AND bucket_start < ?
-               ORDER BY bucket_start DESC LIMIT 1''',
-            (metric, target, slot)).fetchone()
+        if self._layout == 'compact':
+            row = self._packed(_packed_latest_before, metric, target, slot)
+        else:
+            row = self.conn.execute(
+                '''SELECT value_min, value_max, sample_count, bucket_start FROM windows
+                   WHERE metric=? AND target_id=? AND bucket_start < ?
+                   ORDER BY bucket_start DESC LIMIT 1''',
+                (metric, target, slot)).fetchone()
         if row is None or int(row['sample_count']) != 1 or float(row['value_min']) != float(row['value_max']):
             return None, None
         return float(row['value_min']), span_at(
@@ -650,8 +767,7 @@ class MetricsStore:
                 Observation(metric, None, reason, target, row['display_path']), observed_at)
 
     def _observe(self, observation, slot, interval, observed_at):
-        series = self.conn.execute(
-            'SELECT interval_seconds FROM series WHERE metric=?', (observation.metric,)).fetchone()
+        series = self._series_info(observation.metric)
         if series is None:
             raise MetricsStorageError(f'{observation.metric}: series is not enabled')
         if int(series['interval_seconds']) != interval:
@@ -661,25 +777,33 @@ class MetricsStore:
             return
         if self._range_closed(observation.metric, observation.target_id, slot, interval):
             return
-        existing = self.conn.execute(
-            '''SELECT 1 FROM windows
-               WHERE metric=? AND target_id=? AND bucket_start=? AND bucket_seconds=?''',
-            (observation.metric, observation.target_id, slot, interval)).fetchone()
-        if existing:
+        if self._has_window(observation.metric, observation.target_id, slot, interval):
             return
         self._insert_window(
             observation.metric, observation.target_id, slot, interval,
             observation.value, observation.value, observation.value, 1)
         self._upsert_latest(observation, observed_at)
 
+    def _series_info(self, metric):
+        if self._series_rows is not None and metric in self._series_rows:
+            return self._series_rows[metric]
+        row = self.conn.execute(
+            'SELECT interval_seconds, profile FROM series WHERE metric=?', (metric,)).fetchone()
+        if self._series_rows is not None:
+            self._series_rows[metric] = row
+        return row
+
     def _range_closed(self, metric, target_id, slot, interval):
-        row = self.conn.execute('SELECT profile FROM series WHERE metric=?', (metric,)).fetchone()
+        row = self._series_info(metric)
         if row is None:
             return False
         widths = [stage.bucket_seconds for stage in _profile(row['profile']) if stage.bucket_seconds > interval]
         if not widths:
             return False
         widest = max(widths)
+        if self._layout == 'compact':
+            return self._packed(
+                _packed_covers_slot, metric, target_id, slot, interval, widest)
         return self.conn.execute(
             '''SELECT 1 FROM windows
                WHERE metric=? AND target_id=? AND bucket_seconds>?
@@ -688,7 +812,22 @@ class MetricsStore:
                LIMIT 1''',
             (metric, target_id, interval, slot, slot - widest, slot)).fetchone() is not None
 
+    def _has_window(self, metric, target_id, bucket_start, bucket_seconds):
+        if self._layout == 'compact':
+            return self._packed(
+                _packed_has_window, metric, target_id, bucket_start, bucket_seconds)
+        return self.conn.execute(
+            '''SELECT 1 FROM windows
+               WHERE metric=? AND target_id=? AND bucket_start=? AND bucket_seconds=?''',
+            (metric, target_id, bucket_start, bucket_seconds)).fetchone() is not None
+
     def _insert_window(self, metric, target_id, bucket_start, bucket_seconds, value_min, value_max, value_sum, count):
+        if self._layout == 'compact':
+            self._packed(
+                _append_packed_window, metric, target_id, bucket_start, bucket_seconds,
+                value_min, value_max, value_sum, count)
+            self._note_inserted_window(metric, bucket_seconds, bucket_start)
+            return
         self.conn.execute(
             '''INSERT INTO windows(
                    metric, target_id, bucket_start, bucket_seconds, value_min, value_max, value_sum, sample_count)
@@ -733,7 +872,8 @@ class MetricsStore:
                    PRIMARY KEY(target_id, mount_path))''')
         for statement in _IDENTITY_TABLES:
             self.conn.execute(statement)
-        self._retire_window_indexes()
+        if self._layout != 'compact':
+            self._retire_window_indexes()
 
     def _rollup_stage(self, metric, child, parent, now, remaining):
         """Aggregate and absorb up to `remaining` parents.
@@ -757,8 +897,14 @@ class MetricsStore:
         self.before_aggregate = None
         if hook is not None:
             hook(self.conn)
-        targets = self._window_targets(metric)
         try:
+            # Exact child-width bound: an empty or still-too-new stage does not
+            # need the target list or a per-target minimum search.
+            if self._layout == 'compact':
+                bound = self._ensure_width_bound(metric, child_width)
+                if bound is None or bound >= upper:
+                    return 0
+            targets = self._window_targets(metric)
             return self._rollup_parents(
                 metric, child_width, width, cutoff, upper, remaining, targets, published)
         finally:
@@ -781,23 +927,25 @@ class MetricsStore:
                 if int(group['sample_count'] or 0) <= 0:
                     return published
                 target = group['target_id']
-                existing = self.conn.execute(
-                    '''SELECT 1 FROM windows
-                       WHERE metric=? AND target_id=? AND bucket_start=? AND bucket_seconds=?''',
-                    (metric, target, start, width)).fetchone()
-                if existing is None:
+                existing = self._has_window(metric, target, start, width)
+                if not existing:
                     self._insert_window(
                         metric, target, start, width,
                         float(group['value_min']), float(group['value_max']),
                         float(group['value_sum']), int(group['sample_count']))
                     if self.after_parent_insert is not None:
                         self.after_parent_insert(self.conn)
-                deleted = self.conn.execute(
-                    '''DELETE FROM windows
-                       WHERE metric=? AND target_id=? AND bucket_seconds=?
-                         AND bucket_start>=? AND bucket_start<?''',
-                    (metric, target, child_width, start, start + width))
-                if existing is not None and deleted.rowcount == 0:
+                if self._layout == 'compact':
+                    removed = self._packed(
+                        _delete_packed_range, metric, target, child_width, start, start + width)
+                else:
+                    deleted = self.conn.execute(
+                        '''DELETE FROM windows
+                           WHERE metric=? AND target_id=? AND bucket_seconds=?
+                             AND bucket_start>=? AND bucket_start<?''',
+                        (metric, target, child_width, start, start + width))
+                    removed = deleted.rowcount
+                if existing and removed == 0:
                     return published
                 published += 1
         return published
@@ -811,7 +959,13 @@ class MetricsStore:
             for row in self.conn.execute('SELECT metric, profile FROM series')}
         cutoff = now - retention
         heads = []
+        stored_widths = self._compact_stored_widths() if self._layout == 'compact' else {}
         for metric in profiles:
+            if self._layout == 'compact':
+                oldest = self._compact_metric_oldest(
+                    metric, profiles[metric], stored_widths.get(metric, ()))
+                if oldest is None or oldest >= cutoff:
+                    continue
             for target in self._window_targets(metric):
                 head = self._expired_head(metric, target, cutoff)
                 if head is not None:
@@ -825,10 +979,16 @@ class MetricsStore:
             nxt = self._expired_after(metric, target, start, rowid, cutoff)
             if nxt is not None:
                 heapq.heappush(heads, (nxt[0], nxt[2], metric, target, nxt[1]))
-        self.conn.executemany(
-            '''DELETE FROM windows
-               WHERE metric=? AND target_id=? AND bucket_start=? AND bucket_seconds=?''',
-            doomed)
+        if self._layout == 'compact':
+            for metric, target_id, bucket_start, bucket_seconds in doomed:
+                self._packed(
+                    _delete_packed_range, metric, target_id, bucket_seconds,
+                    bucket_start, bucket_start + 1)
+        else:
+            self.conn.executemany(
+                '''DELETE FROM windows
+                   WHERE metric=? AND target_id=? AND bucket_start=? AND bucket_seconds=?''',
+                doomed)
         self._retire_finished_volumes()
 
     def _retire_window_indexes(self):
@@ -857,12 +1017,17 @@ class MetricsStore:
                 if width in seen:
                     continue
                 seen.add(width)
-                found = self.conn.execute(
-                    WINDOW_WIDTH_MIN_SQL, (row['metric'], width)).fetchone()
-                start = None if found is None or found['bucket_start'] is None else int(found['bucket_start'])
+                if self._layout == 'compact':
+                    start = self._packed(_packed_min_width, row['metric'], width)
+                else:
+                    found = self.conn.execute(
+                        WINDOW_WIDTH_MIN_SQL, (row['metric'], width)).fetchone()
+                    start = None if found is None or found['bucket_start'] is None else int(found['bucket_start'])
                 self._write_width_bound(row['metric'], width, start)
 
     def _window_targets(self, metric):
+        if self._layout == 'compact':
+            return self._packed(_packed_window_targets, metric)
         targets = []
         row = self.conn.execute(WINDOW_TARGET_FROM_SQL, (metric, '')).fetchone()
         while row is not None:
@@ -876,17 +1041,23 @@ class MetricsStore:
             targets = self._window_targets(metric)
         best = None
         for target in targets:
-            if before is None:
-                row = self.conn.execute(
-                    WINDOW_CHILD_MIN_OPEN_SQL,
-                    (metric, target, int(start), int(width))).fetchone()
+            if self._layout == 'compact':
+                value = self._packed(
+                    _packed_min_child, metric, target, width, start, before)
+                if value is None:
+                    continue
             else:
-                row = self.conn.execute(
-                    WINDOW_CHILD_MIN_SQL,
-                    (metric, target, int(start), int(before), int(width))).fetchone()
-            if row is None:
-                continue
-            value = int(row['bucket_start'])
+                if before is None:
+                    row = self.conn.execute(
+                        WINDOW_CHILD_MIN_OPEN_SQL,
+                        (metric, target, int(start), int(width))).fetchone()
+                else:
+                    row = self.conn.execute(
+                        WINDOW_CHILD_MIN_SQL,
+                        (metric, target, int(start), int(before), int(width))).fetchone()
+                if row is None:
+                    continue
+                value = int(row['bucket_start'])
             if best is None or value < best:
                 best = value
         return best
@@ -908,8 +1079,11 @@ class MetricsStore:
     def _child_groups(self, metric, width, start, end, targets):
         groups = []
         for target in targets:
-            row = self.conn.execute(
-                WINDOW_CHILD_SPAN_SQL, (metric, target, start, end, width)).fetchone()
+            if self._layout == 'compact':
+                row = self._packed(_packed_child_span, metric, target, width, start, end)
+            else:
+                row = self.conn.execute(
+                    WINDOW_CHILD_SPAN_SQL, (metric, target, start, end, width)).fetchone()
             if row is None or row['sample_count'] is None or int(row['sample_count']) <= 0:
                 continue
             groups.append({
@@ -922,6 +1096,12 @@ class MetricsStore:
         return groups
 
     def _expired_head(self, metric, target, cutoff):
+        if self._layout == 'compact':
+            found = self._packed(_packed_expired_head, metric, target, cutoff)
+            if found is None:
+                return None
+            start, width, ordinal = found
+            return start, width, ordinal
         row = self.conn.execute(WINDOW_EXPIRED_HEAD_SQL, (metric, target, cutoff)).fetchone()
         if row is None:
             return None
@@ -932,6 +1112,13 @@ class MetricsStore:
         return start, chosen[1], chosen[0]
 
     def _expired_after(self, metric, target, start, rowid, cutoff):
+        if self._layout == 'compact':
+            found = self._packed(
+                _packed_expired_after, metric, target, start, rowid, cutoff)
+            if found is None:
+                return None
+            begin, width, ordinal = found
+            return begin, width, ordinal
         chosen = self._expired_rowid_at(metric, target, start, after_rowid=rowid)
         if chosen is not None:
             return start, chosen[1], chosen[0]
@@ -977,14 +1164,54 @@ class MetricsStore:
         if current is None or start < current:
             self._set_width_bound(metric, width, start)
 
+    def _compact_stored_widths(self):
+        found = {}
+        for row in self.conn.execute("SELECT key FROM metadata WHERE key LIKE 'wmin:%'"):
+            raw = row['key'] if isinstance(row, sqlite3.Row) else row[0]
+            rest = str(raw)[5:]
+            split = rest.find(':')
+            if split <= 0:
+                continue
+            try:
+                width = int(rest[:split])
+            except ValueError:
+                continue
+            found.setdefault(rest[split + 1:], set()).add(width)
+        return found
+
+    def _compact_metric_oldest(self, metric, profile, stored_widths=()):
+        """Oldest stored start for ``metric``, or ``None`` when the series is empty.
+
+        The bound is the minimum of the exact per-width starts already kept for
+        rollup. A start at or after the retention cutoff cannot expire.
+        """
+        widths = {int(stage.bucket_seconds) for stage in profile}
+        widths.update(int(width) for width in stored_widths)
+        for key_metric, width in self._width_min:
+            if key_metric == metric:
+                widths.add(int(width))
+        best = None
+        for width in widths:
+            bound = self._ensure_width_bound(metric, width)
+            if bound is None:
+                continue
+            if best is None or bound < best:
+                best = bound
+        return best
+
     def _earliest_child_start(self, metric, width):
         best = None
         for target in self._window_targets(metric):
-            row = self.conn.execute(
-                WINDOW_CHILD_FIRST_SQL, (metric, target, int(width))).fetchone()
-            if row is None:
-                continue
-            value = int(row['bucket_start'])
+            if self._layout == 'compact':
+                value = self._packed(_packed_first_child, metric, target, width)
+                if value is None:
+                    continue
+            else:
+                row = self.conn.execute(
+                    WINDOW_CHILD_FIRST_SQL, (metric, target, int(width))).fetchone()
+                if row is None:
+                    continue
+                value = int(row['bucket_start'])
             if best is None or value < best:
                 best = value
         return best
@@ -1097,6 +1324,8 @@ class MetricsStore:
                 self.conn.execute('DELETE FROM volume_mounts WHERE target_id=?', (target,))
 
     def _has_volume_windows(self, target, metrics):
+        if self._layout == 'compact':
+            return self._packed(_packed_metric_windows, target, metrics)
         binds = ','.join('?' for _ in metrics)
         return self.conn.execute(
             f'SELECT 1 FROM windows WHERE target_id=? AND metric IN ({binds}) LIMIT 1',
@@ -1356,25 +1585,34 @@ class MetricsStore:
 
     def _tx(self, work):
         with self._write:
+            if self._tx_depth:
+                work()
+                return
             previous = self.conn.isolation_level
             try:
                 self.conn.commit()
             except sqlite3.Error:
                 pass
             self.conn.isolation_level = None
+            self._series_rows = {}
+            self._tx_depth = 1
             try:
                 self.conn.execute('BEGIN IMMEDIATE')
                 try:
                     work()
                     self.conn.execute('COMMIT')
+                    _forget_cache(self.conn)
                 except BaseException:
                     self._width_min.clear()
                     try:
                         self.conn.execute('ROLLBACK')
                     except sqlite3.Error:
                         pass
+                    _forget_ord(self.conn)
                     raise
             finally:
+                self._tx_depth = 0
+                self._series_rows = None
                 self.conn.isolation_level = previous
 
     def _reject_foreign_before_lock(self, path):
@@ -1394,6 +1632,20 @@ class MetricsStore:
             conn.close()
         if kind not in ('empty', 'metrics'):
             raise MetricsStorageError(_KIND_MESSAGES[kind])
+
+
+def _schema_for(layout):
+    if layout == 'classic':
+        return _SCHEMA
+    from .compact import TABLES
+    statements = []
+    for statement in _SCHEMA:
+        text = statement.lstrip()
+        if text.startswith('CREATE TABLE windows('):
+            continue
+        statements.append(statement)
+    statements.extend(TABLES)
+    return tuple(statements)
 
 
 def _kind(conn):
