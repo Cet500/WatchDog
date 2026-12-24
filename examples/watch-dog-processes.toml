@@ -29,6 +29,10 @@ interval_seconds = 30
 timeout_seconds = 10
 max_inflight = 4
 
+# Optional. Off unless enabled is true. Linux cgroup v2 io.stat only.
+# [cgroup_io]
+# enabled = true
+
 [[rules]]
 id = "nginx"
 enabled = false

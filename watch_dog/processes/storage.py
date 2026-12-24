@@ -146,6 +146,8 @@ _VIEWS = (
     'DROP VIEW IF EXISTS processes_sources_v1',
     'DROP VIEW IF EXISTS processes_presence_v1',
     'DROP VIEW IF EXISTS processes_gaps_v1',
+    'DROP VIEW IF EXISTS processes_cgroup_io_v1',
+    'DROP VIEW IF EXISTS processes_cgroup_io_status_v1',
     '''CREATE VIEW processes_latest_v1 AS
         SELECT g.kind AS subject_kind, g.id AS subject_id, g.identity_key AS identity_key,
                g.rule_id AS rule_id, g.name AS name, g.runtime_state AS runtime_state,
@@ -266,6 +268,35 @@ _VIEWS = (
                ended_at AS ended_unix,
                reason
         FROM presence_gaps''',
+    '''CREATE VIEW processes_cgroup_io_status_v1 AS
+        SELECT s.subject_kind AS subject_kind, s.subject_id AS subject_id,
+               g.identity_key AS identity_key, g.rule_id AS rule_id, g.name AS name,
+               s.slot_start AS slot_start,
+               s.slot_start + s.interval_seconds AS slot_end,
+               strftime('%Y-%m-%dT%H:%M:%SZ', s.slot_start, 'unixepoch') AS slot_start_utc,
+               strftime('%Y-%m-%dT%H:%M:%SZ', s.slot_start + s.interval_seconds, 'unixepoch') AS slot_end_utc,
+               s.state AS state, s.detail AS detail, s.inode AS inode,
+               s.control_group AS control_group
+        FROM cgroup_io_status s
+        JOIN groups g ON g.id = s.subject_id AND s.subject_kind = g.kind''',
+    '''CREATE VIEW processes_cgroup_io_v1 AS
+        SELECT s.subject_kind AS subject_kind, s.subject_id AS subject_id,
+               g.identity_key AS identity_key, g.rule_id AS rule_id, g.name AS name,
+               s.slot_start AS slot_start,
+               s.slot_start + s.interval_seconds AS slot_end,
+               strftime('%Y-%m-%dT%H:%M:%SZ', s.slot_start, 'unixepoch') AS slot_start_utc,
+               strftime('%Y-%m-%dT%H:%M:%SZ', s.slot_start + s.interval_seconds, 'unixepoch') AS slot_end_utc,
+               s.device AS device, s.inode AS inode,
+               s.rbytes AS rbytes, s.rbytes_state AS rbytes_state,
+               s.rbytes_from AS rbytes_from, s.rbytes_to AS rbytes_to,
+               s.wbytes AS wbytes, s.wbytes_state AS wbytes_state,
+               s.wbytes_from AS wbytes_from, s.wbytes_to AS wbytes_to,
+               s.rios AS rios, s.rios_state AS rios_state,
+               s.rios_from AS rios_from, s.rios_to AS rios_to,
+               s.wios AS wios, s.wios_state AS wios_state,
+               s.wios_from AS wios_from, s.wios_to AS wios_to
+        FROM cgroup_io_samples s
+        JOIN groups g ON g.id = s.subject_id AND s.subject_kind = g.kind''',
 )
 
 
@@ -382,7 +413,7 @@ class ProcessesStore:
 
     def publish_tracked(self, slot, observed_at, process_state, poll_state, processes, groups,
                         closed_rules, enabled_rules, track_engine, interval, detail=None,
-                        host_enumeration=True):
+                        host_enumeration=True, cgroup_io=None):
         def work():
             if self._slot_taken('tracked', slot):
                 return False
@@ -394,6 +425,8 @@ class ProcessesStore:
                 self._upsert_groups(groups, processes, observed_at, slot, interval)
                 self._close_groups(closed_rules, {item.identity_key for item in groups}, observed_at)
                 self._untrack(enabled_rules, track_engine)
+                if self.config.cgroup_io.enabled:
+                    self._publish_cgroup_io(groups, cgroup_io or (), observed_at, slot, interval)
             self._insert_poll('tracked', slot, observed_at, poll_state, detail)
             return True
         return self._tx(work)
@@ -418,6 +451,7 @@ class ProcessesStore:
             removed += self._expire_snapshots(now, batch_limit)
             removed += self._expire_events(now, batch_limit)
             removed += self._expire_samples(now, batch_limit)
+            removed += self._expire_cgroup_io(now, batch_limit)
             removed += self._expire_enumerations(now, batch_limit)
             removed += self._expire_polls(now, batch_limit)
             removed += self._expire_subjects(batch_limit)
@@ -448,6 +482,7 @@ class ProcessesStore:
         self._tx(self._ensure_enumerations)
         self._tx(self._ensure_sample_bounds)
         self._tx(self._ensure_gaps)
+        self._tx(self._ensure_cgroup_io)
         self._tx(lambda: [self.conn.execute(statement) for statement in _VIEWS])
         self._tx(self._sync_retention)
         self._tx(self._sync_mode)
@@ -492,6 +527,64 @@ class ProcessesStore:
         for name in ('read_at', 'write_at', 'rx_at', 'tx_at'):
             if name not in clocks:
                 self.conn.execute(f'ALTER TABLE counters ADD COLUMN {name} INTEGER')
+
+    def _ensure_cgroup_io(self):
+        self.conn.execute(
+            '''CREATE TABLE IF NOT EXISTS cgroup_io_status(
+                subject_kind TEXT NOT NULL,
+                subject_id INTEGER NOT NULL,
+                slot_start INTEGER NOT NULL,
+                interval_seconds INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                detail TEXT,
+                inode INTEGER,
+                control_group TEXT,
+                PRIMARY KEY(subject_kind, subject_id, slot_start))''')
+        self.conn.execute(
+            '''CREATE TABLE IF NOT EXISTS cgroup_io_samples(
+                id INTEGER PRIMARY KEY,
+                subject_kind TEXT NOT NULL,
+                subject_id INTEGER NOT NULL,
+                slot_start INTEGER NOT NULL,
+                interval_seconds INTEGER NOT NULL,
+                device TEXT NOT NULL,
+                inode INTEGER,
+                rbytes INTEGER,
+                rbytes_state TEXT NOT NULL,
+                wbytes INTEGER,
+                wbytes_state TEXT NOT NULL,
+                rios INTEGER,
+                rios_state TEXT NOT NULL,
+                wios INTEGER,
+                wios_state TEXT NOT NULL,
+                rbytes_from INTEGER,
+                rbytes_to INTEGER,
+                wbytes_from INTEGER,
+                wbytes_to INTEGER,
+                rios_from INTEGER,
+                rios_to INTEGER,
+                wios_from INTEGER,
+                wios_to INTEGER,
+                UNIQUE(subject_kind, subject_id, slot_start, device))''')
+        self.conn.execute(
+            '''CREATE TABLE IF NOT EXISTS cgroup_io_counters(
+                subject_kind TEXT NOT NULL,
+                subject_id INTEGER NOT NULL,
+                device TEXT NOT NULL,
+                inode INTEGER,
+                rbytes INTEGER,
+                wbytes INTEGER,
+                rios INTEGER,
+                wios INTEGER,
+                rbytes_at INTEGER,
+                wbytes_at INTEGER,
+                rios_at INTEGER,
+                wios_at INTEGER,
+                PRIMARY KEY(subject_kind, subject_id, device))''')
+        self.conn.execute(
+            'CREATE INDEX IF NOT EXISTS cgroup_io_samples_by_subject ON cgroup_io_samples(subject_kind, subject_id, slot_start)')
+        self.conn.execute(
+            'CREATE INDEX IF NOT EXISTS cgroup_io_status_by_slot ON cgroup_io_status(slot_start)')
 
     def _sync_retention(self):
         rows = (
@@ -772,6 +865,91 @@ class ProcessesStore:
             if instance is not None:
                 self._save_counter('process', instance['id'], snapshot)
 
+    def _publish_cgroup_io(self, groups, readings, observed_at, slot, interval):
+        from .cgroup_io import fold_cgroup_io, sqlite_integer, systemd_unit_of
+        by_key = {item.identity_key: item for item in readings}
+        for draft in groups:
+            if systemd_unit_of(draft) is None:
+                continue
+            row = self.conn.execute(
+                'SELECT id, kind FROM groups WHERE identity_key=?', (draft.identity_key,)).fetchone()
+            if row is None:
+                continue
+            reading = by_key.get(draft.identity_key)
+            if reading is None:
+                reading_state, detail, inode, control_group = 'unavailable', 'cgroup_unconfirmed', None, None
+                devices = ()
+            else:
+                reading_state, detail, inode, control_group = (
+                    reading.state, reading.detail, reading.inode, reading.control_group)
+                devices = reading.devices
+            stored_inode = sqlite_integer(inode)
+            self.conn.execute(
+                '''INSERT OR IGNORE INTO cgroup_io_status(
+                    subject_kind, subject_id, slot_start, interval_seconds,
+                    state, detail, inode, control_group)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?)''',
+                (row['kind'], row['id'], slot, interval, reading_state, detail, stored_inode, control_group))
+            if reading is None or reading.state != 'ok':
+                continue
+            previous = self._cgroup_io_counters(row['kind'], row['id'])
+            deltas, saved = fold_cgroup_io(previous, reading, observed_at)
+            for delta in deltas:
+                self.conn.execute(
+                    '''INSERT OR IGNORE INTO cgroup_io_samples(
+                        subject_kind, subject_id, slot_start, interval_seconds, device, inode,
+                        rbytes, rbytes_state, wbytes, wbytes_state, rios, rios_state, wios, wios_state,
+                        rbytes_from, rbytes_to, wbytes_from, wbytes_to,
+                        rios_from, rios_to, wios_from, wios_to)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                    (row['kind'], row['id'], slot, interval, delta.device, stored_inode,
+                     sqlite_integer(delta.rbytes), delta.rbytes_state,
+                     sqlite_integer(delta.wbytes), delta.wbytes_state,
+                     sqlite_integer(delta.rios), delta.rios_state,
+                     sqlite_integer(delta.wios), delta.wios_state,
+                     sqlite_integer(delta.rbytes_from), sqlite_integer(delta.rbytes_to),
+                     sqlite_integer(delta.wbytes_from), sqlite_integer(delta.wbytes_to),
+                     sqlite_integer(delta.rios_from), sqlite_integer(delta.rios_to),
+                     sqlite_integer(delta.wios_from), sqlite_integer(delta.wios_to)))
+            current_devices = {item.device for item in devices}
+            for device in previous:
+                if device not in saved:
+                    self.conn.execute(
+                        '''DELETE FROM cgroup_io_counters
+                           WHERE subject_kind=? AND subject_id=? AND device=?''',
+                        (row['kind'], row['id'], device))
+            for device, snapshot in saved.items():
+                if device not in current_devices:
+                    continue
+                self.conn.execute(
+                    '''INSERT INTO cgroup_io_counters(
+                        subject_kind, subject_id, device, inode,
+                        rbytes, wbytes, rios, wios, rbytes_at, wbytes_at, rios_at, wios_at)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(subject_kind, subject_id, device) DO UPDATE SET
+                        inode=excluded.inode, rbytes=excluded.rbytes, wbytes=excluded.wbytes,
+                        rios=excluded.rios, wios=excluded.wios, rbytes_at=excluded.rbytes_at,
+                        wbytes_at=excluded.wbytes_at, rios_at=excluded.rios_at, wios_at=excluded.wios_at''',
+                    (row['kind'], row['id'], device, sqlite_integer(snapshot.inode),
+                     sqlite_integer(snapshot.rbytes), sqlite_integer(snapshot.wbytes),
+                     sqlite_integer(snapshot.rios), sqlite_integer(snapshot.wios),
+                     sqlite_integer(snapshot.rbytes_at), sqlite_integer(snapshot.wbytes_at),
+                     sqlite_integer(snapshot.rios_at), sqlite_integer(snapshot.wios_at)))
+
+    def _cgroup_io_counters(self, kind, subject_id):
+        from .cgroup_io import DeviceBaseline
+        rows = self.conn.execute(
+            '''SELECT device, inode, rbytes, wbytes, rios, wios,
+                      rbytes_at, wbytes_at, rios_at, wios_at
+               FROM cgroup_io_counters WHERE subject_kind=? AND subject_id=?''',
+            (kind, subject_id))
+        return {
+            row['device']: DeviceBaseline(
+                row['inode'], row['rbytes'], row['wbytes'], row['rios'], row['wios'],
+                row['rbytes_at'], row['wbytes_at'], row['rios_at'], row['wios_at'])
+            for row in rows
+        }
+
     def _close_groups(self, closed_rules, current_keys, observed_at):
         for rule_id in closed_rules:
             rows = list(self.conn.execute(
@@ -943,6 +1121,27 @@ class ProcessesStore:
             self.conn.execute('DELETE FROM samples WHERE id=?', (row['id'],))
         return len(rows)
 
+    def _expire_cgroup_io(self, now, batch):
+        cutoff = now - self.config.storage.sample_retention_seconds
+        removed = 0
+        samples = list(self.conn.execute(
+            'SELECT id FROM cgroup_io_samples WHERE slot_start < ? ORDER BY id LIMIT ?',
+            (cutoff, batch)))
+        for row in samples:
+            self.conn.execute('DELETE FROM cgroup_io_samples WHERE id=?', (row['id'],))
+            removed += 1
+        status = list(self.conn.execute(
+            '''SELECT subject_kind, subject_id, slot_start FROM cgroup_io_status
+               WHERE slot_start < ? ORDER BY slot_start, subject_id LIMIT ?''',
+            (cutoff, batch)))
+        for row in status:
+            self.conn.execute(
+                '''DELETE FROM cgroup_io_status
+                   WHERE subject_kind=? AND subject_id=? AND slot_start=?''',
+                (row['subject_kind'], row['subject_id'], row['slot_start']))
+            removed += 1
+        return removed
+
     def _service_cutoff(self, now):
         retention = min(
             self.config.storage.snapshot_retention_seconds,
@@ -987,9 +1186,14 @@ class ProcessesStore:
                WHERE observed=0
                  AND id NOT IN (SELECT subject_id FROM events WHERE subject_kind IN ('group', 'engine'))
                  AND id NOT IN (SELECT subject_id FROM samples WHERE subject_kind IN ('group', 'engine'))
+                 AND id NOT IN (SELECT subject_id FROM cgroup_io_samples WHERE subject_kind IN ('group', 'engine'))
+                 AND id NOT IN (SELECT subject_id FROM cgroup_io_status WHERE subject_kind IN ('group', 'engine'))
                ORDER BY id LIMIT ?''', (batch,)))
         for row in groups:
             self.conn.execute('DELETE FROM members WHERE group_id=?', (row['id'],))
+            self.conn.execute(
+                "DELETE FROM cgroup_io_counters WHERE subject_kind IN ('group', 'engine') AND subject_id=?",
+                (row['id'],))
             self.conn.execute('DELETE FROM groups WHERE id=?', (row['id'],))
             removed += 1
         instances = list(self.conn.execute(

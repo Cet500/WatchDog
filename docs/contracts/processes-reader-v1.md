@@ -53,11 +53,27 @@ ORDER BY pid, identity_key;
 SELECT id, started_at, started_unix, ended_at, ended_unix, reason
 FROM processes_gaps_v1
 ORDER BY started_unix, id;
+
+SELECT subject_kind, subject_id, identity_key, rule_id, name, slot_start, slot_end,
+       state, detail, inode, control_group
+FROM processes_cgroup_io_status_v1
+ORDER BY subject_kind, subject_id, slot_start
+LIMIT 1000;
+
+SELECT subject_kind, subject_id, identity_key, slot_start, slot_end, device, inode,
+       rbytes, rbytes_state, rbytes_from, rbytes_to,
+       wbytes, wbytes_state, wbytes_from, wbytes_to,
+       rios, rios_state, rios_from, rios_to,
+       wios, wios_state, wios_from, wios_to
+FROM processes_cgroup_io_v1
+ORDER BY subject_kind, subject_id, slot_start, device
+LIMIT 1000;
 ```
 
 ```python
 from watch_dog.processes.reader import (
-    read_census, read_events, read_gaps, read_latest, read_presence, read_samples, read_sources,
+    read_census, read_cgroup_io, read_cgroup_io_status, read_events, read_gaps,
+    read_latest, read_presence, read_samples, read_sources,
 )
 
 latest = read_latest('/var/lib/watch-dog/processes.sqlite3')
@@ -89,7 +105,13 @@ samples = read_samples('/var/lib/watch-dog/processes.sqlite3', subject_kind='gro
 
 Для процессов хоста сеть не собирается: `rx_state` и `tx_state` равны `unavailable`. Надёжного источника, который относит байты к одному процессу, у сборщика нет.
 
-Диск процесса пишется только из подтверждённых счётчиков хранилища. На Linux это `read_bytes` и `write_bytes`. На Windows стандартные счётчики ввода-вывода сюда не подставляются, поэтому дисковые поля остаются `unavailable`. Первый отсчёт, уменьшение счётчика и смена экземпляра дают `gap`. Совпадение двух отсчётов даёт 0 и состояние `ok`.
+Диск процесса пишется только из подтверждённых счётчиков хранилища. На Linux это `read_bytes` и `write_bytes`. На Windows стандартные счётчики ввода-вывода сюда не подставляются, поэтому дисковые поля остаются `unavailable`. Первый отсчёт, уменьшение счётчика и смена экземпляра дают `gap`. Совпадение двух отсчётов даёт 0 и состояние `ok`. Эти поля не заменяются суммой cgroup `io.stat`.
+
+При явном `[cgroup_io] enabled = true` сборщик дополнительно читает cgroup v2 `io.stat` только у однозначной systemd-группы: Linux, ключ запуска с `systemd`, подтверждённый `ControlGroup` службы либо единственный путь cgroup участников, и этот путь не делят две текущие группы. Подтверждённый `ControlGroup` текущего запуска остаётся основанием для чтения, даже если cgroup чужого процесса не прочитана или `MainPID` не подтверждён: эти дыры делают состав группы неполным и не отменяют путь службы. Без `ControlGroup` путь выводится только при полном чтении cgroup и успешном опросе служб. Windows-группы, дерево `dockerd` без `docker.service` и неоднозначный путь строк не получают. Схема чтения остаётся `schema_version=1`. Прежние представления и столбцы не меняются. База, записанная до этих представлений, при чтении даёт пустой список, пока её не откроет новый сборщик: он создаёт таблицы и не переписывает уже лежащие замеры.
+
+`processes_cgroup_io_status_v1` хранит один статус на группу и слот: `ok`, `unavailable`, `permission_denied`, `unsupported` или `source_error`. `permission_denied` — отказ в доступе, не ноль. `inode` — inode каталога cgroup на этом опросе. Повторная запись того же слота не создаёт вторую строку.
+
+`processes_cgroup_io_v1` хранит дельты `rbytes`, `wbytes`, `rios` и `wios` отдельно по устройству `major:minor`. Раздел и родительский диск не складываются. Первый отсчёт устройства, уменьшение счётчика и смена inode дают `gap`. Inode сверяется с базой этого устройства, а не с первой строкой группы: устройство, которого не было в промежуточном чтении, после новой cgroup не продолжает старое поколение. Совпадение двух отсчётов даёт 0 и `ok`. Отсутствующее поле в строке `io.stat` — `unavailable`. Пустой успешный `io.stat` не пишет строки устройств. Пропуск чтения не сдвигает базу направления и не становится нулевой дельтой. Счётчик вне диапазона SQLite INTEGER не записывается и не роняет публикацию. Сумма устройств в представление не пишется.
 
 У контейнера CPU, память, сумма чтения и записи и сумма RX/TX берутся из Docker stats, когда поле есть. Имя дисковой операции сравнивается без учёта регистра: `read`/`write` и `Read`/`Write` — одни и те же направления. Отсутствующее поле, отсутствующее направление интерфейса, отсутствующий тип дисковой операции и строка, в которой направление названо, а значение повреждено, — `unavailable`, не ноль и не сумма только целых строк. Явный 0, пустой объект `networks` и пустой список дисковых операций — измеренный ноль. Первый отсчёт счётчика — `gap`.
 

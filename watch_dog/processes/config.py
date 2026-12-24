@@ -26,7 +26,8 @@ DEFAULT_TRACKED_TIMEOUT = 20
 DEFAULT_CENSUS_TIMEOUT = 30
 DEFAULT_DOCKER_TIMEOUT = 10
 DEFAULT_MAX_INFLIGHT = 4
-CONFIG_FIELDS = {'project_id', 'host_id', 'storage', 'tracked', 'census', 'docker', 'rules'}
+CONFIG_FIELDS = {'project_id', 'host_id', 'storage', 'tracked', 'census', 'docker', 'cgroup_io', 'rules'}
+CGROUP_IO_FIELDS = {'enabled'}
 STORAGE_FIELDS = {
     'path', 'snapshot_retention_seconds', 'event_retention_seconds', 'sample_retention_seconds',
 }
@@ -79,6 +80,11 @@ class RuleSpec:
 
 
 @dataclass(frozen=True)
+class CgroupIoSpec:
+    enabled: bool
+
+
+@dataclass(frozen=True)
 class ProcessesConfig:
     path: Path
     project_id: str
@@ -89,6 +95,7 @@ class ProcessesConfig:
     census: CensusSpec
     docker: DockerSpec
     rules: tuple[RuleSpec, ...]
+    cgroup_io: CgroupIoSpec = CgroupIoSpec(False)
 
     def enabled_rules(self):
         return tuple(rule for rule in self.rules if rule.enabled)
@@ -143,10 +150,12 @@ def processes_from_mapping(data, path, *, platform=None):
     tracked = _schedule(data.get('tracked', {}), 'tracked', DEFAULT_TRACKED_SECONDS, DEFAULT_TRACKED_TIMEOUT)
     census = _census(data.get('census', {}), platform)
     docker = _docker(data.get('docker', {}))
+    cgroup_io = _cgroup_io(data.get('cgroup_io', {}))
     rules = _rules(data.get('rules', []), platform)
     if not tracked.enabled and not census.enabled and not docker.enabled:
         raise ProcessesConfigError('at least one of tracked, census, or docker must be enabled')
-    return ProcessesConfig(path, project_id, host_id, platform, storage, tracked, census, docker, rules)
+    return ProcessesConfig(
+        path, project_id, host_id, platform, storage, tracked, census, docker, rules, cgroup_io)
 
 
 def _hostname():
@@ -212,6 +221,12 @@ def _docker(raw):
         whole_seconds(raw.get('timeout_seconds', DEFAULT_DOCKER_TIMEOUT), 'docker.timeout_seconds'),
         inflight,
     )
+
+
+def _cgroup_io(raw):
+    if not isinstance(raw, dict) or set(raw) - CGROUP_IO_FIELDS:
+        raise ProcessesConfigError('cgroup_io: unknown field')
+    return CgroupIoSpec(_bool(raw.get('enabled', False), 'cgroup_io.enabled'))
 
 
 def _rules(raw, platform):

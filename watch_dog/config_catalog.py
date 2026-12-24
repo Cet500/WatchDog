@@ -35,6 +35,7 @@ def configuration_catalog():
                     'tracked': sorted(processes.SCHEDULE_FIELDS),
                     'census': sorted(processes.CENSUS_FIELDS),
                     'docker': sorted(processes.DOCKER_FIELDS),
+                    'cgroup_io': sorted(processes.CGROUP_IO_FIELDS),
                     'rules': sorted(processes.RULE_FIELDS),
                 },
             },

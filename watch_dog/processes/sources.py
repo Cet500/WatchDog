@@ -59,6 +59,7 @@ class ServiceReport:
     starts_us: dict
     detail: str | None = None
     main_pids: dict = field(default_factory=dict)
+    control_groups: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -539,6 +540,7 @@ class PsutilHost:
             clear()
         deadline = time.monotonic() + max(timeout, 0.1)
         facts = []
+        seen = set()
         partial = False
         linux = sys.platform == 'linux'
         cgroup_complete = True
@@ -553,7 +555,10 @@ class PsutilHost:
             if hole:
                 partial = True
             if fact is not None:
-                facts.append(fact)
+                key = (fact.pid, fact.started_us)
+                if key not in seen:
+                    seen.add(key)
+                    facts.append(fact)
             if linux and not cgroup_ok:
                 cgroup_complete = False
         if linux and partial:

@@ -51,6 +51,20 @@ def read_gaps(path, limit=1000):
         (limit,))
 
 
+def read_cgroup_io(path, *, subject_kind=None, subject_id=None, start=None, end=None, limit=1000):
+    """Per-device cgroup v2 io.stat deltas. A database written before this view returns []."""
+    return _optional_history(
+        path, 'processes_cgroup_io_v1',
+        subject_kind=subject_kind, subject_id=subject_id, start=start, end=end, limit=limit)
+
+
+def read_cgroup_io_status(path, *, subject_kind=None, subject_id=None, start=None, end=None, limit=1000):
+    """One status row per collected systemd group and slot. Missing views return []."""
+    return _optional_history(
+        path, 'processes_cgroup_io_status_v1',
+        subject_kind=subject_kind, subject_id=subject_id, start=start, end=end, limit=limit)
+
+
 def read_sources(path, *, source=None, limit=1000):
     _limit(limit)
     sql = 'SELECT * FROM processes_sources_v1'
@@ -81,6 +95,24 @@ def open_reader(path):
         conn.close()
         raise ProcessesStorageError('unsupported processes schema')
     return conn
+
+
+def _optional_history(path, view, *, subject_kind=None, subject_id=None, start=None, end=None, limit=1000):
+    _limit(limit)
+    conn = open_reader(path)
+    try:
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='view' AND name=?", (view,)).fetchone()
+        if not found:
+            return []
+    finally:
+        conn.close()
+    return _history(
+        path, view, 'slot_start',
+        subject_kind=subject_kind, subject_id=subject_id, start=start, end=end, limit=limit,
+        order='subject_kind, subject_id, slot_start, device' if view == 'processes_cgroup_io_v1'
+        else 'subject_kind, subject_id, slot_start',
+        end_column='slot_end')
 
 
 def _history(path, view, time_column, *, subject_kind=None, subject_id=None, start=None, end=None,

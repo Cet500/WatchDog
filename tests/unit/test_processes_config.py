@@ -42,6 +42,7 @@ class ProcessesConfigTests(unittest.TestCase):
         self.assertEqual(config.tracked.interval_seconds, DEFAULT_TRACKED_SECONDS)
         self.assertEqual(config.census.interval_seconds, DEFAULT_CENSUS_SECONDS)
         self.assertEqual(config.census.mode, 'scanner')
+        self.assertFalse(config.cgroup_io.enabled)
         self.assertEqual(config.docker.interval_seconds, DEFAULT_DOCKER_SECONDS)
         self.assertTrue(config.docker.enabled)
         self.assertEqual(config.storage.snapshot_retention_seconds, DEFAULT_SNAPSHOT_RETENTION)
@@ -86,6 +87,8 @@ enabled = false
             'project_id = "demo"\n[storage]\nsnapshot_retention_seconds = 0\n',
             'project_id = "demo"\nextra = 1\n',
             'project_id = "demo"\n[tracked]\ncolor = "red"\n',
+            'project_id = "demo"\n[cgroup_io]\nenabled = "yes"\n',
+            'project_id = "demo"\n[cgroup_io]\ninterval_seconds = 5\n',
             'project_id = "demo"\n[tracked]\nenabled = false\n[census]\nenabled = false\n[docker]\nenabled = false\n',
             'project_id = "demo"\n[[rules]]\nid = "Nginx"\nenabled = false\n',
             'project_id = "demo"\n[[rules]]\nid = "docker-engine"\nenabled = false\n',
@@ -165,6 +168,18 @@ mode = "subscriber"
 interval_seconds = 600
 '''), platform='linux')
         self.assertEqual(kept.census.interval_seconds, 600)
+
+    def test_cgroup_io_stays_off_until_explicitly_enabled(self):
+        disabled = load_processes_config(self.write('project_id = "demo"\n'), platform='linux')
+        self.assertFalse(disabled.cgroup_io.enabled)
+        enabled = load_processes_config(self.write('''
+project_id = "demo"
+[cgroup_io]
+enabled = true
+'''), platform='linux')
+        self.assertTrue(enabled.cgroup_io.enabled)
+        example = Path(__file__).parents[2] / 'examples' / 'watch-dog-processes.toml'
+        self.assertFalse(load_processes_config(example, platform='linux').cgroup_io.enabled)
 
     def test_service_config_and_cli_stay_separate(self):
         service = self.write('project_id="test"\njournal_path="journal.db"\n', 'watch-dog.toml')

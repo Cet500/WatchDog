@@ -33,7 +33,7 @@ class SystemClock:
 
 
 def run_processes(config, stop, *, host, services, docker, clock, store, log=None, inline=False,
-                  reconcile_request=None, presence=None):
+                  reconcile_request=None, presence=None, cgroup_io=None):
     log = log or ObserverLog(None)
     log.line(
         f'watch-dog-processes: start project={config.project_id} host={config.host_id} '
@@ -83,7 +83,7 @@ def run_processes(config, stop, *, host, services, docker, clock, store, log=Non
             slot = slot_to_sample(wall, spec.interval_seconds, store.last_slot(name))
             if slot is None:
                 continue
-            work = _work(name, config, host, services, docker, store, slot, wall, spec, log, book)
+            work = _work(name, config, host, services, docker, store, slot, wall, spec, log, book, cgroup_io)
             if inline:
                 work()
             else:
@@ -111,15 +111,15 @@ def _spec(config, name):
     return config.docker
 
 
-def _work(name, config, host, services, docker, store, slot, wall, spec, log, book):
+def _work(name, config, host, services, docker, store, slot, wall, spec, log, book, cgroup_io=None):
     if name == 'tracked':
-        return lambda: _tracked(config, host, services, store, slot, wall, spec, log, book)
+        return lambda: _tracked(config, host, services, store, slot, wall, spec, log, book, cgroup_io)
     if name == 'census':
         return lambda: _census(config, host, store, slot, wall, spec, log)
     return lambda: _docker(docker, store, slot, wall, spec, log)
 
 
-def _tracked(config, host, services, store, slot, wall, spec, log, book):
+def _tracked(config, host, services, store, slot, wall, spec, log, book, cgroup_io=None):
     if book is None:
         listed, report = _host_and_services(config, host, services, spec.timeout_seconds, log)
         published = listed.processes
@@ -134,12 +134,27 @@ def _tracked(config, host, services, store, slot, wall, spec, log, book):
         service_state=report.state, cgroup_complete=listed.cgroup_complete,
         track_engine=config.docker.enabled)
     poll_state = _combined(listed.state, report.state, config)
+    readings = ()
+    if config.cgroup_io.enabled:
+        from .cgroup_io import collect_cgroup_io, default_source
+        try:
+            readings = collect_cgroup_io(
+                groups, listed.processes, host_id=config.host_id, platform=config.platform,
+                enabled=True, control_groups=getattr(report, 'control_groups', None),
+                source=cgroup_io if cgroup_io is not None else default_source(),
+                cgroup_complete=listed.cgroup_complete, service_state=report.state)
+        except Exception:
+            from .cgroup_io import CgroupIoReading, systemd_unit_of
+            readings = tuple(
+                CgroupIoReading(draft.identity_key, draft.kind, 'source_error', 'source_error')
+                for draft in groups if systemd_unit_of(draft))
+            log.line('watch-dog-processes: cgroup io.stat read failed')
     try:
         store.publish_tracked(
             slot, int(wall), listed.state, poll_state, published, groups, closed,
             tuple(rule.id for rule in config.enabled_rules()), config.docker.enabled,
             spec.interval_seconds, listed.detail or report.detail,
-            host_enumeration=host_enumeration)
+            host_enumeration=host_enumeration, cgroup_io=readings)
         store.expire(int(wall))
     except Exception:
         log.line('watch-dog-processes: tracked sample was not stored')
