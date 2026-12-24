@@ -18,7 +18,7 @@
 
 ## Системные метрики
 
-- [x] [Этапы 0–1](superpowers/plans/2026-12-17-metrics-psi.md) — локальный замер и реализация PSI для CPU, памяти и I/O. [Границы проверки](progress.md).
+- [x] Этапы 0–1 — локальный замер и реализация [PSI](contracts/metrics-reader-v1.md#psi) для CPU, памяти и I/O. [Границы проверки](progress.md).
 - [x] [Этапы 2–5](plans/metrics/storage.md) — локальная реализация и тесты дисковых показателей, файловых систем, идентификации оборудования и SMART. [Результаты](progress.md).
 - [ ] [Этап 6](plans/metrics/acceptance.md) — оценить CPU, покрытие истории и влияние на ритм Core на длительном интервале. [Границы и отложенные изменения Visual](plans/metrics/README.md)
 
