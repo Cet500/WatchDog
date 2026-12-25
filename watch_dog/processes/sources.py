@@ -136,12 +136,21 @@ def plan_tracked(rules, processes, services, *, platform, host_id, process_state
         if platform == 'linux' and rule.systemd_unit:
             found, authoritative = _linux_rule(
                 rule, processes, starts, host_id, process_state, service_state, cgroup_complete)
+            # A unit confirmed in this lookup may close its previous generation
+            # even when a later unit failed. Presence in starts is confirmation
+            # only for a partial lookup. unavailable, a leftover start, an unseen
+            # unit, a partial process list, or an incomplete cgroup scan is not
+            # absence and must not close or refresh that generation.
+            can_close = (
+                process_state == 'ok' and cgroup_complete
+                and _linux_unit_confirmed(rule.systemd_unit, starts, service_state))
         elif platform == 'win32' and rule.executable:
             found, authoritative = _windows_rule(rule, processes, host_id, process_state)
+            can_close = authoritative
         else:
             continue
         groups.extend(found)
-        if authoritative:
+        if can_close:
             closed.append(rule.id)
     if track_engine:
         found, engine_closed = _engine(
@@ -339,8 +348,22 @@ def _coverage(complete, cpu, memory, read, write, rx, tx, *, require_disk, requi
     return 'complete'
 
 
+def _linux_unit_confirmed(unit, starts, service_state):
+    """True only when this lookup actually confirmed the unit.
+
+    A successful lookup confirms every requested unit, including a stopped one.
+    A partial lookup confirms only units present in starts. unavailable, or a
+    leftover start kept after a failed lookup, confirms nothing.
+    """
+    if service_state == 'ok':
+        return True
+    return service_state == 'partial' and unit in (starts or {})
+
+
 def _linux_rule(rule, processes, starts, host_id, process_state, service_state, cgroup_complete):
     authoritative = process_state == 'ok' and service_state == 'ok' and cgroup_complete
+    if not _linux_unit_confirmed(rule.systemd_unit, starts, service_state):
+        return [], False
     start = starts.get(rule.systemd_unit)
     if start is None:
         return [], authoritative

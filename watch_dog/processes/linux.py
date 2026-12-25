@@ -74,6 +74,7 @@ class SystemctlServices:
         main_pids = {}
         control_groups = {}
         invalid = False
+        failed = False
         per_call = max(timeout, 1)
         for unit in units:
             try:
@@ -83,9 +84,11 @@ class SystemctlServices:
                     capture_output=True, text=True, timeout=per_call, check=False,
                     env=_utc_env())
             except (OSError, subprocess.TimeoutExpired):
-                return ServiceReport('unavailable', {}, 'service_lookup_failed')
+                failed = True
+                break
             if completed.returncode != 0 and not completed.stdout.strip():
-                return ServiceReport('unavailable', {}, 'service_lookup_failed')
+                failed = True
+                break
             kind, token = parse_service_show(completed.stdout)
             if kind == 'invalid':
                 invalid = True
@@ -100,9 +103,22 @@ class SystemctlServices:
                 group = _field(completed.stdout, 'ControlGroup')
                 if group:
                     control_groups[unit] = group
+        if failed:
+            # Keep units already confirmed. A later timeout is not a stop of those runs
+            # and must not drop their ControlGroup before io.stat is read.
+            # A lookup that confirmed no unit is unavailable and must not carry a
+            # leftover start, MainPID, or ControlGroup from this or an earlier poll.
+            if not starts:
+                return ServiceReport(
+                    'unavailable', {}, 'service_lookup_failed', {}, {})
+            return ServiceReport(
+                'partial', starts, 'service_lookup_failed', main_pids, control_groups)
         if invalid:
-            state = 'partial' if starts else 'unavailable'
-            return ServiceReport(state, starts, 'service_lookup_invalid', main_pids, control_groups)
+            if not starts:
+                return ServiceReport(
+                    'unavailable', {}, 'service_lookup_invalid', {}, {})
+            return ServiceReport(
+                'partial', starts, 'service_lookup_invalid', main_pids, control_groups)
         return ServiceReport('ok', starts, None, main_pids, control_groups)
 
 

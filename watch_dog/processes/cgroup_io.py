@@ -4,7 +4,8 @@ The file reports block I/O charged to one cgroup and its descendants.
 It is not the same counter as /proc/<pid>/io. Partition rows and the
 parent disk stay separate: summing them would count the same work twice.
 A missing file, a denied read, a reused inode, or a decreased counter
-is not stored as zero.
+is not stored as zero. The directory inode is confirmed again after
+io.stat is read: a replacement between those steps is not an ok sample.
 """
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,6 +90,8 @@ class SysfsCgroupIo:
             return 'permission_denied'
         except FileNotFoundError:
             return 'unsupported'
+        except UnicodeError:
+            return 'unavailable'
         except OSError:
             return 'unavailable'
         return 'ok'
@@ -100,19 +103,9 @@ class SysfsCgroupIo:
         directory = resolve_cgroup_dir(self.root, control_group)
         if directory is None:
             return 'unavailable', 'cgroup_path_invalid', None, ()
-        try:
-            info = directory.stat()
-        except PermissionError:
-            return 'permission_denied', None, None, ()
-        except FileNotFoundError:
-            return 'unavailable', 'cgroup_missing', None, ()
-        except OSError:
-            return 'unavailable', 'source_error', None, ()
-        if not stat.S_ISDIR(info.st_mode):
-            return 'unavailable', 'cgroup_missing', None, ()
-        inode = sqlite_integer(int(info.st_ino))
-        if inode is None:
-            return 'source_error', 'inode_invalid', None, ()
+        status, detail, inode = _directory_inode(directory)
+        if status != 'ok':
+            return status, detail, None, ()
         path = directory / 'io.stat'
         try:
             text = path.read_text(encoding='utf-8')
@@ -120,12 +113,37 @@ class SysfsCgroupIo:
             return 'permission_denied', None, inode, ()
         except FileNotFoundError:
             return 'unavailable', 'io_stat_missing', inode, ()
+        except UnicodeError:
+            return 'source_error', 'io_stat_invalid', inode, ()
         except OSError:
             return 'unavailable', 'source_error', inode, ()
+        confirmed, reason, confirmed_inode = _directory_inode(directory)
+        if confirmed != 'ok':
+            return confirmed, reason, None, ()
+        if confirmed_inode != inode:
+            return 'source_error', 'cgroup_replaced', None, ()
         parsed, detail = parse_io_stat(text)
         if parsed is None:
             return 'source_error', detail, inode, ()
         return 'ok', None, inode, parsed
+
+
+def _directory_inode(directory):
+    """Return the sqlite-safe inode of a cgroup directory, or a read failure."""
+    try:
+        info = directory.stat()
+    except PermissionError:
+        return 'permission_denied', None, None
+    except FileNotFoundError:
+        return 'unavailable', 'cgroup_missing', None
+    except OSError:
+        return 'unavailable', 'source_error', None
+    if not stat.S_ISDIR(info.st_mode):
+        return 'unavailable', 'cgroup_missing', None
+    inode = sqlite_integer(int(info.st_ino))
+    if inode is None:
+        return 'source_error', 'inode_invalid', None
+    return 'ok', None, inode
 
 
 def unescape_cgroup_part(part):
@@ -325,6 +343,11 @@ def collect_cgroup_io(groups, processes, *, host_id, platform, enabled, control_
                 continue
             if draft.member_keys:
                 inferred = safe_control_group(member_control_group(draft, processes, host_id))
+        elif service_state == 'unavailable':
+            # A leftover ControlGroup after a fully failed lookup is a stale
+            # reference, not confirmation of this generation.
+            planned.append((draft, None, 'unavailable', 'cgroup_unconfirmed'))
+            continue
         path = reported or inferred
         if path is None:
             planned.append((draft, None, 'unavailable', 'cgroup_unconfirmed'))
@@ -359,28 +382,83 @@ def sqlite_integer(value):
 
 
 def same_cgroup_generation(previous_inode, inode):
-    """Keep a device baseline unless both inodes are known and differ."""
+    """Keep a device baseline unless both inodes are known and differ.
+
+    Unknown inode is not a confirmed generation change: the previous baseline
+    stays until both sides are known. Two known different inodes never mix.
+    """
     if previous_inode is None or inode is None:
         return True
     return previous_inode == inode
 
 
-def fold_device(previous, current, now, inode, previous_inode):
-    """Delta one device. Inode change or a decreased counter starts a new baseline."""
+def _latest_confirmed_at(baseline):
+    """Latest clock stored on any direction of this device baseline."""
+    if baseline is None:
+        return None
+    known = [
+        getattr(baseline, name + '_at')
+        for name in _WANTED
+        if getattr(baseline, name + '_at') is not None
+    ]
+    return max(known) if known else None
+
+
+def _reading_is_stale(previous_by_device, now):
+    """True when now is not strictly after the last confirmed observation.
+
+    Devices keep independent baselines, so the group clock is the latest
+    confirmed time among them. A rewind past that clock is stale for every
+    device, including one whose own baseline is older.
+    """
+    latest = None
+    for baseline in (previous_by_device or {}).values():
+        confirmed = _latest_confirmed_at(baseline)
+        if confirmed is None:
+            continue
+        latest = confirmed if latest is None else max(latest, confirmed)
+    return latest is not None and now <= latest
+
+
+def _gap_delta(device):
+    return DeviceDelta(
+        device, None, 'gap', None, 'gap', None, 'gap', None, 'gap')
+
+
+def fold_device(previous, current, now, inode, previous_inode, *, stale_reading=False):
+    """Delta one device. A stale clock keeps the confirmed baseline and inode.
+
+    Inode change or a decreased counter starts a new baseline only when now is
+    strictly after the last confirmed observation. An older or equal clock
+    cannot open a new generation or restore a stale sample. stale_reading
+    marks the whole cgroup sample as rewound: this device must not move even
+    when its own baseline is older than now.
+    """
     previous = previous or DeviceBaseline()
-    reset = not same_cgroup_generation(previous_inode, inode)
+    last_at = _latest_confirmed_at(previous)
+    stale = stale_reading or (last_at is not None and now <= last_at)
+    reset = (not stale) and (not same_cgroup_generation(previous_inode, inode))
     fields = {}
     baselines = {}
     for name in _WANTED:
         old = None if reset else getattr(previous, name)
         old_at = None if reset else getattr(previous, name + '_at')
         new = None if current is None else getattr(current, name)
-        delta, state, stored, stored_at, start, end = _direction(old, old_at, new, now)
+        if stale:
+            if new is None or sqlite_integer(new) is None:
+                delta, state, stored, stored_at, start, end = (
+                    None, 'unavailable', old, old_at, None, None)
+            else:
+                delta, state, stored, stored_at, start, end = (
+                    None, 'gap', old, old_at, None, None)
+        else:
+            delta, state, stored, stored_at, start, end = _direction(old, old_at, new, now)
         fields[name] = (delta, state, start, end)
         baselines[name] = stored
         baselines[name + '_at'] = stored_at
+    kept_inode = previous.inode if stale else (inode if inode is not None else previous.inode)
     snapshot = DeviceBaseline(
-        inode if inode is not None else previous.inode,
+        kept_inode,
         baselines['rbytes'], baselines['wbytes'], baselines['rios'], baselines['wios'],
         baselines['rbytes_at'], baselines['wbytes_at'], baselines['rios_at'], baselines['wios_at'])
     delta = DeviceDelta(
@@ -401,12 +479,27 @@ def fold_cgroup_io(previous_by_device, reading, now):
 
     Each device compares against its own DeviceBaseline.inode. A device that
     disappeared stays only while that inode still matches. An empty successful
-    reading with a new inode drops the previous generation.
+    reading with a new inode drops the previous generation. A reading whose
+    clock is not strictly forward keeps every confirmed baseline, including a
+    previous inode: a stale sample must not mix generations or overlap intervals.
     """
     previous_by_device = previous_by_device or {}
     if reading.state != 'ok':
         return (), previous_by_device
     current = {item.device: item for item in reading.devices}
+    if _reading_is_stale(previous_by_device, now):
+        saved = dict(previous_by_device)
+        deltas = []
+        for device, counters in current.items():
+            previous = previous_by_device.get(device)
+            if previous is None:
+                deltas.append(_gap_delta(device))
+                continue
+            delta, _snapshot = fold_device(
+                previous, counters, now, reading.inode, previous.inode,
+                stale_reading=True)
+            deltas.append(delta)
+        return tuple(deltas), saved
     saved = {
         device: baseline
         for device, baseline in previous_by_device.items()
@@ -427,7 +520,13 @@ def _direction(old, old_at, new, now):
     """One counter. A missing reading keeps the previous baseline and does not move its clock."""
     if new is None or sqlite_integer(new) is None:
         return None, 'unavailable', old, old_at, None, None
-    if old is None or old_at is None or now <= old_at or new < old:
+    if old is None or old_at is None:
+        return None, 'gap', new, now, None, None
+    if now <= old_at:
+        # A late poll with an older or equal clock cannot form a forward interval
+        # and must not replace the last confirmed baseline.
+        return None, 'gap', old, old_at, None, None
+    if new < old:
         return None, 'gap', new, now, None, None
     return new - old, 'ok', new, now, old_at, now
 
