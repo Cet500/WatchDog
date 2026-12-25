@@ -17,6 +17,15 @@ class ProcessesStorageError(RuntimeError):
 
 
 BATCH_LIMIT = 200
+_SAMPLES_DUP_SQL = (
+    'CREATE INDEX samples_by_subject ON samples(subject_kind, subject_id, slot_start)')
+_CGROUP_DUP_SQL = (
+    'CREATE INDEX cgroup_io_samples_by_subject '
+    'ON cgroup_io_samples(subject_kind, subject_id, slot_start)')
+_CONTAINER_OLD_SQL = 'CREATE INDEX instances_by_container ON instances(container_id)'
+_CONTAINER_NEW_SQL = (
+    'CREATE INDEX instances_by_container ON instances(container_id) '
+    'WHERE container_id IS NOT NULL')
 
 _SCHEMA = (
     'CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)',
@@ -134,9 +143,8 @@ _SCHEMA = (
         tx_at INTEGER,
         PRIMARY KEY(subject_kind, subject_id))''',
     'CREATE INDEX events_by_time ON events(observed_at, id)',
-    'CREATE INDEX samples_by_subject ON samples(subject_kind, subject_id, slot_start)',
     'CREATE INDEX snapshots_by_time ON snapshots(observed_at, id)',
-    'CREATE INDEX instances_by_container ON instances(container_id)',
+    'CREATE INDEX instances_by_container ON instances(container_id) WHERE container_id IS NOT NULL',
 )
 _VIEWS = (
     'DROP VIEW IF EXISTS processes_latest_v1',
@@ -483,6 +491,7 @@ class ProcessesStore:
         self._tx(self._ensure_sample_bounds)
         self._tx(self._ensure_gaps)
         self._tx(self._ensure_cgroup_io)
+        self._tx(self._ensure_write_layout)
         self._tx(lambda: [self.conn.execute(statement) for statement in _VIEWS])
         self._tx(self._sync_retention)
         self._tx(self._sync_mode)
@@ -581,10 +590,54 @@ class ProcessesStore:
                 rios_at INTEGER,
                 wios_at INTEGER,
                 PRIMARY KEY(subject_kind, subject_id, device))''')
-        self.conn.execute(
-            'CREATE INDEX IF NOT EXISTS cgroup_io_samples_by_subject ON cgroup_io_samples(subject_kind, subject_id, slot_start)')
-        self.conn.execute(
-            'CREATE INDEX IF NOT EXISTS cgroup_io_status_by_slot ON cgroup_io_status(slot_start)')
+        self._ensure_named_index(
+            'cgroup_io_status_by_slot', 'cgroup_io_status',
+            'CREATE INDEX cgroup_io_status_by_slot ON cgroup_io_status(slot_start)')
+
+    def _ensure_write_layout(self):
+        """Drop only the known duplicate subject indexes; keep one partial container index."""
+        self._drop_known_duplicate('samples_by_subject', 'samples', _SAMPLES_DUP_SQL)
+        self._drop_known_duplicate(
+            'cgroup_io_samples_by_subject', 'cgroup_io_samples', _CGROUP_DUP_SQL)
+        row = self._named_index('instances_by_container')
+        if row is not None and row['tbl_name'] != 'instances':
+            raise ProcessesStorageError('processes index name belongs to another table')
+        sql = None if row is None else _schema_sql(row['sql'])
+        if sql == _CONTAINER_NEW_SQL:
+            return
+        if row is not None:
+            if sql != _CONTAINER_OLD_SQL and self._index_unique(
+                    'instances', 'instances_by_container'):
+                raise ProcessesStorageError('processes container index is unique')
+            self.conn.execute('DROP INDEX instances_by_container')
+        self.conn.execute(_CONTAINER_NEW_SQL)
+
+    def _named_index(self, name):
+        return self.conn.execute(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index' AND name=?",
+            (name,)).fetchone()
+
+    def _drop_known_duplicate(self, name, table, expected_sql):
+        row = self._named_index(name)
+        if row is None or row['tbl_name'] != table:
+            return
+        if _schema_sql(row['sql']) != expected_sql or self._index_unique(table, name):
+            return
+        self.conn.execute('DROP INDEX ' + name)
+
+    def _index_unique(self, table, name):
+        for item in self.conn.execute('PRAGMA index_list(' + table + ')'):
+            if item['name'] == name:
+                return int(item['unique']) != 0
+        return False
+
+    def _ensure_named_index(self, name, table, statement):
+        row = self._named_index(name)
+        if row is None:
+            self.conn.execute(statement)
+            return
+        if row['tbl_name'] != table:
+            raise ProcessesStorageError('processes index name belongs to another table')
 
     def _sync_retention(self):
         rows = (
@@ -1274,6 +1327,10 @@ def _kind(conn):
     if meta.get('schema_version') != SCHEMA_VERSION:
         return 'unsupported'
     return 'processes'
+
+
+def _schema_sql(sql):
+    return ' '.join((sql or '').split()).rstrip(';')
 
 
 def _label(started_us):
