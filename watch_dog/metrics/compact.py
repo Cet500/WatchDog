@@ -1,9 +1,13 @@
 """Packed window pages for metrics history.
 
-Hot samples of many series share one WITHOUT ROWID table, so a poll rewrites a
-few leaves instead of a separate primary-key tail per series. Every ``HOT_SLOTS``
-aligned samples a block is sealed into ``window_cold``. Slots stay discrete: a
-hole is not a value, and each slot keeps its own min, max, sum and count.
+Hot samples of many series share one rowid table, so a poll rewrites a few
+leaves instead of a separate primary-key tail per series. Repeated slot updates
+change the row body only: the unique key ``(series_id, bucket_seconds)`` stays
+put, so that index is not dirtied on every poll. Lookups stay on that key and
+on the rowid of the found page; the hot table holds at most one live page per
+series width. Every ``HOT_SLOTS`` aligned samples a block is sealed into
+``window_cold``. Slots stay discrete: a hole is not a value, and each slot
+keeps its own min, max, sum and count.
 
 ``windows`` is a SQL view over those pages, so ``metrics_history_v1`` and a
 plain ``SELECT`` from ``windows`` still return one row per stored sample.
@@ -34,6 +38,7 @@ import sqlite3
 LAYOUT_NAME = 'compact-pages-v2'
 MIGRATE_NAME = 'compact-migrating-v2'
 HOT_SLOTS = 8
+SERIES_BLOCK = 8
 COPY_BATCH = 2000
 _SLOT_FIELDS = ('value_min', 'value_max', 'value_sum', 'sample_count', 'ord')
 # sqlite3.Connection has no __dict__ on CPython 3.14, so the insertion counter
@@ -107,6 +112,14 @@ def _slot_columns():
 
 
 _PAGE_COLUMNS = _slot_columns()
+_HOT_VALUE_COLUMNS = (
+    'series_id', 'bucket_seconds', 'base_start', 'stride', 'present',
+) + tuple(
+    f'{field}{index}'
+    for index in range(HOT_SLOTS)
+    for field in ('min', 'max', 'sum', 'cnt', 'ord')
+)
+_HOT_PK = ('series_id', 'bucket_seconds')
 
 TABLES = (
     '''CREATE TABLE IF NOT EXISTS series_keys(
@@ -122,7 +135,7 @@ TABLES = (
         present INTEGER NOT NULL,
         {_PAGE_COLUMNS},
         PRIMARY KEY(series_id, bucket_seconds)
-    ) WITHOUT ROWID''',
+    )''',
     f'''CREATE TABLE IF NOT EXISTS window_cold(
         base_start INTEGER NOT NULL,
         bucket_seconds INTEGER NOT NULL,
@@ -132,31 +145,90 @@ TABLES = (
         {_PAGE_COLUMNS},
         PRIMARY KEY(base_start, bucket_seconds, series_id)
     ) WITHOUT ROWID''',
-    '''CREATE INDEX IF NOT EXISTS window_cold_by_series
-       ON window_cold(series_id, bucket_seconds, base_start)''',
+    f'''CREATE INDEX IF NOT EXISTS window_cold_by_series
+       ON window_cold((series_id / {SERIES_BLOCK}), bucket_seconds, base_start, series_id)''',
 )
+_COLD_TABLE = 'window_cold'
+_COLD_INDEX = 'window_cold_by_series'
+_COLD_INDEX_CREATE = (
+    f'CREATE INDEX {_COLD_INDEX} ON {_COLD_TABLE}'
+    f'((series_id / {SERIES_BLOCK}), bucket_seconds, base_start, series_id)'
+)
+_COLD_COLUMNS = (
+    'base_start', 'bucket_seconds', 'series_id', 'stride', 'present',
+    *(
+        name
+        for index in range(HOT_SLOTS)
+        for name in (f'min{index}', f'max{index}', f'sum{index}', f'cnt{index}', f'ord{index}')
+    ),
+)
+_COLD_PK = ('base_start', 'bucket_seconds', 'series_id')
 
 
-def _slot_select(alias, slot):
+def _series_match(column='series_id'):
+    """Equality that can seek the cold series-block index and keep the series."""
     return (
-        f'{alias}.base_start + {slot} * {alias}.stride AS bucket_start, '
-        f'{alias}.bucket_seconds AS bucket_seconds, '
-        f'{alias}.min{slot} AS value_min, {alias}.max{slot} AS value_max, '
-        f'{alias}.sum{slot} AS value_sum, {alias}.cnt{slot} AS sample_count'
+        f'{column} / {SERIES_BLOCK} = ? / {SERIES_BLOCK} AND {column}=?'
+    )
+
+
+def _series_join(left, right):
+    """Join equality that keeps neighbouring series in one index block."""
+    return (
+        f'({left} / {SERIES_BLOCK}) = ({right} / {SERIES_BLOCK}) AND {left} = {right}'
+    )
+
+
+def _series_args(series_id, *rest):
+    series_id = int(series_id)
+    return (series_id, series_id, *rest)
+
+
+def _page_series_join(table):
+    """Hot pages seek the rowid primary key; cold pages seek the blocked index."""
+    if table == 'window_hot':
+        return 'p.series_id = k.series_id'
+    return _series_join('p.series_id', 'k.series_id')
+
+
+def _slot_numbers_sql():
+    """Eight slot indexes as a constant table. CROSS JOIN expands a page once."""
+    return (
+        '(SELECT 0 AS slot'
+        + ''.join(f' UNION ALL SELECT {slot}' for slot in range(1, HOT_SLOTS))
+        + ')'
+    )
+
+
+def _slot_case(alias, prefix):
+    arms = ' '.join(
+        f'WHEN {slot} THEN {alias}.{prefix}{slot}' for slot in range(HOT_SLOTS))
+    return f'CASE s.slot {arms} END'
+
+
+def _windows_branch(table):
+    """One page walk per table: series join first, then CROSS JOIN of slots."""
+    return (
+        'SELECT k.metric AS metric, k.target_id AS target_id, '
+        'p.base_start + s.slot * p.stride AS bucket_start, '
+        'p.bucket_seconds AS bucket_seconds, '
+        f'CAST({_slot_case("p", "min")} AS REAL) AS value_min, '
+        f'CAST({_slot_case("p", "max")} AS REAL) AS value_max, '
+        f'CAST({_slot_case("p", "sum")} AS REAL) AS value_sum, '
+        f'CAST({_slot_case("p", "cnt")} AS INTEGER) AS sample_count '
+        f'FROM series_keys AS k JOIN {table} AS p ON {_page_series_join(table)} '
+        f'CROSS JOIN {_slot_numbers_sql()} AS s '
+        'WHERE (p.present & (1 << s.slot)) != 0'
     )
 
 
 def _windows_view_sql():
-    parts = []
-    for table in ('window_hot', 'window_cold'):
-        for slot in range(HOT_SLOTS):
-            parts.append(
-                'SELECT k.metric AS metric, k.target_id AS target_id, '
-                + _slot_select('p', slot)
-                + f' FROM series_keys AS k JOIN {table} AS p ON p.series_id = k.series_id'
-                + f' WHERE (p.present & {1 << slot}) != 0'
-            )
-    return 'CREATE VIEW windows AS\n' + '\nUNION ALL\n'.join(parts)
+    return (
+        'CREATE VIEW windows AS\n'
+        + _windows_branch('window_hot')
+        + '\nUNION ALL\n'
+        + _windows_branch('window_cold')
+    )
 
 
 WINDOWS_VIEW = _windows_view_sql()
@@ -233,7 +305,302 @@ def register(conn):
 def install_compact_schema(conn):
     for statement in TABLES:
         conn.execute(statement)
+    ensure_hot_rowid(conn)
+    ensure_cold_series_index(conn)
     _ensure_ord(conn)
+
+
+def _cell(row, key, index):
+    if isinstance(row, sqlite3.Row):
+        return row[key]
+    return row[index]
+
+
+def _hot_listed(conn):
+    """Return the ``PRAGMA table_list`` row for ``window_hot``, or ``None``."""
+    for row in conn.execute('PRAGMA table_list'):
+        if _cell(row, 'name', 1) == 'window_hot' and _cell(row, 'type', 2) == 'table':
+            return row
+    return None
+
+
+def _hot_pk_columns(conn):
+    keyed = []
+    for row in conn.execute('PRAGMA table_info(window_hot)'):
+        pk = int(_cell(row, 'pk', 5))
+        if pk:
+            keyed.append((pk, _cell(row, 'name', 1)))
+    keyed.sort()
+    return tuple(name for _pk, name in keyed)
+
+
+def _windows_type(conn):
+    row = conn.execute(
+        "SELECT type FROM sqlite_master WHERE name='windows'").fetchone()
+    if row is None:
+        return None
+    return row['type'] if isinstance(row, sqlite3.Row) else row[0]
+
+
+def _index_columns(conn, name):
+    quoted = '"' + str(name).replace('"', '""') + '"'
+    columns = []
+    for row in conn.execute(f'PRAGMA index_info({quoted})'):
+        columns.append(_cell(row, 'name', 2))
+    return tuple(columns)
+
+
+def _hot_pk_index_ready(conn):
+    """True when the hot primary key is a full unique index, not a partial one."""
+    found = False
+    for row in conn.execute('PRAGMA index_list(window_hot)'):
+        if _cell(row, 'origin', 3) != 'pk':
+            continue
+        unique = int(_cell(row, 'unique', 2))
+        partial = int(_cell(row, 'partial', 4))
+        if unique != 1 or partial != 0:
+            return False
+        if _index_columns(conn, _cell(row, 'name', 1)) != _HOT_PK:
+            return False
+        found = True
+    return found
+
+
+def _hot_table_ready(conn):
+    """True when ``window_hot`` is a rowid table keyed by series and width.
+
+    Readiness comes from ``PRAGMA table_list``, ``table_info`` and
+    ``index_list``. The CREATE SQL text is not consulted, so a CHECK string
+    cannot hide or fake WITHOUT ROWID storage.
+    """
+    listed = _hot_listed(conn)
+    if listed is None:
+        return False
+    if int(_cell(listed, 'wr', 4)) != 0:
+        return False
+    if _hot_pk_columns(conn) != _HOT_PK:
+        return False
+    return _hot_pk_index_ready(conn)
+
+
+def _hot_column_names(conn):
+    names = []
+    for row in conn.execute('PRAGMA table_xinfo(window_hot)'):
+        hidden = int(_cell(row, 'hidden', 6))
+        if hidden:
+            continue
+        names.append(_cell(row, 'name', 1))
+    return tuple(names)
+
+
+def _assert_hot_rebuild_source(conn):
+    """Refuse a rebuild that would drop unknown hot columns, indexes or triggers."""
+    actual = set(_hot_column_names(conn))
+    expected = set(_HOT_VALUE_COLUMNS)
+    if actual != expected:
+        raise CompactError('packed hot table has unknown fields')
+    for row in conn.execute('PRAGMA index_list(window_hot)'):
+        origin = _cell(row, 'origin', 3)
+        unique = int(_cell(row, 'unique', 2))
+        partial = int(_cell(row, 'partial', 4))
+        columns = _index_columns(conn, _cell(row, 'name', 1))
+        if origin == 'pk' and unique == 1 and partial == 0 and columns == _HOT_PK:
+            continue
+        raise CompactError('packed hot table has unknown indexes')
+    trigger = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name='window_hot' LIMIT 1"
+    ).fetchone()
+    if trigger is not None:
+        raise CompactError('packed hot table has unknown triggers')
+
+
+def _drop_compact_windows_objects(conn):
+    """Drop compact public objects. Leave a classic ``windows`` table untouched."""
+    if _windows_type(conn) == 'table':
+        return
+    conn.execute('DROP VIEW IF EXISTS metrics_history_v1')
+    conn.execute('DROP TRIGGER IF EXISTS windows_instead_insert')
+    conn.execute('DROP TRIGGER IF EXISTS windows_instead_delete')
+    conn.execute('DROP TRIGGER IF EXISTS windows_instead_update')
+    conn.execute('DROP VIEW IF EXISTS windows')
+
+
+def ensure_hot_rowid(conn):
+    """Rebuild a Compact 5 or unpacked hot table as a keyed rowid table.
+
+    Compact 5 stores the live page in a WITHOUT ROWID primary-key tree, so a
+    slot update rewrites that key leaf. A prototype rowid table without the
+    unique key makes ``series_id`` lookups scan. The rebuilt table keeps the
+    implicit rowid as the record address and restores
+    ``PRIMARY KEY(series_id, bucket_seconds)`` so uniqueness and indexed
+    lookup stay in SQLite. Public ``windows`` rows stay the same. The rebuild
+    runs in the caller's transaction and refuses an external call that is not
+    already inside one. Extra hot columns, indexes or triggers stop the
+    rebuild before any drop. A classic ``windows`` table is not dropped: that
+    table remains the source of truth until the compact swap.
+    """
+    if _hot_listed(conn) is None or _hot_table_ready(conn):
+        return
+    _assert_hot_rebuild_source(conn)
+    if not conn.in_transaction:
+        raise CompactError('packed hot rebuild requires a transaction')
+    forget_cache(conn)
+    forget_bounds(conn)
+    if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='window_hot_rowid'").fetchone() is not None:
+        raise CompactError('packed hot rebuild is blocked')
+    _drop_compact_windows_objects(conn)
+    conn.execute(
+        f'''CREATE TABLE window_hot_rowid(
+            series_id INTEGER NOT NULL,
+            bucket_seconds INTEGER NOT NULL,
+            base_start INTEGER NOT NULL,
+            stride INTEGER NOT NULL,
+            present INTEGER NOT NULL,
+            {_PAGE_COLUMNS},
+            PRIMARY KEY(series_id, bucket_seconds)
+        )''')
+    columns = ', '.join(_HOT_VALUE_COLUMNS)
+    try:
+        conn.execute(f'INSERT INTO window_hot_rowid({columns}) SELECT {columns} FROM window_hot')
+    except sqlite3.IntegrityError as exc:
+        raise CompactError('packed windows contain a duplicate') from exc
+    conn.execute('DROP TABLE window_hot')
+    conn.execute('ALTER TABLE window_hot_rowid RENAME TO window_hot')
+
+
+def _sql_text(row, key='sql', index=0):
+    if row is None:
+        return None
+    if isinstance(row, sqlite3.Row):
+        return row[key]
+    return row[index]
+
+
+def _compact_sql(sql):
+    if not sql:
+        return ''
+    return ''.join(str(sql).split()).lower().rstrip(';')
+
+
+def _allowed_cold_index_kind(sql):
+    """Return ``c5``, ``da`` or ``None`` for a stored cold-series index statement."""
+    compact = _compact_sql(sql)
+    allowed = {
+        f'createindex{_COLD_INDEX}on{_COLD_TABLE}(series_id,bucket_seconds,base_start)': 'c5',
+        f'createindexifnotexists{_COLD_INDEX}on{_COLD_TABLE}(series_id,bucket_seconds,base_start)': 'c5',
+        (
+            f'createindex{_COLD_INDEX}on{_COLD_TABLE}'
+            f'((series_id/{SERIES_BLOCK}),bucket_seconds,base_start,series_id)'
+        ): 'da',
+        (
+            f'createindexifnotexists{_COLD_INDEX}on{_COLD_TABLE}'
+            f'((series_id/{SERIES_BLOCK}),bucket_seconds,base_start,series_id)'
+        ): 'da',
+    }
+    return allowed.get(compact)
+
+
+def _named_index(conn, name):
+    row = conn.execute(
+        "SELECT tbl_name, sql FROM sqlite_master WHERE type='index' AND name=?",
+        (name,)).fetchone()
+    if row is None:
+        return None
+    table = row['tbl_name'] if isinstance(row, sqlite3.Row) else row[0]
+    sql = row['sql'] if isinstance(row, sqlite3.Row) else row[1]
+    return table, sql
+
+
+def _window_cold_schema_known(conn):
+    """True when ``window_cold`` matches the packed Compact 5 / DA table."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+        (_COLD_TABLE,)).fetchone()
+    sql = _sql_text(row)
+    if not sql or 'WITHOUT ROWID' not in sql.upper():
+        return False
+    info = list(conn.execute(f'PRAGMA table_info({_COLD_TABLE})'))
+    names = tuple(
+        item['name'] if isinstance(item, sqlite3.Row) else item[1]
+        for item in info)
+    if names != _COLD_COLUMNS:
+        return False
+    keyed = []
+    for item in info:
+        pk = int(item['pk'] if isinstance(item, sqlite3.Row) else item[5])
+        name = item['name'] if isinstance(item, sqlite3.Row) else item[1]
+        if pk:
+            keyed.append((pk, name))
+    keyed.sort()
+    return tuple(name for _pk, name in keyed) == _COLD_PK
+
+
+def _drop_owned_cold_series_index(conn):
+    """Drop ``window_cold_by_series`` only when it belongs to ``window_cold``."""
+    found = _named_index(conn, _COLD_INDEX)
+    if found is None:
+        return
+    table, sql = found
+    if table != _COLD_TABLE:
+        raise CompactError('cold series index belongs to another table')
+    if _allowed_cold_index_kind(sql) is None:
+        raise CompactError('unsupported packed cold series index')
+    conn.execute(f'DROP INDEX {_COLD_INDEX}')
+
+
+def _ensure_cold_series_index_body(conn):
+    tables = {
+        row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    found = _named_index(conn, _COLD_INDEX)
+    if _COLD_TABLE not in tables:
+        if found is not None:
+            raise CompactError('cold series index belongs to another table')
+        return
+    if not _window_cold_schema_known(conn):
+        raise CompactError('unsupported packed cold table')
+    if found is None:
+        conn.execute(_COLD_INDEX_CREATE)
+        return
+    table, sql = found
+    if table != _COLD_TABLE:
+        raise CompactError('cold series index belongs to another table')
+    kind = _allowed_cold_index_kind(sql)
+    if kind is None:
+        raise CompactError('unsupported packed cold series index')
+    if kind == 'da':
+        return
+    _drop_owned_cold_series_index(conn)
+    conn.execute(_COLD_INDEX_CREATE)
+
+
+def ensure_cold_series_index(conn):
+    """Replace a Compact 5 series index with the blocked expression index.
+
+    Compact 5 stores ``window_cold_by_series(series_id, bucket_seconds, base_start)``.
+    ``CREATE INDEX IF NOT EXISTS`` leaves that definition in place, so an opener
+    rebuilds the secondary index when the stored SQL is the known Compact 5 form.
+    The ``window_cold`` table, its rows and its primary key stay unchanged.
+    Unknown table or index DDL is refused. ``DROP INDEX`` runs only after the
+    stored name is confirmed to belong to ``window_cold``. The rebuild runs in
+    the caller's transaction, or in a short transaction of its own so a failure
+    between ``DROP INDEX`` and ``CREATE INDEX`` restores the previous index.
+    """
+    started = False
+    if not conn.in_transaction:
+        conn.execute('BEGIN IMMEDIATE')
+        started = True
+    try:
+        _ensure_cold_series_index_body(conn)
+        if started:
+            conn.execute('COMMIT')
+    except BaseException:
+        if started:
+            try:
+                conn.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+        raise
 
 
 def install_history_view(conn):
@@ -243,6 +610,13 @@ def install_history_view(conn):
 
 
 def install_windows_view(conn):
+    # Same transaction as the view rebuild, so a crash cannot leave compact
+    # pages without the public ``windows`` view. A classic file still stores
+    # ``windows`` as a table; that object must stay in place.
+    if _windows_type(conn) == 'table':
+        raise CompactError('classic windows table is still in place')
+    ensure_hot_rowid(conn)
+    ensure_cold_series_index(conn)
     conn.execute('DROP VIEW IF EXISTS metrics_history_v1')
     conn.execute('DROP VIEW IF EXISTS windows')
     conn.execute(WINDOWS_VIEW)
@@ -352,8 +726,8 @@ def abort_migration(conn):
     """Drop a partial pack and keep the classic windows table."""
     forget_cache(conn)
     forget_bounds(conn)
-    for name in ('window_cold_by_series',):
-        conn.execute(f'DROP INDEX IF EXISTS {name}')
+    # DROP TABLE removes indexes that belong to the packed tables. Dropping the
+    # index by name would also remove a same-named index of a foreign table.
     for name in ('window_hot', 'window_cold', 'series_keys'):
         conn.execute(f'DROP TABLE IF EXISTS {name}')
     conn.execute("DELETE FROM metadata WHERE key IN ('layout', 'window_ord', 'layout_copy')")
@@ -397,7 +771,6 @@ def restore_classic(conn):
         restored = int(conn.execute('SELECT COUNT(*) FROM windows').fetchone()[0])
         if restored != packed:
             raise CompactError('classic restore did not copy every window')
-        conn.execute('DROP INDEX IF EXISTS window_cold_by_series')
         conn.execute('DROP TABLE window_hot')
         conn.execute('DROP TABLE window_cold')
         conn.execute('DROP TABLE series_keys')
@@ -548,10 +921,12 @@ def window_targets(conn, metric):
                  AND (
                    EXISTS (
                      SELECT 1 FROM window_hot AS h
-                     WHERE h.series_id=k.series_id AND h.present!=0)
+                     WHERE h.series_id=k.series_id
+                       AND h.present!=0)
                    OR EXISTS (
                      SELECT 1 FROM window_cold AS c
-                     WHERE c.series_id=k.series_id AND c.present!=0)
+                     WHERE ''' + _series_join('c.series_id', 'k.series_id') + '''
+                       AND c.present!=0)
                  )
                ORDER BY k.target_id''',
             (metric,))
@@ -606,7 +981,7 @@ def metric_min_start(conn, metric, width, start=None, before=None):
     sql = f'''SELECT c.series_id AS series_id, c.bucket_seconds AS bucket_seconds,
                      c.base_start AS base_start, c.stride AS stride, c.present AS present
               FROM window_cold AS c
-              JOIN series_keys AS k ON k.series_id = c.series_id
+              JOIN series_keys AS k ON {_series_join('k.series_id', 'c.series_id')}
               WHERE k.metric=? AND c.bucket_seconds=? AND c.base_start>=?'''
     args = [metric, width, lo]
     if before_bound is not None:
@@ -663,7 +1038,7 @@ def metric_child_groups(conn, metric, width, start, end):
                    c.stride AS stride, c.present AS present,
                    {', '.join(f'c.min{index}, c.max{index}, c.sum{index}, c.cnt{index}' for index in range(HOT_SLOTS))}
             FROM window_cold AS c
-            JOIN series_keys AS k ON k.series_id = c.series_id
+            JOIN series_keys AS k ON {_series_join('k.series_id', 'c.series_id')}
             WHERE k.metric=? AND c.bucket_seconds=? AND c.base_start>=? AND c.base_start<?
             ORDER BY c.base_start, k.target_id''',
         (metric, width, lo, end))
@@ -844,7 +1219,7 @@ def _packed_slots_sql():
                 f'p.min{slot} AS value_min, p.max{slot} AS value_max, '
                 f'p.sum{slot} AS value_sum, p.cnt{slot} AS sample_count, '
                 f'p.ord{slot} AS ord '
-                f'FROM series_keys AS k JOIN {table} AS p ON p.series_id = k.series_id '
+                f'FROM series_keys AS k JOIN {table} AS p ON {_page_series_join(table)} '
                 f'WHERE (p.present & {1 << slot}) != 0'
             )
     return ' UNION ALL '.join(parts)
@@ -858,9 +1233,12 @@ def _assert_packed_integrity(conn):
         raise CompactError('packed metrics pages are missing')
     slots = _packed_slots_sql()
     for table in ('window_hot', 'window_cold'):
+        join = (
+            'k.series_id = p.series_id' if table == 'window_hot'
+            else _series_join('k.series_id', 'p.series_id'))
         if conn.execute(
                 f'''SELECT 1 FROM {table} AS p
-                    LEFT JOIN series_keys AS k ON k.series_id = p.series_id
+                    LEFT JOIN series_keys AS k ON {join}
                     WHERE k.series_id IS NULL LIMIT 1''').fetchone() is not None:
             raise CompactError('packed page has no series')
         if conn.execute(
@@ -872,6 +1250,11 @@ def _assert_packed_integrity(conn):
                     LIMIT 1''').fetchone() is not None:
             raise CompactError('packed page metadata is corrupt')
         if table == 'window_hot':
+            if conn.execute(
+                    '''SELECT 1 FROM window_hot
+                       GROUP BY series_id, bucket_seconds
+                       HAVING COUNT(*) > 1 LIMIT 1''').fetchone() is not None:
+                raise CompactError('packed windows contain a duplicate')
             aligned = (
                 f'''SELECT 1 FROM {table}
                     WHERE base_start % bucket_seconds != 0
@@ -941,7 +1324,7 @@ def _iter_slots(conn):
         for row in conn.execute(f'SELECT * FROM {table}'):
             _note_page()
             metric, target = names[int(row['series_id'])]
-            width = int(row['bucket_seconds'])
+            width = _stored_width(row['bucket_seconds'])
             for begin, entry in _page_slots(row):
                 yield {
                     'metric': metric,
@@ -1009,12 +1392,42 @@ def _series_has_slots(conn, series_id):
         (series_id,)).fetchone()
     if found is None:
         found = conn.execute(
-            'SELECT 1 FROM window_cold WHERE series_id=? AND present!=0 LIMIT 1',
-            (series_id,)).fetchone()
+            f'SELECT 1 FROM window_cold WHERE {_series_match()} AND present!=0 LIMIT 1',
+            _series_args(series_id)).fetchone()
     present = found is not None
     if cache is not None:
         cache['has_slots'][series_id] = present
     return present
+
+
+def _stored_width(value):
+    """Return a stored width. INTEGER affinity can keep REAL or BLOB; do not coerce."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise CompactError('packed page metadata is corrupt')
+    return value
+
+
+def _next_cold_width(conn, series_id, after=None):
+    """Next stored cold width of one series. SQLite can seek the blocked index."""
+    if after is None:
+        row = conn.execute(
+            f'''SELECT bucket_seconds FROM window_cold
+                WHERE {_series_match()}
+                ORDER BY bucket_seconds LIMIT 1''',
+            _series_args(series_id)).fetchone()
+    else:
+        after = _stored_width(after)
+        row = conn.execute(
+            f'''SELECT bucket_seconds FROM window_cold
+                WHERE {_series_match()} AND bucket_seconds>?
+                ORDER BY bucket_seconds LIMIT 1''',
+            _series_args(series_id, after)).fetchone()
+    if row is None:
+        return None
+    width = _stored_width(row[0])
+    if after is not None and width <= after:
+        raise CompactError('packed page metadata is corrupt')
+    return width
 
 
 def _series_widths(conn, series_id):
@@ -1023,14 +1436,23 @@ def _series_widths(conn, series_id):
     if cache is not None and series_id in cache['widths']:
         return list(cache['widths'][series_id])
     widths = {
-        int(row[0])
+        _stored_width(row[0])
         for row in conn.execute(
-            'SELECT bucket_seconds FROM window_hot WHERE series_id=?', (series_id,))}
-    widths.update(
-        int(row[0])
-        for row in conn.execute(
-            'SELECT DISTINCT bucket_seconds FROM window_cold WHERE series_id=?',
-            (series_id,)))
+            'SELECT bucket_seconds FROM window_hot WHERE series_id=?',
+            (series_id,))}
+    # A series has few widths and many cold pages. DISTINCT would walk every
+    # matching index leaf; each LIMIT 1 lookup stops at the next width.
+    width = _next_cold_width(conn, series_id)
+    steps = 0
+    while width is not None:
+        widths.add(width)
+        nxt = _next_cold_width(conn, series_id, width)
+        if nxt is not None and nxt <= width:
+            raise CompactError('packed page metadata is corrupt')
+        width = nxt
+        steps += 1
+        if steps > 1024:
+            raise CompactError('packed page metadata is corrupt')
     ordered = tuple(sorted(widths))
     if cache is not None:
         cache['widths'][series_id] = ordered
@@ -1115,9 +1537,9 @@ def _width_table_pages_between(conn, series_id, width, start, end, values=False)
     columns = _PAGE_VALUES if values else _PAGE_META
     cursor = conn.execute(
         f'''SELECT {columns} FROM window_cold
-           WHERE series_id=? AND bucket_seconds=? AND base_start>=? AND base_start<?
+           WHERE {_series_match()} AND bucket_seconds=? AND base_start>=? AND base_start<?
            ORDER BY base_start''',
-        (series_id, width, lo, end))
+        _series_args(series_id, width, lo, end))
     try:
         for row in cursor:
             _note_page()
@@ -1163,8 +1585,8 @@ def _min_width_start(conn, series_id, width, start, before):
                 best = begin
     lo = _INT_MIN if start_bound is None else _overlap_lo(start_bound, width)
     sql = f'''SELECT {_PAGE_META} FROM window_cold
-             WHERE series_id=? AND bucket_seconds=? AND base_start>=?'''
-    args = [series_id, width, lo]
+             WHERE {_series_match()} AND bucket_seconds=? AND base_start>=?'''
+    args = [series_id, series_id, width, lo]
     if before_bound is not None:
         sql += ' AND base_start<?'
         args.append(before_bound)
@@ -1205,9 +1627,9 @@ def _latest_width_before(conn, series_id, width, slot):
                 best = (begin, entry)
     cursor = conn.execute(
         f'''SELECT {_PAGE_VALUES} FROM window_cold
-           WHERE series_id=? AND bucket_seconds=? AND base_start<?
+           WHERE {_series_match()} AND bucket_seconds=? AND base_start<?
            ORDER BY base_start DESC''',
-        (series_id, width, slot))
+        _series_args(series_id, width, slot))
     try:
         for row in cursor:
             # A lower base_start can still hold a later start than an unaligned
@@ -1260,15 +1682,13 @@ def _put_page(conn, table, row, index, entry):
     values = [entry[0], entry[1], entry[2], entry[3], entry[4], present]
     series_id = int(row['series_id'])
     if table == 'window_hot':
-        conn.execute(
-            f'UPDATE window_hot SET {assignments} WHERE series_id=? AND bucket_seconds=?',
-            (*values, series_id, int(row['bucket_seconds'])))
+        _update_hot(conn, row, assignments, values)
         _invalidate_series(conn, series_id)
         return
     conn.execute(
         f'''UPDATE window_cold SET {assignments}
-            WHERE base_start=? AND bucket_seconds=? AND series_id=?''',
-        (*values, int(row['base_start']), int(row['bucket_seconds']), series_id))
+            WHERE base_start=? AND bucket_seconds=? AND {_series_match()}''',
+        (*values, int(row['base_start']), int(row['bucket_seconds']), series_id, series_id))
     _invalidate_series(conn, series_id)
 
 
@@ -1281,6 +1701,8 @@ def _put_cold_grid(conn, series_id, bucket_seconds, base, index, entry):
 
 
 def _insert_hot(conn, series_id, bucket_seconds, base, stride, index, entry):
+    if _hot_row(conn, series_id, bucket_seconds) is not None:
+        raise sqlite3.IntegrityError('window already exists')
     _insert_page(conn, 'window_hot', series_id, bucket_seconds, base, stride, index, entry)
 
 
@@ -1307,26 +1729,22 @@ def _write_present(conn, table, row, present):
     series_id = int(row['series_id'])
     if present == 0:
         if table == 'window_hot':
-            conn.execute(
-                'DELETE FROM window_hot WHERE series_id=? AND bucket_seconds=?',
-                (series_id, int(row['bucket_seconds'])))
+            _delete_hot(conn, row)
         else:
             conn.execute(
-                '''DELETE FROM window_cold
-                   WHERE base_start=? AND bucket_seconds=? AND series_id=?''',
-                (int(row['base_start']), int(row['bucket_seconds']), series_id))
+                f'''DELETE FROM window_cold
+                   WHERE base_start=? AND bucket_seconds=? AND {_series_match()}''',
+                (int(row['base_start']), int(row['bucket_seconds']), series_id, series_id))
         _invalidate_series(conn, series_id)
         return
     if table == 'window_hot':
-        conn.execute(
-            'UPDATE window_hot SET present=? WHERE series_id=? AND bucket_seconds=?',
-            (present, series_id, int(row['bucket_seconds'])))
+        _update_hot(conn, row, 'present=?', (present,))
         _invalidate_series(conn, series_id)
         return
     conn.execute(
-        '''UPDATE window_cold SET present=?
-           WHERE base_start=? AND bucket_seconds=? AND series_id=?''',
-        (present, int(row['base_start']), int(row['bucket_seconds']), series_id))
+        f'''UPDATE window_cold SET present=?
+           WHERE base_start=? AND bucket_seconds=? AND {_series_match()}''',
+        (present, int(row['base_start']), int(row['bucket_seconds']), series_id, series_id))
     _invalidate_series(conn, series_id)
 
 
@@ -1366,9 +1784,7 @@ def _seal(conn, series_id, bucket_seconds):
                 current[f'sum{index}'] = entry[2]
                 current[f'cnt{index}'] = entry[3]
                 current[f'ord{index}'] = entry[4]
-    conn.execute(
-        'DELETE FROM window_hot WHERE series_id=? AND bucket_seconds=?',
-        (series_id, bucket_seconds))
+    _delete_hot(conn, hot)
     _invalidate_series(conn, series_id)
 
 
@@ -1376,6 +1792,35 @@ def _grid(bucket_start, stride):
     index = (bucket_start // stride) % HOT_SLOTS
     base = bucket_start - index * stride
     return base, index
+
+
+def _hot_rowid(row):
+    if row is None:
+        return None
+    value = row['rowid'] if isinstance(row, dict) or isinstance(row, sqlite3.Row) else None
+    if value is None:
+        return None
+    return int(value)
+
+
+def _update_hot(conn, row, assignments, values):
+    rowid = _hot_rowid(row)
+    if rowid is not None:
+        conn.execute(f'UPDATE window_hot SET {assignments} WHERE rowid=?', (*values, rowid))
+        return
+    conn.execute(
+        f'UPDATE window_hot SET {assignments} WHERE series_id=? AND bucket_seconds=?',
+        (*values, int(row['series_id']), int(row['bucket_seconds'])))
+
+
+def _delete_hot(conn, row):
+    rowid = _hot_rowid(row)
+    if rowid is not None:
+        conn.execute('DELETE FROM window_hot WHERE rowid=?', (rowid,))
+        return
+    conn.execute(
+        'DELETE FROM window_hot WHERE series_id=? AND bucket_seconds=?',
+        (int(row['series_id']), int(row['bucket_seconds'])))
 
 
 def _ensure_series(conn, metric, target_id):
@@ -1430,7 +1875,7 @@ def _cached_hot(conn, series_id, bucket_seconds, full):
             return cached
     columns = '*' if full else _PAGE_META
     row = conn.execute(
-        f'SELECT {columns} FROM window_hot WHERE series_id=? AND bucket_seconds=?',
+        f'SELECT rowid AS rowid, {columns} FROM window_hot WHERE series_id=? AND bucket_seconds=?',
         (series_id, bucket_seconds)).fetchone()
     mapped = None
     if row is not None:
@@ -1465,8 +1910,8 @@ def _cached_cold(conn, base, bucket_seconds, series_id, full):
     columns = '*' if full else _PAGE_META
     row = conn.execute(
         f'''SELECT {columns} FROM window_cold
-           WHERE base_start=? AND bucket_seconds=? AND series_id=?''',
-        (base, bucket_seconds, series_id)).fetchone()
+           WHERE base_start=? AND bucket_seconds=? AND {_series_match()}''',
+        (base, bucket_seconds, series_id, series_id)).fetchone()
     mapped = None
     if row is not None:
         _note_page()
@@ -1592,9 +2037,9 @@ def _max_width_start(conn, series_id, width):
                 best = begin
     cursor = conn.execute(
         f'''SELECT {_PAGE_META} FROM window_cold
-           WHERE series_id=? AND bucket_seconds=?
+           WHERE {_series_match()} AND bucket_seconds=?
            ORDER BY base_start DESC''',
-        (series_id, width))
+        _series_args(series_id, width))
     try:
         for row in cursor:
             if best is not None and _page_start_limit(row) <= best:

@@ -3,7 +3,7 @@ import json
 import sqlite3
 
 from ..storage import connect_database
-from .compact import HOT_SLOTS
+from .compact import _page_series_join, _slot_case, _slot_numbers_sql
 from .config import PRODUCT_ID, SCHEMA_VERSION
 from .storage import MetricsStorageError, _kind
 
@@ -183,17 +183,20 @@ def read_history(path, metric, target_id=None, start=None, end=None, limit=1000,
 
 
 def _packed_ord_sql():
+    """One page walk per packed table: series join, then CROSS JOIN of slots."""
+    slots = _slot_numbers_sql()
+    ordinal = f'CAST({_slot_case("p", "ord")} AS INTEGER)'
     parts = []
     for table in ('window_hot', 'window_cold'):
-        for slot in range(HOT_SLOTS):
-            parts.append(
-                'SELECT k.metric AS metric, k.target_id AS target_id, '
-                f'p.base_start + {slot} * p.stride AS bucket_start, '
-                'p.bucket_seconds AS bucket_seconds, '
-                f'p.ord{slot} AS ord '
-                f'FROM series_keys AS k JOIN {table} AS p ON p.series_id = k.series_id '
-                f'WHERE (p.present & {1 << slot}) != 0'
-            )
+        parts.append(
+            'SELECT k.metric AS metric, k.target_id AS target_id, '
+            'p.base_start + s.slot * p.stride AS bucket_start, '
+            'p.bucket_seconds AS bucket_seconds, '
+            f'{ordinal} AS ord '
+            f'FROM series_keys AS k JOIN {table} AS p ON {_page_series_join(table)} '
+            f'CROSS JOIN {slots} AS s '
+            'WHERE (p.present & (1 << s.slot)) != 0'
+        )
     return ' UNION ALL '.join(parts)
 
 

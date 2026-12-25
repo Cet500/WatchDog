@@ -262,6 +262,9 @@ class MetricsStore:
         except MetricsStorageError:
             self.close()
             raise
+        except CompactError as exc:
+            self.close()
+            raise MetricsStorageError(str(exc)) from exc
         except (sqlite3.Error, OSError) as exc:
             self.close()
             raise MetricsStorageError('cannot open metrics database') from exc
@@ -482,9 +485,12 @@ class MetricsStore:
             if self._layout == 'compact':
                 _register_compact(self.conn)
         self.conn.execute('PRAGMA journal_mode=WAL')
-        self._tx(self._ensure_extras)
-        self._tx(self._install_views)
-        self._sync_config()
+        try:
+            self._tx(self._ensure_extras)
+            self._tx(self._install_views)
+            self._sync_config()
+        except CompactError as exc:
+            raise MetricsStorageError(str(exc)) from exc
 
     def _install_views(self):
         if self._layout == 'compact':
@@ -532,10 +538,7 @@ class MetricsStore:
                 self._install_views()
             self._tx(finish)
         except CompactError as exc:
-            try:
-                self._tx(lambda: abort_migration(self.conn))
-            except (CompactError, sqlite3.Error):
-                pass
+            self._tx(lambda: abort_migration(self.conn))
             raise MetricsStorageError(str(exc)) from exc
         self._layout = 'compact'
         _register_compact(self.conn)
