@@ -613,6 +613,11 @@ def load_curses():
     return curses
 
 
+def content_width(cols):
+    """Usable columns. The terminal keeps the last column for the cursor."""
+    return max(0, int(cols) - 1)
+
+
 def content_room(rows):
     rows = max(0, int(rows))
     if rows <= 1:
@@ -640,20 +645,21 @@ def follow(scroll, selected, visible, count):
 def paint(header, items, scroll, hint, rows, cols):
     """Keep the header on screen. Only the rows under it move."""
     rows, cols = max(0, int(rows)), max(0, int(cols))
-    hint = clip(hint, cols)
+    width = content_width(cols)
+    hint = clip(hint, width)
     if rows <= 0:
         return []
     if rows == 1:
         return [hint]
     footer = 2 if rows >= 6 else 1
     room = rows - footer
-    header = [clip(line, cols) for line in header]
+    header = [clip(line, width) for line in header]
     if len(header) >= room:
         shown = header[:room]
     else:
         visible = room - len(header)
         start = min(max(0, scroll), max(0, len(items) - visible))
-        window = [clip(line, cols) for line in items[start:start + visible]]
+        window = [clip(line, width) for line in items[start:start + visible]]
         shown = header + window
         shown.extend('' for _ in range(room - len(shown)))
     if footer == 2:
@@ -716,7 +722,7 @@ class Board:
             self._trim_history()
         finally:
             if self.mode == 'metrics':
-                self.metrics.cols = self.screen_cols
+                self.metrics.cols = content_width(self.screen_cols)
                 self.metrics.refresh(moment)
             elif self.mode == 'processes':
                 self.processes.refresh(moment)
@@ -801,7 +807,7 @@ class Board:
 
     def _open_metrics(self):
         self.mode = 'metrics'
-        self.metrics.cols = self.screen_cols
+        self.metrics.cols = content_width(self.screen_cols)
         self.metrics.refresh(utc_now())
 
     def _open_processes(self):
@@ -826,7 +832,7 @@ class Board:
 
     def _pan(self, direction):
         offsets, width = table_offsets()
-        visible = max(0, self.screen_cols - 2)
+        visible = max(0, content_width(self.screen_cols) - 2)
         limit = max(0, width - visible)
         pan = min(self.list_pan, limit)
         if direction > 0:
@@ -838,17 +844,18 @@ class Board:
 
     def _list_lines(self, rows, cols):
         _offsets, width = table_offsets()
-        visible = max(0, cols - 2)
+        draw = content_width(cols)
+        visible = max(0, draw - 2)
         self.list_pan = min(self.list_pan, max(0, width - visible))
         names = {name: name for name, _size in COLUMNS}
-        header = [self._title(), '', table_line(names, cols, False, self.list_pan, header=True), '']
+        header = [self._title(), '', table_line(names, draw, False, self.list_pan, header=True), '']
         checks = (self.snapshot or {}).get('checks', [])
         items = []
         selected = 0
         for index, item in enumerate(checks):
             if item['check_id'] == self.selected:
                 selected = index
-            items.append(table_line(self._values(item), cols, item['check_id'] == self.selected, self.list_pan))
+            items.append(table_line(self._values(item), draw, item['check_id'] == self.selected, self.list_pan))
         visible = visible_slots(rows, len(header))
         self.list_scroll = follow(self.list_scroll, selected, visible, len(items))
         return paint(header, items, self.list_scroll, HINT_LIST, rows, cols)
@@ -878,7 +885,7 @@ class Board:
             lines.append('no history')
             return lines
         last = selected.get('last_result') or {}
-        lines.append(self._summary_line(selected, last, self.screen_cols))
+        lines.append(self._summary_line(selected, last, content_width(self.screen_cols)))
         if last:
             detail = human_detail(last.get('detail'))
             if detail:
