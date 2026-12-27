@@ -6,8 +6,8 @@ import json
 from ..config import ALIGNED_INTERVALS, CHECK_FIELDS, CONFIG_FIELDS, EXPORT_FIELDS, KINDS
 from ..metrics.config import GROUP_FIELDS, GROUPS, STAGE_FIELDS, STORAGE_FIELDS
 from ..processes.config import (
-    CENSUS_FIELDS, CENSUS_MODES, CONFIG_FIELDS as PROCESS_FIELDS, DOCKER_FIELDS, RULE_FIELDS,
-    SCHEDULE_FIELDS, STORAGE_FIELDS as PROCESS_STORAGE,
+    CENSUS_FIELDS, CENSUS_MODES, CGROUP_IO_FIELDS, CONFIG_FIELDS as PROCESS_FIELDS, DOCKER_FIELDS,
+    RULE_FIELDS, SCHEDULE_FIELDS, STORAGE_FIELDS as PROCESS_STORAGE,
 )
 from .document import _plain
 
@@ -70,6 +70,8 @@ def section_rows(session, spec):
         return _table_fields(session, spec[1], SCHEDULE_FIELDS, ('enabled', 'interval_seconds', 'timeout_seconds'))
     if kind == 'docker':
         return _table_fields(session, 'docker', DOCKER_FIELDS, ('enabled', 'interval_seconds', 'timeout_seconds', 'max_inflight'))
+    if kind == 'cgroup_io':
+        return _table_fields(session, 'cgroup_io', CGROUP_IO_FIELDS, ('enabled',))
     if kind == 'rule':
         return _indexed_fields(session, ('rules', spec[1]), RULE_FIELDS, ('id', 'enabled', 'systemd_unit', 'executable'))
     return []
@@ -100,6 +102,10 @@ def add_rows(session):
             rows.append(Row(f'open:{name}', f'Open {name}', 'open-existing', origin))
         else:
             rows.append(Row(f'add:{name}', f'Add {name}', 'add-section', ('section-name', name)))
+    if 'cgroup_io' in doc:
+        rows.append(Row('open:cgroup_io', 'Open cgroup_io', 'open-existing', ('section', 'cgroup_io')))
+    else:
+        rows.append(Row('add:cgroup_io', 'Add cgroup_io', 'add-section', ('section-name', 'cgroup_io')))
     return rows
 
 
@@ -364,6 +370,12 @@ def _process_overview(session):
     _header(rows, 'h:docker', 'Docker')
     if 'docker' in session.doc:
         rows.append(Row('docker', 'docker', 'open', ('table', 'docker'), deletable=True, detail='docker'))
+    _header(rows, 'h:cgroup_io', 'Cgroup I/O')
+    if 'cgroup_io' in session.doc:
+        rows.append(Row(
+            'cgroup_io', 'cgroup_io', 'open', ('table', 'cgroup_io'),
+            deletable=True, detail='cgroup_io',
+        ))
     _header(rows, 'h:rules', 'Rules')
     for index, item in enumerate(session.doc.get('rules') or []):
         ident = describe_value(item.get('id', ''))

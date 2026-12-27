@@ -56,6 +56,7 @@ _PROCESS_SECTIONS = {
         'enabled': True, 'interval_seconds': DEFAULT_DOCKER_SECONDS,
         'timeout_seconds': DEFAULT_DOCKER_TIMEOUT, 'max_inflight': DEFAULT_MAX_INFLIGHT,
     },
+    'cgroup_io': {'enabled': False},
 }
 
 

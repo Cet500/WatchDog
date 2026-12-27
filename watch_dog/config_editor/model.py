@@ -998,6 +998,8 @@ def _row_scope(row):
         return ('table', 'export')
     if key == 'h:docker':
         return ('table', 'docker')
+    if key == 'h:cgroup_io':
+        return ('table', 'cgroup_io')
     if row.pointer[:1] in (('field',), ('item',), ('table',)):
         return row.pointer
     return ()
@@ -1032,6 +1034,8 @@ def _section_spec(row):
         return ('storage',)
     if pointer == ('table', 'docker'):
         return ('docker',)
+    if pointer == ('table', 'cgroup_io'):
+        return ('cgroup_io',)
     if pointer[0] == 'table' and pointer[1] in ('tracked', 'census'):
         return ('schedule', pointer[1])
     if pointer[0] == 'table':
@@ -1044,6 +1048,8 @@ def _named_section(name):
         return ('schedule', name)
     if name == 'docker':
         return ('docker',)
+    if name == 'cgroup_io':
+        return ('cgroup_io',)
     if name == 'storage':
         return ('storage',)
     return ('export',)
