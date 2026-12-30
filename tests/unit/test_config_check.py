@@ -6,11 +6,13 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
 from watch_dog.cli import main
 from watch_dog.config import load_config
+from watch_dog.metrics.config import GROUPS, load_metrics_config
 
 
 EXAMPLES = Path(__file__).resolve().parents[2] / 'examples'
@@ -94,6 +96,22 @@ class ConfigCheckTests(unittest.TestCase):
                 with chdir(self.root):
                     self.cli('config-check', module, error='default configuration not found')
                 self.assertFalse((self.samples / 'data').exists())
+
+    def test_windows_profile_only_collects_cpu_memory_and_one_local_volume(self):
+        path = self.copy('metrics-minimal.toml')
+        raw = tomllib.loads(path.read_text(encoding='utf-8'))
+        config = load_metrics_config(path)
+        expected = {'cpu': 30, 'memory': 30, 'volumes': 300}
+        self.assertEqual({g.name: g.interval_seconds for g in config.groups if g.enabled}, expected)
+        for name in GROUPS:
+            with self.subTest(group=name):
+                self.assertIs(raw[name]['enabled'], name in expected)
+        self.assertEqual(config.volume_include, ('C:\\',))
+        self.assertEqual(config.storage.retention_seconds, 30 * 86400)
+        location = self.root / 'data' / 'metrics-minimal' / 'metrics.sqlite3'
+        result = self.cli('config-check', 'metrics', '--config', path)
+        self.assertEqual(result['storage_path'], str(location))
+        self.assertFalse(location.parent.exists())
 
     def test_metrics_does_not_require_psutil_for_volumes_only(self):
         path = self.samples / 'volumes.toml'
