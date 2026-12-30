@@ -1,35 +1,27 @@
 # WatchDog
 
-WatchDog проверяет, отвечают ли сайт и базы данных, хватает ли места на диске и обновляются ли нужные файлы. Результаты сохраняются в SQLite. При желании можно отдельно собирать метрики хоста и историю процессов или контейнеров.
+WatchDog проверяет, отвечают ли сайт и базы данных, хватает ли места на диске и обновляются ли нужные файлы. История остаётся в локальных SQLite. Её можно открыть в терминале или читать из своего приложения.
 
-## Попробовать за один запуск
+## Первое наблюдение
 
-Понадобится `uv`. Выполните в терминале Windows или Linux.
+Для Windows и Linux нужны Git и [uv](https://docs.astral.sh/uv/getting-started/installation/). Проект использует Python 3.14 или новее. При первом запуске uv может скачать интерпретатор и зависимости. Выполняйте команды из корня репозитория.
 
 ```bash
 git clone https://github.com/Cet500/WatchDog.git
 cd WatchDog
+uv run --locked --no-dev -m watch_dog config-check --config examples/watch-dog.toml
 uv run --locked --no-dev -m watch_dog once --config examples/watch-dog.toml
 uv run --locked --no-dev -m watch_dog status --config examples/watch-dog.toml
 ```
 
-Первая команда WatchDog проверит свободное место и создаст `data/watch-dog.sqlite3`. Вторая покажет результат. При достаточном свободном месте строка `disk` будет содержать `fresh / ok`. Остальные проверки в примере выключены.
+`config-check` проверяет настройки. `once` измеряет свободное место на разделе с проектом и создаёт `data/watch-dog.sqlite3`. Сайт, Docker и доступ к серверу для этого не нужны. В `status` ищите `journal=ready` и строку `disk`. При достаточном свободном месте она выглядит так, числа зависят от компьютера.
 
-## Настроить под себя
+```text
+example: journal=ready
+disk: fresh / ok / space_ok / free_bytes=214885048320; free_pct=21.5
+```
 
-У каждого запускаемого компонента свой TOML. Начните с того компонента, данные которого вам нужны.
-
-| Что хотите видеть | Компонент | Файл конфигурации |
-|---|---|---|
-| Отвечают ли сайт и базы, хватает ли места | Core | [watch-dog.toml](examples/watch-dog.toml) |
-| Как меняются CPU, память, диск и сеть | Metrics | [watch-dog-metrics.toml](examples/watch-dog-metrics.toml) |
-| Какие службы, процессы и контейнеры работают | Processes | [watch-dog-processes.toml](examples/watch-dog-processes.toml) |
-
-Для проверок сайта достаточно файла Core. В [справочнике настроек](docs/configuration.md) собраны стартовый TOML и блоки, которые можно добавлять по одному.
-
-1. Создайте свой `watch-dog.toml` по минимальному шаблону и добавьте одну нужную проверку.
-2. Запустите `config-check`, затем `once` и `status`, указывая `--config watch-dog.toml`.
-3. Когда результат устраивает, запустите `run` с тем же конфигом. Остановить процесс можно через `Ctrl+C`. Чтобы посмотреть предыдущие результаты, используйте `history`.
+`fresh` означает, что измерение свежее, `ok` — что проверка прошла. Остальные строки `disabled` показывают выключенные примеры. Код выхода `0` у `once` означает, что проход выполнен. Даже отказ сайта может быть успешно записан как `fail`.
 
 ## Просмотр в терминале
 
@@ -37,17 +29,27 @@ uv run --locked --no-dev -m watch_dog status --config examples/watch-dog.toml
 uv run --locked --no-dev --extra visual -m watch_dog visual --config examples/watch-dog.toml
 ```
 
-Запускайте после первого `once`. Стрелками выберите проверку, `Enter` откроет подробности, `Esc` вернёт назад, `q` закроет просмотр.
+Стрелками выберите `disk`, нажмите `Enter` для подробностей и истории. `Esc` вернёт к списку, `q` закроет просмотр. Visual читает сохранённые результаты. Для постоянных измерений запустите `run` вместо `once` в другом терминале.
 
-| Дополнительный экран | Параметр Visual | Клавиша |
+**Хотите сразу увидеть график?** Команда ниже создаст отдельные демонстрационные данные в `data/metrics-visual-demo/run-…` и откроет Visual. Нажмите `m`. Ждать накопления истории не нужно.
+
+```bash
+uv run --locked --no-dev --extra visual -m tools.make_metrics_visual_demo --view
+```
+
+## Настроить под себя
+
+У каждого сборщика свой TOML и своя база. Запускайте только нужные компоненты.
+
+| Что наблюдать | Компонент | Примеры |
 |---|---|---|
-| Системные метрики | `--metrics PATH` к SQLite сборщика | `m` |
-| Процессы и контейнеры | `--processes PATH` к SQLite сборщика | `p` |
+| Сайт, базы данных, место на диске, файлы | Core | [Основные проверки](examples/watch-dog.toml) · [Файл готовности](examples/watch-dog-file.toml) |
+| Нагрузку CPU, память, диск и сеть | Metrics | [Короткий запуск](examples/metrics-live.toml) · [Настройки хранения](examples/watch-dog-metrics.toml) |
+| Программы, службы и контейнеры | Processes | [Без Docker](examples/processes-live.toml) · [Правила и Docker](examples/watch-dog-processes.toml) |
 
-## Дальше
+В [практикуме](docs/first-run.md) можно воспроизвести отказ и восстановление, настроить свою проверку через редактор и открыть все три базы в одном Visual. Там же есть пример чтения JSON для внешнего агента.
 
-- [Развёртывание под systemd](docs/deployment.md)
-- [Чтение SQLite из своего приложения](docs/contracts/reader-v1.md)
-- [Импорт старой истории](docs/configuration.md#импорт-старой-истории)
+- [Справочник настроек](docs/configuration.md) и [развёртывание под systemd](docs/deployment.md)
+- [Чтение SQLite из своего приложения](docs/contracts/reader-v1.md) и [импорт старой истории](docs/configuration.md#импорт-старой-истории)
 - [Экспорт истории для DataSaver](docs/integrations/export-selection.md)
-- [Документация проекта](docs/README.md)
+- [Локальные тесты](docs/verification.md#local) и [вся документация](docs/README.md)

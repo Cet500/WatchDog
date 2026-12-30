@@ -6,23 +6,25 @@
 - `acceptance/` — тесты самих средств приёмки: готовность стенда, ограничения systemd-smoke и честная классификация PASS/FAIL/BLOCKED. Они не заменяют реальную Linux/systemd-приёмку.
 - `services/` — Docker Compose, Dockerfile и зависимости тестовых стендов.
 
-Полный локальный прогон с отчётом:
+Из корня клона установите зависимости и запустите все локальные тесты с отчётом.
 
 ```bash
-python tools/verify.py --suite local
+uv sync --locked --all-extras --group dev
+uv run --no-sync python -W error::ResourceWarning tools/verify.py --suite local
 ```
 
 Обычное обнаружение всех локальных тестов:
 
 ```bash
-python -m unittest discover -s tests -t . -v
+uv run --no-sync python -m unittest discover -s tests -t . -v
 ```
 
 Отдельная группа или файл:
 
 ```bash
-python -m unittest discover -s tests/runtime -t . -v
-python -m unittest tests.unit.test_core -v
+uv run --no-sync python -m unittest discover -s tests/runtime -t . -v
+uv run --no-sync python -m unittest tests.unit.test_core -v
+uv run --no-sync python -m unittest tests.unit.test_config_check -v
 ```
 
 Для полного набора нужны dev-зависимости и extras. Подробные команды live/Linux-проверок: [приёмка](../docs/verification.md). Сырые результаты и отчёты складываются в `artifacts/verification/`, а не рядом с исходниками тестов.

@@ -6,6 +6,14 @@
 
 ## Local
 
+Быстро проверить первый запуск, CLI, редактор и экраны без серверного окружения можно из корня клона.
+
+```bash
+uv run --locked --all-extras --group dev python -m unittest tests.unit.test_config_check tests.unit.test_config_editor tests.unit.test_visual tests.unit.test_metrics_screen tests.unit.test_processes_screen
+```
+
+Полная локальная проверка использует строгое условие успеха. Пропущенные тесты тоже требуют разбора.
+
 ```powershell
 uv sync --locked --all-extras --group dev
 uv run --locked --all-extras --group dev python -W error::ResourceWarning tools/verify.py --suite local

@@ -2,9 +2,21 @@
 
 ## С чего начать
 
+В [практикуме](first-run.md) есть полные команды запуска и ожидаемые результаты. Дальше приведены настройки отдельных компонентов. Блоки TOML с одинаковыми именами редактируйте на месте, повторно добавлять их в один файл нельзя.
+
 Core запускает проверки сервисов. Metrics собирает числовые показатели хоста. Processes ведёт историю процессов, служб и контейнеров. Запускайте нужные компоненты отдельно. У каждого свой TOML и свой файл SQLite. Visual открывает эти данные по путям к базам и отдельного TOML не требует.
 
 Если передаёте `--config`, относительные пути внутри TOML считаются от каталога самого файла. Поэтому `data/...` в конфиге из `examples/` и в его копии в корне могут указывать на разные каталоги. Без `--config` компоненты ищут свои файлы в текущем каталоге. Для Core путь по умолчанию можно указать одной строкой в `.watch-dog-config`.
+
+### Проверить настройки до запуска
+
+```bash
+uv run --locked --no-dev -m watch_dog config-check --config examples/watch-dog.toml --json
+uv run --locked --no-dev --extra metrics -m watch_dog config-check metrics --config examples/watch-dog-metrics.toml --json
+uv run --locked --no-dev --extra metrics -m watch_dog config-check processes --config examples/watch-dog-processes.toml --json
+```
+
+Без имени модуля `config-check` проверяет Core. Ответ содержит `project_id` и число `checks`, включая отключённые. Core может создать каталог журнала и проверить возможность записи временным файлом. Для Metrics и Processes команда проверяет TOML и необходимость `psutil`, затем возвращает `module` и полный `storage_path`. SQLite, доступ к Docker, SMART и состояние служб при этом не проверяются. При ошибке настроек код выхода — `2`, объяснение в stderr.
 
 ## Core — проверки сервисов
 
@@ -12,7 +24,7 @@ Core запускает проверки сервисов. Metrics собира�
 
 ```toml
 project_id = "my-project"
-journal_path = "data/watch-dog.sqlite3"
+journal_path = "data/my-project/checks.sqlite3"
 interval_seconds = 60
 timeout_seconds = 5
 
@@ -122,7 +134,7 @@ argv = ["python", "-m", "examples.adapter"]
 cwd = "."
 ```
 
-Для своей проверки подставьте команду, которая возвращает [JSON адаптера](contracts/adapter-v1.md).
+Для проверки откройте терминал в корне клона и выполните `uv run --locked --no-dev -m examples.adapter`. Учебный ответ — `warn / index_underfilled`, поскольку в примере проиндексировано 10 записей из 20. Модуль `examples.adapter` доступен в исходниках. Для своей проверки укажите собственную команду, которая возвращает [JSON адаптера](contracts/adapter-v1.md).
 
 ### Файловая система
 
@@ -147,7 +159,7 @@ ext4_errors = true
 
 ## Metrics — показатели хоста
 
-Возьмите [watch-dog-metrics.toml](../examples/watch-dog-metrics.toml). В `[storage]` задаются путь SQLite, срок хранения и ступени укрупнения истории. У каждой группы есть `enabled` и `interval_seconds`. По умолчанию группы включены. `[pressure]` остаётся выключенной, пока в файле нет явного `enabled = true`: старый файл без этой секции её не опрашивает. Чтобы отключить любую группу, задайте `enabled = false`.
+Возьмите [watch-dog-metrics.toml](../examples/watch-dog-metrics.toml). В `[storage]` задаются путь SQLite, срок хранения и ступени укрупнения истории. У каждой группы есть `enabled` и `interval_seconds`. Дискретный список периодов Core на группы Metrics не распространяется. По умолчанию группы включены. `[pressure]` остаётся выключенной, пока в файле нет явного `enabled = true`: старый файл без этой секции её не опрашивает. Чтобы отключить любую группу, задайте `enabled = false`.
 
 | Секция | Что собирает | Дополнительные настройки |
 |---|---|---|
@@ -178,6 +190,8 @@ uv run --locked --no-dev --extra metrics -m watch_dog.metrics run --config watch
 ```
 
 Чтобы открыть экран метрик, передайте Visual `--metrics data/watch-dog-metrics.sqlite3` и нажмите `m`. Этот путь подходит для скопированного примера с неизменённым `[storage].path`. Поля базы и единицы измерения описаны в [контракте чтения метрик](contracts/metrics-reader-v1.md).
+
+Новая база Metrics при штатном запуске создаётся в формате `classic`. Если база уже переведена на компактное хранение, сборщик распознаёт её автоматически. Периоды сбора и `storage.stages` не переключают формат. Замер записи на одном сервере с компактной базой нельзя переносить на новую установку без проверки.
 
 ### Диски
 
@@ -282,7 +296,16 @@ systemd_unit = "nginx.service"
 enabled = true
 ```
 
-На Windows вместо `systemd_unit` задайте абсолютный путь к программе, например `executable = 'C:\Apps\nginx\nginx.exe'`. Наблюдение за службой или процессом показывает его состояние и историю.
+На Windows укажите абсолютный путь к программе. Одинарные кавычки TOML сохраняют обратные слеши. Замените путь на свой и убедитесь, что `[tracked]` включён. Если в конфиге уже есть `nginx`, измените это правило или выберите другой `id`.
+
+```toml
+[[rules]]
+id = "nginx"
+executable = 'C:\Apps\nginx\nginx.exe'
+enabled = true
+```
+
+Сохраните конфиг как `watch-dog-processes.toml` в корне и запустите сборщик.
 
 ```bash
 uv run --locked --no-dev --extra metrics -m watch_dog.processes run --config watch-dog-processes.toml

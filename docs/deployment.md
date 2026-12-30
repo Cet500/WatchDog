@@ -83,7 +83,7 @@ uv sync --locked --extra metrics
 uv run --locked --extra metrics python -m watch_dog.metrics run --config examples/watch-dog-metrics.toml
 ```
 
-Без `--config` команда ищет `watch-dog-metrics.toml` в текущем каталоге. `storage.path` считается от папки этого файла. В примере база — `data/watch-dog-metrics.sqlite3`, не журнал сервисов.
+Без `--config` команда ищет `watch-dog-metrics.toml` в текущем каталоге. `storage.path` считается от папки этого файла. При запуске именно этой команды база окажется в `examples/data/watch-dog-metrics.sqlite3`. Для копии конфига в корне путь будет `data/watch-dog-metrics.sqlite3`.
 
 Компактное размещение: конфиг и база лежат в каталоге установки, например `/home/user/WatchDog/watch-dog-metrics.toml` и `data/watch-dog-metrics.sqlite3`. Раздельное: конфиг `/etc/watch-dog/watch-dog-metrics.toml`, база `/var/lib/watch-dog/metrics.sqlite3`. Поведение сборщика от этого не меняется.
 
@@ -130,7 +130,7 @@ uv sync --locked --extra metrics
 uv run --locked --extra metrics python -m watch_dog.processes run --config examples/watch-dog-processes.toml
 ```
 
-Без `--config` команда ищет `watch-dog-processes.toml` в текущем каталоге. Путь базы считается от папки этого файла. В примере база — `data/watch-dog-processes.sqlite3`.
+Без `--config` команда ищет `watch-dog-processes.toml` в текущем каталоге. Путь базы считается от папки этого файла. При запуске именно этой команды база окажется в `examples/data/watch-dog-processes.sqlite3`. Для копии конфига в корне путь будет `data/watch-dog-processes.sqlite3`. Для пробы без Docker есть [отдельный пример](first-run.md#три-базы-в-одном-visual).
 
 Три расписания независимы. По умолчанию наблюдаемые правила опрашиваются раз в 60 секунд, фоновый снимок присутствия — раз в 600 секунд, Docker — раз в 30 секунд. Явное `docker.enabled = false` выключает и контейнеры, и автоматическое наблюдение за локальным движком. Зависший опрос Docker или недоступный `systemctl` не отменяют опрос процессов хоста.
 
