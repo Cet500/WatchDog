@@ -371,7 +371,7 @@ class MetricsScreen:
         return header, items, self.scroll, hint
 
     def _compose(self, project_id, term_rows):
-        title = f'WatchDog  {project_id}    metrics'
+        title = f'WatchDog  {project_id}    metrics (UTC)'
         if self.state == 'unset':
             return [title, '', 'Metrics database is not set.', 'Pass --metrics PATH to visual.'], [], HINT_METRICS
         if self.state == 'unavailable':

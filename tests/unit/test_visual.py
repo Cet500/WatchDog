@@ -607,7 +607,7 @@ class VisualBoardTests(unittest.TestCase):
         screen = ScriptedScreen(['enter', 'quit'])
         self.assertEqual(run_visual(cfg, screen), 0)
         text = screen.text(0)
-        self.assertIn('checks', text)
+        self.assertIn('checks (local)', text)
         self.assertIn('> web', text)
         self.assertIn('fail', text)
         self.assertIn('timeout', text)

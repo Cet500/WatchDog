@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from watch_dog.config import CheckSpec, Config
+from watch_dog.processes.cgroup_io import CgroupIoReading, DeviceCounters
 from watch_dog.processes.config import load_processes_config
 from watch_dog.processes.docker import ContainerObservation, DockerPoll
 from watch_dog.processes.reader import open_reader
@@ -76,6 +77,59 @@ class ProcessesScreenTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
+    def test_device_charts_keep_byte_deltas_and_actual_intervals_separate(self):
+        _config(self.root)
+        path = self.root / 'watch-dog-processes.toml'
+        with path.open('a', encoding='utf-8') as out:
+            out.write('[cgroup_io]\nenabled = true\n[[rules]]\nid="app"\nsystemd_unit="app.service"\n')
+        config = load_processes_config(path, platform='linux')
+        key = 'group:host-a:app:systemd:app.service:inv1'
+        with ProcessesStore(config) as store:
+            for i, observed in enumerate((61, 123, 181)):
+                proc = _worker(10, 1, 1.0 + i, 50 + 10 * i)
+                draft = GroupDraft('app', key, 'app.service', 1, 10, (process_identity('host-a', proc),), True)
+                devices = (DeviceCounters('259:12', 37 * i, 42 * i, i, i),
+                           DeviceCounters('8:0', 0, (500, 700, 10)[i], i, i))
+                reading = CgroupIoReading(key, 'group', 'ok', None, 7, '/system.slice/app.service', devices)
+                store.publish_tracked((i + 1) * 60, observed, 'ok', 'ok', (proc,), (draft,),
+                                      ('app',), ('app',), False, 60, cgroup_io=(reading,))
+        screen = ProcessesScreen(config.storage.path)
+        screen.refresh(datetime.fromtimestamp(190, timezone.utc))
+        screen.handle('enter')
+        with patch('watch_dog.processes.screen.open_reader', side_effect=AssertionError('unexpected query')):
+            charts = {}
+            for _ in range(12):
+                selected = screen._chosen()
+                charts[screen.metric] = selected['windows']
+                screen.handle('down')
+            self.assertEqual(list(charts)[-4:], [
+                'cgroup 8:0 read', 'cgroup 8:0 write', 'cgroup 259:12 read', 'cgroup 259:12 write'])
+            self.assertEqual([w['max'] for w in charts['read']], [10, 10])
+            self.assertEqual([w['max'] for w in charts['cgroup 8:0 read']], [0, 0])
+            # Counter reset on the last poll is a gap, not a second zero.
+            self.assertEqual(charts['cgroup 8:0 write'], [
+                {'bucket_start': 61, 'bucket_end': 123, 'bucket_seconds': 62, 'min': 200, 'max': 200}])
+            self.assertEqual([w['max'] for w in charts['cgroup 259:12 write']], [42, 42])
+            lines = screen.view(19, 84, 'demo')[0]
+            self.assertIn('> cgroup 259:12 write', '\n'.join(map(str, lines[:18])))
+        with patch('watch_dog.processes.screen.HISTORY_PAGE', 1), patch('watch_dog.processes.screen.HISTORY_PAGES', 2):
+            screen.refresh(datetime.fromtimestamp(190, timezone.utc))
+            self.assertTrue(screen.clipped)
+            self.assertEqual([w['bucket_start'] for w in screen._chosen()['windows']], [123])
+        with patch('watch_dog.processes.screen._bounded', side_effect=sqlite3.OperationalError('busy')):
+            screen.refresh(datetime.fromtimestamp(190, timezone.utc))
+            self.assertIn('busy', screen.detail_error)
+            self.assertIsNone(screen._chosen())
+        conn = sqlite3.connect(config.storage.path)
+        try:
+            conn.execute('DROP VIEW processes_cgroup_io_v1')
+        finally:
+            conn.close()
+        screen.refresh(datetime.fromtimestamp(190, timezone.utc))
+        self.assertFalse(screen.detail_error)
+        self.assertEqual(screen.metric, 'cpu')
+        self.assertTrue(all(not c['label'].startswith('cgroup') for c in screen._charts))
+
     def fill(self):
         store = ProcessesStore(_config(self.root))
         try:
@@ -115,6 +169,7 @@ class ProcessesScreenTests(unittest.TestCase):
         self.assertEqual(sum(1 for line in items if 'worker  group' in str(line)), 1)
         self.assertIn('web  container', text)
         shown = screen.view(24, 160, 'demo')
+        self.assertIn('processes (local)', shown[0][0])
         self.assertIn('docker unavailable access_denied', '\n'.join(shown[0]))
         self.assertNotRegex('\n'.join(shown[0]) + '\n' + text, r'\d{4}-\d{2}-\d{2}T')
         self.assertRegex('\n'.join(shown[0]), r'\d{2}:\d{2}:\d{2}')
@@ -664,6 +719,31 @@ class ProcessesScreenTests(unittest.TestCase):
         screen.caret -= 1
         self.assertEqual(screen._find_hint(79), 'Find: ' + screen.draft)
         self.assertEqual(screen.find_column, 78)
+
+    def test_find_reads_wide_characters_and_leaves_special_keys_as_controls(self):
+        path = self._search_db()
+        self._replace_census('Обработчик', 'Почта')
+        screen = ProcessesScreen(path)
+        screen.refresh()
+        screen.handle('find')
+        curses = _find_curses()
+        # U+0103 has the numeric value of KEY_UP. U+00E0 is also a Windows scan prefix.
+        events = iter(['о', 'Б', 'р', 'ă', 'à', curses.KEY_LEFT, '\x7f', '\r'])
+
+        class WideWindow(_KeyWindow):
+            def get_wch(self):
+                try:
+                    return next(events)
+                except StopIteration:
+                    raise curses.error('timeout')
+
+        terminal = CursesScreen(WideWindow([]), curses)
+        for _ in range(3):
+            screen.handle(terminal.get_key(0, 'find'))
+        self.assertEqual(screen.draft, 'оБр')
+        self.assertEqual(_names(screen), ['Обработчик'])
+        for expected in [('text', 'ă'), ('text', 'à'), 'left', 'backspace', 'enter', None]:
+            self.assertEqual(terminal.get_key(0, 'find'), expected)
 
     def test_find_keys_reach_the_query_through_visual(self):
         path = self._search_db()

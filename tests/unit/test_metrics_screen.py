@@ -300,6 +300,7 @@ class ScreenTests(unittest.TestCase):
         header, items, _scroll, _hint = screen.view(24, 80, 'demo')
         shown = '\n'.join(header + items)
         when = datetime.fromtimestamp(BASE + 8, timezone.utc).strftime('%H:%M:%S UTC')
+        self.assertIn('metrics (UTC)', header[0])
         self.assertIn('12.5%', shown)
         self.assertIn(f'last {when}', shown)
         self.assertIn('percent', shown)

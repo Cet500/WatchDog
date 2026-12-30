@@ -28,6 +28,10 @@ _SERIES = (
     ('rx', 'rx_bytes', 'rx_state', 'rx_from', 'rx_to', 'bytes'),
     ('tx', 'tx_bytes', 'tx_state', 'tx_from', 'tx_to', 'bytes'),
 )
+_CGROUP_SERIES = (
+    ('read', 'rbytes', 'rbytes_state', 'rbytes_from', 'rbytes_to', 'bytes'),
+    ('write', 'wbytes', 'wbytes_state', 'wbytes_from', 'wbytes_to', 'bytes'),
+)
 
 
 class ProcessesScreen:
@@ -41,6 +45,7 @@ class ProcessesScreen:
         self.opened = False
         self.events = []
         self.samples = []
+        self._charts = []
         self.metric = None
         self.focus = 'metrics'
         self.event_at = 0
@@ -136,7 +141,7 @@ class ProcessesScreen:
             self._open_find()
             return
         if self.opened:
-            labels = [item['label'] for item in _measured(self.samples)]
+            labels = [item['label'] for item in self._charts]
             if key == 'tab' and (labels or self.events or self.samples):
                 self.focus = {'metrics': 'events', 'events': 'samples', 'samples': 'metrics'}[self.focus]
                 return
@@ -195,6 +200,7 @@ class ProcessesScreen:
             self.follow = True
             self.held_edge = None
             self.zoom_shift = 0
+            self.metric = None
             self._load_detail()
             return
         else:
@@ -276,7 +282,7 @@ class ProcessesScreen:
         width = max(0, int(cols) - 1)
         self.cols = width
         if self.opened:
-            header = self._detail_header(project_id, width)
+            header = self._detail_header(project_id, width, rows)
             self._single_section = False
             if self.detail_error:
                 items = self._detail_items()
@@ -296,7 +302,7 @@ class ProcessesScreen:
                 hint = HINT_EVENTS
             elif self.focus == 'samples':
                 hint = HINT_SAMPLES
-            elif not _measured(self.samples):
+            elif not self._charts:
                 hint = HINT_DETAIL
             else:
                 hint = HINT_METRIC
@@ -307,7 +313,7 @@ class ProcessesScreen:
         return [_fit(line, width) for line in header], [_fit(line, width) for line in items], self.scroll, hint
 
     def _list(self, project_id):
-        title = f'WatchDog  {project_id}    processes'
+        title = f'WatchDog  {project_id}    processes (local)'
         hint = self._list_hint()
         if self.state == 'unset':
             return [title, '', 'Processes database is not set.', 'Pass --processes PATH to visual.'], [], hint
@@ -349,18 +355,20 @@ class ProcessesScreen:
         self.find_column = display_width(prompt) + column
         return prompt + visible
 
-    def _detail_header(self, project_id, width):
+    def _detail_header(self, project_id, width, rows):
         row = self.rows[self.selected] if 0 <= self.selected < len(self.rows) else {}
-        lines = [f'WatchDog  {project_id}    processes', '']
+        lines = [f'WatchDog  {project_id}    processes (local)', '']
         if row.get('kind') not in _CHARTED:
             lines.append(_paint(row.get('line', '')))
         else:
             lines.append(_paint(_identity_line(row, _tracked_label(self.tracked_from, self.now))))
-            series = _measured(self.samples)
+            series = self._charts
             if not series:
                 lines.append('no history')
             else:
                 chosen = next((item for item in series if item['label'] == self.metric), series[0])
+                if chosen['label'].startswith('cgroup '):
+                    lines[1] = f"{chosen['label']}    bytes per interval"
                 start, end, column = self._viewport(chosen)
                 chart, caption = _one_chart(chosen, width, end, column, self.now)
                 if self.focus != 'metrics':
@@ -371,8 +379,18 @@ class ProcessesScreen:
                 if caption:
                     lines.append(_gray(caption))
                 lines.append('')
+                has_devices = series[-1]['label'].startswith('cgroup ')
+                if has_devices:
+                    # Keep the selected device visible without pushing history off screen.
+                    pos = series.index(chosen)
+                    room = min(len(series), max(1, rows - len(lines) - 7))
+                    first = max(0, min(pos - room // 2, len(series) - room))
+                    if room < len(series):
+                        lines[0] += f"  {pos + 1}/{len(series)}"
+                        series = series[first:first + room]
                 lines.extend(_metric_table(
-                    series, chosen['label'], start, end, mark=self.focus == 'metrics'))
+                    series, chosen['label'], start, end, mark=self.focus == 'metrics',
+                    current_label='last' if has_devices else 'now'))
         if self.clipped:
             lines.append('older history clipped')
         lines.append('')
@@ -426,7 +444,7 @@ class ProcessesScreen:
         self.zoom_shift += 1
 
     def _chosen(self):
-        series = _measured(self.samples)
+        series = self._charts
         if not series:
             return None
         return next((item for item in series if item['label'] == self.metric), series[0])
@@ -441,20 +459,24 @@ class ProcessesScreen:
             samples = _bounded(
                 self.path, 'processes_samples_v1', 'slot_start DESC',
                 row['kind'], row['subject_id'], limit)
+            devices = _cgroup_history(self.path, row['kind'], row['subject_id'], limit)
+            # Build once per refresh. Arrow keys and redraws reuse the same snapshot.
+            self._charts = _measured(samples[:limit]) + _device_charts(devices[:limit])
         except (ProcessesStorageError, OSError, sqlite3.Error, ValueError) as exc:
             self.events = []
             self.samples = []
+            self._charts = []
             self.tracked_from = None
             self.detail_error = str(exc)
             self.clipped = False
             return
         self.events = events
         self.samples = samples
-        labels = [item['label'] for item in _measured(samples)]
+        labels = [item['label'] for item in self._charts]
         if self.metric not in labels:
             self.metric = labels[0] if labels else None
         self.tracked_from = _tracked_origin(self.path, row['kind'], row['subject_id'], row)
-        self.clipped = len(events) > limit or len(samples) > limit
+        self.clipped = max(len(events), len(samples), len(devices)) > limit
         self.detail_error = ''
 
     def _detail_items(self):
@@ -921,6 +943,29 @@ def _bounded(path, view, order, kind, subject_id, limit):
         (kind, subject_id, limit + 1))
 
 
+def _cgroup_history(path, kind, subject_id, limit):
+    """Newest per-device cgroup rows for one open group or engine. Missing views stay empty."""
+    if kind not in {'group', 'engine'}:
+        return []
+    conn = open_reader(path)
+    try:
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='view' AND name=?",
+            ('processes_cgroup_io_v1',)).fetchone()
+        if not found:
+            return []
+        return [dict(row) for row in conn.execute(
+            '''SELECT device, rbytes, rbytes_state, rbytes_from, rbytes_to,
+                      wbytes, wbytes_state, wbytes_from, wbytes_to
+               FROM processes_cgroup_io_v1
+               WHERE subject_kind=? AND subject_id=?
+               ORDER BY slot_start DESC, device DESC
+               LIMIT ?''',
+            (kind, subject_id, limit + 1))]
+    finally:
+        conn.close()
+
+
 def _query(path, sql, args=()):
     conn = open_reader(path)
     try:
@@ -929,18 +974,32 @@ def _query(path, sql, args=()):
         conn.close()
 
 
-def _measured(samples):
+def _device_charts(rows):
+    by_device = {}
+    for row in rows:
+        major, sep, minor = row['device'].partition(':')
+        if sep and major.isdecimal() and minor.isdecimal():
+            by_device.setdefault((int(major), int(minor)), []).append(row)
+    charts = []
+    for (major, minor), samples in sorted(by_device.items()):
+        for chart in _measured(samples, _CGROUP_SERIES, ('ok',)):
+            chart['label'] = f"cgroup {major}:{minor} {chart['label']}"
+            charts.append(chart)
+    return charts
+
+
+def _measured(samples, fields=_SERIES, states=('ok', 'partial')):
     """Series that have a real reading. A gap does not become a bar."""
     ordered = list(reversed(samples))
     found = []
-    for label, value_key, state_key, start_key, end_key, unit in _SERIES:
+    for label, value_key, state_key, start_key, end_key, unit in fields:
         windows = []
         for row in ordered:
             state = row.get(state_key)
             value = row.get(value_key)
             start = row.get(start_key)
             end = row.get(end_key)
-            if state not in {'ok', 'partial'} or value is None or start is None or end is None:
+            if state not in states or value is None or start is None or end is None:
                 continue
             if int(end) <= int(start):
                 continue
@@ -995,7 +1054,7 @@ def _period_stats(windows, start, end):
     return latest['max'], min(values), max(values)
 
 
-def _metric_table(series, chosen, start, end, *, mark=True):
+def _metric_table(series, chosen, start, end, *, mark=True, current_label='now'):
     from ..metrics.screen import value_text
     body = []
     for item in series:
@@ -1007,11 +1066,11 @@ def _metric_table(series, chosen, start, end, *, mark=True):
             value_text(high, item['unit']),
         ))
     name_w = max(len(label) for label, _current, _low, _high in body)
-    now_w = max(len('now'), *(len(row[1]) for row in body))
+    now_w = max(len(current_label), *(len(row[1]) for row in body))
     min_w = max(len('min'), *(len(row[2]) for row in body))
     max_w = max(len('max'), *(len(row[3]) for row in body))
     gap = 2 + name_w + 1
-    lines = [_gray(f"{'':{gap}}{'now':>{now_w}}  {'min':>{min_w}}  {'max':>{max_w}}")]
+    lines = [_gray(f"{'':{gap}}{current_label:>{now_w}}  {'min':>{min_w}}  {'max':>{max_w}}")]
     for label, current, low, high in body:
         cursor = '> ' if mark and label == chosen else '  '
         prefix = f"{cursor}{label:<{name_w}} {current:>{now_w}}  "

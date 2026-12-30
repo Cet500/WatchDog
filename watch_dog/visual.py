@@ -1109,7 +1109,7 @@ class Board:
 
     def _title(self):
         snap = self.snapshot or self._closed('unread')
-        return f"WatchDog  {snap.get('project_id', '')}    checks"
+        return f"WatchDog  {snap.get('project_id', '')}    checks (local)"
 
     def _now(self):
         generated = (self.snapshot or {}).get('generated_at')
@@ -1326,7 +1326,19 @@ class CursesScreen:
     def get_key(self, timeout, mode=None):
         self.window.timeout(int(timeout * 1000))
         self._key_mode = mode
-        key = self.window.getch()
+        read_wide = getattr(self.window, 'get_wch', None) if mode == 'find' else None
+        if read_wide is None:
+            key = self.window.getch()
+        else:
+            try:
+                key = read_wide()
+            except self.curses.error:  # Unlike getch, get_wch raises on timeout.
+                return None
+            if isinstance(key, str):
+                # Printable code points can overlap numeric KEY_* and scan codes.
+                if key.isprintable():
+                    return ('text', key)
+                key = ord(key)
         # Git Bash sends arrows and paging as Esc sequences. A lone Esc is Back.
         # A console scan code is 0 or 224 followed by a numeric code.
         if key == 27:
