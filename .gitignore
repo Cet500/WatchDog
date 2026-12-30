@@ -10,5 +10,7 @@ dist/
 artifacts/
 data/
 /watch-dog.toml
+/watch-dog-metrics.toml
+/watch-dog-processes.toml
 /.watch-dog-config
 docs/temp

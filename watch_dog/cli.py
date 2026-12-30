@@ -32,7 +32,7 @@ def default_config_path():
     return config
 
 
-def edit_config_path(module, explicit):
+def module_config_path(module, explicit):
     if explicit is not None:
         if not explicit.is_file():
             raise ConfigError(
@@ -54,7 +54,7 @@ def edit_config_path(module, explicit):
 
 
 def edit_command(module, explicit):
-    path = edit_config_path(module, explicit)
+    path = module_config_path(module, explicit)
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print(f'config-edit: not a terminal: {path}', file=sys.stderr)
         return 2
@@ -66,6 +66,20 @@ def edit_command(module, explicit):
         return 2
 
 
+def check_collector_config(module, explicit):
+    path = module_config_path(module, explicit)
+    if module == 'metrics':
+        from .metrics.config import load_metrics_config
+        from .metrics.sources import require_psutil
+        config = load_metrics_config(path)
+    else:
+        from .processes.config import load_processes_config
+        from .processes.sources import require_psutil
+        config = load_processes_config(path)
+    require_psutil(config)
+    return {'valid': True, 'module': module, 'storage_path': str(config.storage.path)}
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(prog='watch-dog',description='Independent service observer')
     subs=parser.add_subparsers(dest='command',required=True)
@@ -74,8 +88,21 @@ def main(argv=None):
     edit.add_argument('module', nargs='?', choices=('core', 'metrics', 'processes'), default='core',
                       help='core, metrics, or processes (default: core)')
     edit.add_argument('--config', type=Path, help='existing TOML file')
-    for name in ('config-check','once','run','status','history','visual','export'):
-        p=subs.add_parser(name)
+    check = subs.add_parser('config-check', help='validate a TOML configuration without starting collection')
+    check.add_argument('module', nargs='?', choices=('core', 'metrics', 'processes'), default='core',
+                       help='core, metrics, or processes (default: core)')
+    check.add_argument('--config', type=Path, help='TOML path (default depends on the module)')
+    check.add_argument('--json', action='store_true')
+    command_help = {
+        'once': 'run each enabled check once',
+        'run': 'run checks until stopped',
+        'status': 'show the latest check snapshot',
+        'history': 'show stored check intervals',
+        'visual': 'browse saved observations in the terminal',
+        'export': 'publish a consistent SQLite snapshot',
+    }
+    for name, description in command_help.items():
+        p=subs.add_parser(name, help=description)
         p.add_argument('--config', type=Path, help='TOML path (default: .watch-dog-config or watch-dog.toml in the current directory)')
         p.add_argument('--json',action='store_true')
         if name=='history':
@@ -88,13 +115,13 @@ def main(argv=None):
             p.add_argument('--generation', required=True)
             p.add_argument('--output', type=Path)
             p.add_argument('--instance')
-    p=subs.add_parser('import-legacy')
+    p=subs.add_parser('import-legacy', help='import a legacy journal')
     for field in ('source','target','project','source-id'):
         p.add_argument('--'+field,required=True)
     p.add_argument('--interval-seconds',type=float,default=300)
     p.add_argument('--gap-seconds',type=float,default=600)
     p.add_argument('--dry-run',action='store_true'); p.add_argument('--json',action='store_true')
-    p=subs.add_parser('export-remove')
+    p=subs.add_parser('export-remove', help='remove a published export generation')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--generation', required=True)
     p.add_argument('--json', action='store_true')
@@ -121,6 +148,10 @@ def main(argv=None):
             out, code = perform_remove(args.output, args.generation)
             print(json.dumps(out, ensure_ascii=False, allow_nan=False, indent=None if args.json else 2))
             return code
+        if args.command == 'config-check' and args.module != 'core':
+            out = check_collector_config(args.module, args.config)
+            print(json.dumps(out, ensure_ascii=False, allow_nan=False, indent=None if args.json else 2))
+            return 0
         config_path = args.config if args.config is not None else default_config_path()
         config=load_config(config_path,require_runtime=args.command not in ('status','history','visual','export'))
         log=ObserverLog(config.log_path if args.command in ('once','run') else None)

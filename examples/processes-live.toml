@@ -1,0 +1,19 @@
+# Short local trial on Windows or Linux. No Docker or systemd access needed.
+project_id = "example"
+
+[storage]
+path = "../data/processes-live/processes.sqlite3"
+snapshot_retention_seconds = 900
+event_retention_seconds = 900
+sample_retention_seconds = 900
+
+[tracked]
+enabled = false
+
+[census]
+mode = "scanner"
+interval_seconds = 60
+timeout_seconds = 30
+
+[docker]
+enabled = false

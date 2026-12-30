@@ -1,0 +1,8 @@
+# Offline exercise. Run once before and once after creating the flag.
+project_id = "file-demo"
+journal_path = "../data/watch-dog-file/journal.sqlite3"
+
+[[checks]]
+id = "ready-file"
+kind = "file"
+path = "../data/watch-dog-file/ready.flag"
