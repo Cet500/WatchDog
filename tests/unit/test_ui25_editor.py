@@ -255,7 +255,7 @@ class ProcessesCgroupIoEditorTests(unittest.TestCase):
 
             opened = EditSession.open('processes', path)
             self.assertIn('Open cgroup_io', [row.label for row in add_rows(opened)])
-            self.assertIn('cgroup_io', [row.label for row in overview_rows(opened)])
+            self.assertIn('cgroup_io  off', [row.label for row in overview_rows(opened)])
 
     def test_cgroup_io_rejects_unknown_fields_and_non_boolean_enabled(self):
         samples = (
@@ -352,6 +352,159 @@ class MetricsCompactSmartPressureTests(unittest.TestCase):
             loaded = session.validate()
             self.assertTrue(loaded.group('smart').enabled)
             self.assertEqual(loaded.group('smart').interval_seconds, 3600)
+
+
+class SourceOverviewTests(unittest.TestCase):
+    def test_core_export_does_not_inherit_collector_defaults(self):
+        text = CORE_MIN + '[export]\nroot="exports"\n[[checks]]\nid="ready"\nkind="file"\npath="ok"\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            path, raw = _write(tmp, 'watch-dog.toml', text)
+            session = EditSession.open('core', path)
+            fields = section_rows(session, ('export',))
+            self.assertTrue(any('exports' in row.label for row in fields))
+            self.assertFalse(any('(default)' in row.label for row in fields))
+            self.assertEqual(raw, path.read_bytes())
+
+    def test_omitted_storage_uses_runtime_defaults_before_and_after_add(self):
+        for module, text in (('metrics', '[cpu]\ninterval_seconds = 30\n'), ('processes', PROCESS_MIN)):
+            with self.subTest(module), tempfile.TemporaryDirectory() as tmp:
+                path, raw = _write(tmp, 'profile.toml', '# Keep this comment\n' + text)
+                session = EditSession.open(module, path)
+                expected = session.validate().storage
+                model = EditorModel(session)
+                row = _select(model, 'storage  data/')
+                self.assertIn(expected.path.name, row.label)
+                self.assertIn('(default)', row.label)
+                self.assertFalse(session.changed)
+                if module == 'processes':
+                    self.assertIn(str(expected.event_retention_seconds), model._guide())
+                    model.handle('lang')
+                    self.assertIn('события', model._guide())
+                    model.handle('lang')
+                model.handle('enter')
+                self.assertEqual(model.frame.rows[model.frame.cursor].label, 'Add storage')
+                model.handle('enter')
+                _select(model, 'path')
+                self.assertIn('SQLite', model._guide())
+                model.handle('lang')
+                self.assertIn('папки', model._guide())
+                self.assertEqual(expected, session.validate().storage)
+                self.assertEqual(raw, path.read_bytes())
+                self.assertEqual(session.save().status, 'saved')
+                self.assertIn('# Keep this comment', path.read_text(encoding='utf-8'))
+                self.assertEqual(expected, EditSession.open(module, path).validate().storage)
+
+    def test_implicit_and_empty_rollup_schedules_are_distinguishable(self):
+        for stages, key in (('', 'stages:default'), ('stages = []\n', 'stages:empty')):
+            with self.subTest(key), tempfile.TemporaryDirectory() as tmp:
+                path, raw = _write(tmp, 'metrics.toml', '[storage]\n' + stages)
+                session = EditSession.open('metrics', path)
+                model = EditorModel(session)
+                self.assertIn(key, {r.key for r in model.frame.rows})
+                self.assertFalse(session.changed)
+                model.handle('add')
+                _select(model, 'Storage stage')
+                self.assertEqual('replaces' in model._guide(), not stages)
+                model.handle('enter')
+                self.assertEqual('replaces' in model.notice, not stages)
+                self.assertEqual(1, len(session.doc['storage']['stages']))
+                self.assertEqual(raw, path.read_bytes())
+                session.save()
+                self.assertEqual(1, len(load_metrics_config(path).storage.stages))
+
+    def test_append_inline_tables_preserves_comments_and_opens_again(self):
+        examples = (
+            ('metrics', 'storage = {path="m.sqlite3"}', 'storage', 'stages'),
+            ('core', 'project_id="demo"\nchecks=[{id="c",kind="file",path="."}]', None, 'checks'),
+            ('processes', 'project_id="demo"\nrules=[]', None, 'rules'),
+        )
+        for module, text, table, key in examples:
+            with self.subTest(module), tempfile.TemporaryDirectory() as tmp:
+                path, _raw = _write(tmp, 'profile.toml', text + ' # original\n')
+                session = EditSession.open(module, path)
+                if module == 'metrics':
+                    session.add_stage()
+                elif module == 'core':
+                    session.add_check('command', 'new')
+                else:
+                    session.add_rule('new')
+                session.save()
+                doc = EditSession.open(module, path).doc
+                items = doc[table][key] if table else doc[key]
+                self.assertEqual(len(items), 2 if module == 'core' else 1)
+                self.assertIn('# original', path.read_text(encoding='utf-8'))
+
+    def test_metrics_show_effective_defaults_and_disabled_groups_without_adding_sections(self):
+        text = '[cpu]\ninterval_seconds = 2\n[disk]\nenabled = false\n[network]\nenabled = false\ninterval_seconds = 7\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            path, raw = _write(tmp, 'metrics.toml', text)
+            session = EditSession.open('metrics', path)
+            model = EditorModel(session)
+            labels = {row.key: row.label for row in model.frame.rows}
+            self.assertEqual(labels['group:cpu'], 'cpu  2s')
+            self.assertEqual(labels['group:disk'], 'disk  off')
+            self.assertEqual(labels['group:network'], 'network  off')
+            self.assertEqual(labels['group:smart'], 'smart  3600s (default)')
+            self.assertEqual(labels['group:pressure'], 'pressure  off (default)')
+            _select(model, 'smart')
+            model.handle('enter')
+            self.assertEqual(model.frame.rows[model.frame.cursor].label, 'Add smart')
+            model.handle('back')
+            self.assertFalse(session.changed)
+            self.assertEqual(session.rendered_bytes(), raw)
+            self.assertNotIn('smart', session.doc)
+
+    def test_process_sources_match_loader_and_make_adding_an_override_explicit(self):
+        text = (
+            'project_id = "demo"\n[tracked]\nenabled = false\n[census]\ninterval_seconds = 70\n'
+            '[[rules]]\nid = "inactive"\nenabled = false\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path, raw = _write(tmp, 'processes.toml', text)
+            session = EditSession.open('processes', path)
+            model = EditorModel(session)
+            labels = {row.key: row.label for row in model.frame.rows}
+            self.assertEqual(labels['schedule:tracked'], 'tracked  off')
+            self.assertEqual(labels['schedule:census'], 'census  70s')
+            self.assertEqual(labels['docker'], 'docker  30s (default)')
+            self.assertEqual(labels['rule:0:inactive'], 'inactive  off')
+            _select(model, 'docker')
+            model.handle('enter')
+            self.assertEqual(model.frame.rows[model.frame.cursor].label, 'Add docker')
+            model.handle('enter')
+            self.assertTrue(session.changed)
+            self.assertEqual(path.read_bytes(), raw)
+            model.handle('enter')
+            model.handle('enter')
+            self.assertFalse(session.validate().docker.enabled)
+            model.handle('back')
+            model.handle('back')
+            self.assertIn('docker  off', [row.label for row in model.frame.rows])
+            self.assertEqual(session.save().status, 'saved')
+            self.assertFalse(load_processes_config(path).docker.enabled)
+
+    def test_editor_uses_source_intervals_instead_of_check_overrides(self):
+        for module, name, text in (
+                ('metrics', 'cpu', '[cpu]\ninterval_seconds = 1\n'),
+                ('processes', 'tracked', 'project_id = "demo"\n[tracked]\ninterval_seconds = 60\n')):
+            with self.subTest(module), tempfile.TemporaryDirectory() as tmp:
+                path, _raw = _write(tmp, 'profile.toml', text)
+                session = EditSession.open(module, path)
+                model = EditorModel(session)
+                _select(model, name)
+                model.handle('enter')
+                self.assertIn('yes (default)', _select(model, 'enabled').label)
+                model.handle('enter')
+                self.assertFalse(model.toggle_value)
+                model.handle('back')
+                _select(model, 'interval_seconds')
+                self.assertIn('poll', model._guide())
+                self.assertEqual('new database' in model._guide(), module == 'metrics')
+                model.handle('lang')
+                model.handle('enter')
+                self.assertIn('опрос', model._guide())
+                self.assertEqual('новая база' in model._guide(), module == 'metrics')
+                self.assertNotIn('наследует', model._guide())
 
 
 class CoreIcmpIntervalTests(unittest.TestCase):

@@ -9,7 +9,7 @@ from ..processes.config import (
     CENSUS_FIELDS, CENSUS_MODES, CGROUP_IO_FIELDS, CONFIG_FIELDS as PROCESS_FIELDS, DOCKER_FIELDS,
     RULE_FIELDS, SCHEDULE_FIELDS, STORAGE_FIELDS as PROCESS_STORAGE,
 )
-from .document import _plain
+from .document import _plain, source_defaults
 
 
 _BOOLEANS = {
@@ -88,6 +88,8 @@ def add_rows(session):
         return rows
     if session.module == 'metrics':
         rows = [Row('add:stage', 'Storage stage', 'add-stage', ('stage',))]
+        if 'storage' not in doc:
+            rows.append(Row('add:storage', 'Add storage', 'add-section', ('section-name', 'storage')))
         for name in GROUPS:
             if name in doc:
                 rows.append(Row(f'open:{name}', f'Open {name}', 'open-existing', ('section', 'group', name)))
@@ -181,8 +183,14 @@ _HINTS = {
     'destinations': ('Backup destinations, one on each line.', 'Назначения резервных копий, по одному на строку.'),
     'host_id': ('Name of this machine in process history.', 'Имя этой машины в истории процессов.'),
     'retention_seconds': ('How long metrics are kept.', 'Сколько хранить метрики.'),
-    'start_age_seconds': ('Age at which this coarser bucket begins.', 'Возраст, с которого начинается этот более крупный интервал.'),
-    'bucket_seconds': ('Width of one bucket in this stage.', 'Ширина одного интервала на этой ступени.'),
+    'start_age_seconds': (
+        'Age in seconds. Changing stored stages may require a new database.',
+        'Возраст в секундах. Смена ступеней может потребовать новую базу.',
+    ),
+    'bucket_seconds': (
+        'Bucket width in seconds. A new width may require a new database.',
+        'Ширина окна в секундах. Для смены шага может понадобиться новая база.',
+    ),
     'snapshot_retention_seconds': ('How long process snapshots are kept.', 'Сколько хранить снимки процессов.'),
     'event_retention_seconds': ('How long process events are kept.', 'Сколько хранить события процессов.'),
     'sample_retention_seconds': ('How long process samples are kept.', 'Сколько хранить выборки процессов.'),
@@ -224,8 +232,20 @@ _CHOICE_HINTS = {
 }
 
 
-def field_hint(name, lang='en'):
-    pair = _HINTS.get(str(name))
+def field_hint(name, lang='en', module='core'):
+    if name == 'interval_seconds' and module == 'metrics':
+        pair = ('Seconds between polls (1+). Changing a stored period needs a new database.',
+                'Интервал опроса от 1 с. Для смены шага у ряда с данными нужна новая база.')
+    elif name == 'interval_seconds' and module == 'processes':
+        pair = ('Seconds between polls. Use a positive whole number.',
+                'Интервал опроса в секундах. Укажите целое число от 1.')
+    elif name == 'path' and module in ('metrics', 'processes'):
+        pair = (
+            'SQLite database file. Relative paths start in the config directory.',
+            'Файл базы SQLite. Относительный путь считается от папки конфигурации.',
+        )
+    else:
+        pair = _HINTS.get(str(name))
     if not pair:
         return ''
     return pair[1] if lang == 'ru' else pair[0]
@@ -330,29 +350,50 @@ def _core_overview(session):
     return rows
 
 
+def _source_row(session, key, name):
+    defaults = source_defaults(session.module, name)
+    values = session.doc.get(name, {})
+    enabled = _plain(values.get('enabled', defaults['enabled']))
+    interval = values.get('interval_seconds', defaults['interval_seconds'])
+    label = f'{name}  {describe_value(interval)}s' if enabled else f'{name}  off'
+    if name not in session.doc:
+        return Row(key, f'{label} (default)', 'default', ('table', name))
+    return Row(key, label, 'open', ('table', name), deletable=True, detail=label)
+
+
 def _metrics_overview(session):
     rows = []
     _header(rows, 'h:storage', 'Storage')
+    defaults = source_defaults(session.module, 'storage')
     if 'storage' in session.doc:
         rows.append(Row('storage', 'storage', 'open', ('table', 'storage'), deletable=True, detail='storage'))
-        stages = session.doc['storage'].get('stages') or []
-        for index, item in enumerate(stages):
-            age = describe_value(item.get('start_age_seconds', ''))
-            width = describe_value(item.get('bucket_seconds', ''))
-            label = f'stage {index + 1}  {age}s / {width}s'
-            rows.append(Row(
-                f'stage:{index}', label, 'open', ('item', 'storage', 'stages', index),
-                deletable=True, detail=label,
-            ))
+        storage = session.doc['storage']
+        if 'stages' not in storage:
+            rows.append(Row('stages:default', 'stages  standard scheme (default)', 'header'))
+        else:
+            stages = storage.get('stages') or []
+            if not stages:
+                rows.append(Row('stages:empty', 'stages  none', 'header'))
+            for index, item in enumerate(stages):
+                age = describe_value(item.get('start_age_seconds', ''))
+                width = describe_value(item.get('bucket_seconds', ''))
+                label = f'stage {index + 1}  {age}s / {width}s'
+                rows.append(Row(
+                    f'stage:{index}', label, 'open', ('item', 'storage', 'stages', index),
+                    deletable=True, detail=label,
+                ))
     else:
-        rows.append(Row('storage:missing', 'storage  (not set)', 'header'))
+        path = describe_value(defaults.get('path', ''))
+        retention = describe_value(defaults.get('retention_seconds', ''))
+        rows.append(Row(
+            'storage:default',
+            f'storage  {path}  {retention}s (default)',
+            'default', ('table', 'storage'),
+        ))
+        rows.append(Row('stages:default', 'stages  standard scheme (default)', 'header'))
     _header(rows, 'h:groups', 'Groups')
     for name in GROUPS:
-        if name not in session.doc:
-            continue
-        interval = session.doc[name].get('interval_seconds', '')
-        label = f'{name}  {describe_value(interval)}s'
-        rows.append(Row(f'group:{name}', label, 'open', ('table', name), deletable=True, detail=label))
+        rows.append(_source_row(session, f'group:{name}', name))
     return rows
 
 
@@ -363,24 +404,27 @@ def _process_overview(session):
     _header(rows, 'h:storage', 'Storage')
     if 'storage' in session.doc:
         rows.append(Row('storage', 'storage', 'open', ('table', 'storage'), deletable=True, detail='storage'))
+    else:
+        path = describe_value(source_defaults(session.module, 'storage').get('path', ''))
+        rows.append(Row('storage:default', f'storage  {path} (default)', 'default', ('table', 'storage')))
     _header(rows, 'h:schedules', 'Schedules')
     for name in ('tracked', 'census'):
-        if name in session.doc:
-            rows.append(Row(f'schedule:{name}', name, 'open', ('table', name), deletable=True, detail=name))
+        rows.append(_source_row(session, f'schedule:{name}', name))
     _header(rows, 'h:docker', 'Docker')
-    if 'docker' in session.doc:
-        rows.append(Row('docker', 'docker', 'open', ('table', 'docker'), deletable=True, detail='docker'))
-    _header(rows, 'h:cgroup_io', 'Cgroup I/O')
+    rows.append(_source_row(session, 'docker', 'docker'))
+    _header(rows, 'h:cgroup_io', 'Cgroup I/O' if 'cgroup_io' in session.doc else 'Cgroup I/O  off (default)')
     if 'cgroup_io' in session.doc:
+        enabled = _plain(session.doc['cgroup_io'].get('enabled', False))
         rows.append(Row(
-            'cgroup_io', 'cgroup_io', 'open', ('table', 'cgroup_io'),
+            'cgroup_io', 'cgroup_io' if enabled else 'cgroup_io  off', 'open', ('table', 'cgroup_io'),
             deletable=True, detail='cgroup_io',
         ))
     _header(rows, 'h:rules', 'Rules')
     for index, item in enumerate(session.doc.get('rules') or []):
         ident = describe_value(item.get('id', ''))
+        label = ident if _plain(item.get('enabled', True)) else f'{ident}  off'
         rows.append(Row(
-            f'rule:{index}:{ident}', ident, 'open', ('item', 'rules', index),
+            f'rule:{index}:{ident}', label, 'open', ('item', 'rules', index),
             deletable=True, detail=ident,
         ))
     return rows
@@ -397,10 +441,14 @@ def _root_fields(session, names):
 
 def _table_fields(session, table, fields, order):
     container = session.doc.get(table, {})
+    defaults = source_defaults(session.module, table)
     names = [name for name in order if name in fields]
     names.extend(sorted(fields - set(names) - {'stages'}))
     return [
-        _field_row(session.module, (table, name), name, container.get(name), name in container, locked=name in _LOCKED)
+        _field_row(
+            session.module, (table, name), name, container.get(name), name in container, locked=name in _LOCKED,
+            blank=f'{describe_value(defaults[name])} (default)' if name in defaults else None,
+        )
         for name in names
     ]
 

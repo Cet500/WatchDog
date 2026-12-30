@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import re
 
 from ..terminal_output import input_window
-from .document import ConfigEditError, _plain
+from .document import ConfigEditError, _plain, source_defaults
 from .view import (
     add_rows, choice_hint, describe_value, field_choices, field_hint, overview_rows,
     scalar_items, section_rows, value_style,
@@ -155,15 +155,31 @@ class EditorModel:
         if self.mode in ('edit', 'add_text'):
             name = 'id' if self.mode == 'add_text' else (
                 self.edit_pointer[-1] if self.edit_pointer else '')
-            return field_hint(name, self.lang)
+            return field_hint(name, self.lang, self.session.module)
         if self.mode not in ('list', 'add'):
             return ''
         row = self._current()
         if row is None:
             return ''
         if row.action in ('edit', 'fixed') and row.pointer[:1] == ('field',):
-            return field_hint(row.pointer[-1], self.lang)
+            return field_hint(row.pointer[-1], self.lang, self.session.module)
+        if row.action == 'add-stage' and 'stages' not in self.session.doc.get('storage', {}):
+            pair = (
+                'The first manual stage replaces the standard rollup schedule.',
+                'Первая ручная ступень заменит штатную схему укрупнения.',
+            )
+            return pair[1] if self.lang == 'ru' else pair[0]
+        if row.key == 'storage:default' and self.session.module == 'processes':
+            defaults = source_defaults('processes', 'storage')
+            snap = defaults['snapshot_retention_seconds']
+            event = defaults['event_retention_seconds']
+            sample = defaults['sample_retention_seconds']
+            if self.lang == 'ru':
+                return f'Снимки {snap} с, события {event} с, замеры {sample} с. Enter добавит раздел.'
+            return f'Snapshots {snap}s, events {event}s, samples {sample}s. Enter opens Add.'
         phrases = {
+            'default': ('Using defaults. Enter opens the Add menu.',
+                        'Действуют настройки по умолчанию. Enter откроет меню добавления.'),
             'open': ('Open this block.', 'Открыть этот блок.'),
             'add': ('Add this block.', 'Добавить этот блок.'),
             'open-existing': ('Open the existing block.', 'Открыть существующий блок.'),
@@ -368,6 +384,9 @@ class EditorModel:
         row = self._current()
         if row is None or row.action in _SKIP:
             return
+        if row.action == 'default':
+            self._open_add(row.pointer[1])
+            return
         if row.action == 'open':
             spec = _section_spec(row)
             self.frames.append(Frame(('section', *spec), section_rows(self.session, spec)))
@@ -379,7 +398,7 @@ class EditorModel:
         self.edit_kind = row.value_kind
         self.error = ''
         if row.value_kind == 'bool':
-            current = _lookup(self.session.doc, row.pointer)
+            current = self._toggle_current()
             self.toggle_value = True if current is None else not bool(_plain(current))
             self.mode = 'toggle'
             return
@@ -412,9 +431,10 @@ class EditorModel:
         self.input_start = 0
         self.list_scroll = 0
 
-    def _open_add(self):
+    def _open_add(self, name=None):
         rows = add_rows(self.session)
-        self.frames.append(Frame(('add',), rows))
+        cursor = next((i for i, row in enumerate(rows) if row.key == f'add:{name}'), 0)
+        self.frames.append(Frame(('add',), rows, cursor))
         self.mode = 'add'
         self.error = ''
 
@@ -441,11 +461,14 @@ class EditorModel:
             self.error = ''
             self.mode = 'add_text'
             return
+        replacing = False
         try:
             if row.action == 'add-group':
                 self.session.add_group(row.pointer[1])
                 spec = ('group', row.pointer[1])
             elif row.action == 'add-stage':
+                storage = self.session.doc.get('storage')
+                replacing = storage is None or 'stages' not in storage
                 index = self.session.add_stage()
                 spec = ('stage', index)
             elif row.action == 'add-section':
@@ -458,7 +481,14 @@ class EditorModel:
             return
         self.frames[-1] = Frame(('section', *spec), section_rows(self.session, spec))
         self.mode = 'list'
-        self.notice = ''
+        if row.action == 'add-stage' and replacing:
+            pair = (
+                'The first stage replaces the standard storage scheme.',
+                'Первая ступень заменяет штатную схему хранения.',
+            )
+            self.notice = pair[1] if self.lang == 'ru' else pair[0]
+        else:
+            self.notice = ''
 
     def _apply_draft(self):
         if self.mode == 'add_text':
@@ -772,9 +802,16 @@ class EditorModel:
             lines.append(paint(self.error, ((0, len(self.error), 'error'),)))
         return lines
 
+    def _toggle_current(self):
+        current = _lookup(self.session.doc, self.edit_pointer)
+        if current is None and len(self.edit_pointer) == 3:
+            _, section, field = self.edit_pointer
+            return source_defaults(self.session.module, section).get(field)
+        return current
+
     def _toggle_lines(self):
         name = str(self.edit_pointer[-1] if self.edit_pointer else 'value')
-        current = _lookup(self.session.doc, self.edit_pointer)
+        current = self._toggle_current()
         if current is None:
             now = 'not set'
         else:

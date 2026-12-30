@@ -8,11 +8,13 @@ import tomllib
 
 from ..config import ConfigError, config_from_mapping
 from ..metrics.config import (
-    DEFAULT_INTERVALS, MetricsConfigError, group_enabled_by_default, metrics_from_mapping,
+    DEFAULT_INTERVALS, DEFAULT_RETENTION_SECONDS, MetricsConfigError,
+    group_enabled_by_default, metrics_from_mapping,
 )
 from ..processes.config import (
     DEFAULT_CENSUS_SECONDS, DEFAULT_CENSUS_TIMEOUT, DEFAULT_DOCKER_SECONDS,
-    DEFAULT_DOCKER_TIMEOUT, DEFAULT_MAX_INFLIGHT, DEFAULT_TRACKED_SECONDS,
+    DEFAULT_DOCKER_TIMEOUT, DEFAULT_EVENT_RETENTION, DEFAULT_MAX_INFLIGHT,
+    DEFAULT_SAMPLE_RETENTION, DEFAULT_SNAPSHOT_RETENTION, DEFAULT_TRACKED_SECONDS,
     DEFAULT_TRACKED_TIMEOUT, ProcessesConfigError, processes_from_mapping,
 )
 from .io import ReplaceError, replace_bytes
@@ -60,12 +62,41 @@ _PROCESS_SECTIONS = {
 }
 
 
+def source_defaults(module, name):
+    """Values used by omitted source sections and the editor's Add menu."""
+    if module == 'metrics' and name in DEFAULT_INTERVALS:
+        return {'enabled': group_enabled_by_default(name), 'interval_seconds': DEFAULT_INTERVALS[name]}
+    if module == 'metrics' and name == 'storage':
+        return {
+            'path': 'data/watch-dog-metrics.sqlite3',
+            'retention_seconds': DEFAULT_RETENTION_SECONDS,
+        }
+    if module == 'processes' and name == 'storage':
+        return {
+            'path': 'data/watch-dog-processes.sqlite3',
+            'snapshot_retention_seconds': DEFAULT_SNAPSHOT_RETENTION,
+            'event_retention_seconds': DEFAULT_EVENT_RETENTION,
+            'sample_retention_seconds': DEFAULT_SAMPLE_RETENTION,
+        }
+    if module == 'processes' and name in ('tracked', 'census', 'docker', 'cgroup_io'):
+        return _PROCESS_SECTIONS[name]
+    return {}
+
+
 def _tomlkit():
     try:
         import tomlkit
     except ImportError:
         raise ConfigEditError('install the optional config-editor extra') from None
     return tomlkit
+
+
+def _new_entry(container, key):
+    """Keep inline arrays inline. A regular table inside [...] is invalid TOML."""
+    tomlkit = _tomlkit()
+    if isinstance(container.get(key), tomlkit.items.Array):
+        return tomlkit.inline_table()
+    return tomlkit.table()
 
 
 @dataclass
@@ -192,8 +223,7 @@ class EditSession:
         template = _CHECK_TEMPLATES.get(kind)
         if template is None:
             raise ConfigEditError('unknown check kind')
-        tomlkit = _tomlkit()
-        item = tomlkit.table()
+        item = _new_entry(self.doc, 'checks')
         item.add('id', check_id)
         item.add('kind', kind)
         for key, entry in template.items():
@@ -201,8 +231,7 @@ class EditSession:
         return self._append_table('checks', item)
 
     def add_rule(self, rule_id):
-        tomlkit = _tomlkit()
-        item = tomlkit.table()
+        item = _new_entry(self.doc, 'rules')
         item.add('id', rule_id)
         item.add('enabled', True)
         if sys.platform == 'win32':
@@ -221,9 +250,10 @@ class EditSession:
         storage = self.doc['storage']
         created_stages = 'stages' not in storage
         if created_stages:
-            storage['stages'] = tomlkit.aot()
+            inline = isinstance(storage, tomlkit.items.InlineTable)
+            storage['stages'] = tomlkit.array() if inline else tomlkit.aot()
         age, width = _next_stage(storage)
-        item = tomlkit.table()
+        item = _new_entry(storage, 'stages')
         item.add('start_age_seconds', age)
         item.add('bucket_seconds', width)
         storage['stages'].append(item)
@@ -246,8 +276,8 @@ class EditSession:
             raise ConfigEditError('unknown metrics group')
         tomlkit = _tomlkit()
         table = tomlkit.table()
-        table.add('enabled', group_enabled_by_default(name))
-        table.add('interval_seconds', DEFAULT_INTERVALS[name])
+        for key, value in source_defaults('metrics', name).items():
+            table.add(key, value)
         self.doc[name] = table
         self._commit(lambda: self.doc.__delitem__(name))
 
@@ -255,6 +285,8 @@ class EditSession:
         if name in self.doc:
             raise ConfigEditError(f'{name} already exists')
         fields = _PROCESS_SECTIONS.get(name)
+        if self.module == 'metrics' and name == 'storage':
+            fields = source_defaults('metrics', 'storage')
         if self.module == 'core' and name == 'export':
             fields = {'instance_id': 'checks', 'root': 'exports'}
         if fields is None:
