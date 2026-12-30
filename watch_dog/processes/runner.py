@@ -12,6 +12,7 @@ from ..log import ObserverLog
 from .docker import DockerPoll
 from .presence import KernelEvent, PresenceBook, ReconcileResult, reconcile
 from .sources import ProcessList, ServiceReport, plan_tracked, process_identity
+from .storage import BATCH_LIMIT
 
 
 def slot_to_sample(wall_time, interval, last_slot):
@@ -32,9 +33,89 @@ class SystemClock:
         stop.wait(seconds)
 
 
+# A burst of kernel events or a one-second poll should not scan the entire
+# retained history on every write. A full batch can still make progress sooner.
+_EXPIRE_PERIOD_SECONDS = 30
+_EXPIRE_DRAIN_SECONDS = 1.0
+
+
+def _expire_period(config):
+    period = _EXPIRE_PERIOD_SECONDS
+    if not (config.census.enabled and config.census.mode in ('subscriber', 'mixed')):
+        # A scanner with only slow polls doesn't need extra cleanup wakeups.
+        sources = (config.tracked, config.census, config.docker)
+        period = max(period, min(s.interval_seconds for s in sources if s.enabled))
+    storage = config.storage
+    return min(period, storage.snapshot_retention_seconds, storage.event_retention_seconds,
+               storage.sample_retention_seconds)
+
+
+class _ExpirePass:
+    """Periodic retention. One bounded pass; leftover rows wait at least 1 s."""
+
+    def __init__(self, store, log, period):
+        self.store = store
+        self.log = log
+        self.period = float(period)
+        self.lock = threading.Lock()
+        self.next_due = None
+
+    def due(self, mono):
+        with self.lock:
+            return self.next_due is None or mono + 1e-9 >= self.next_due
+
+    def run(self, clock):
+        pause = _EXPIRE_DRAIN_SECONDS
+        try:
+            removed = self.store.expire(int(clock.wall()), BATCH_LIMIT)
+            if removed < BATCH_LIMIT:
+                pause = self.period
+        except Exception:
+            self.log.line('watch-dog-processes: history cleanup failed')
+        finally:
+            with self.lock:
+                self.next_due = clock.monotonic() + pause
+
+
+class _RunStore:
+    """Let external polls time out, but drain publications already queued for SQLite."""
+
+    def __init__(self, store):
+        self._store = store
+        self._condition = threading.Condition()
+        self._pending = 0
+        self._closed = False
+
+    def __getattr__(self, name):
+        if not name.startswith('publish_'):
+            return getattr(self._store, name)
+
+        def publish(*args, **kwargs):
+            with self._condition:
+                if self._closed:
+                    # An external poll returned after its shutdown grace period.
+                    return False
+                self._pending += 1
+            try:
+                return getattr(self._store, name)(*args, **kwargs)
+            finally:
+                with self._condition:
+                    self._pending -= 1
+                    if not self._pending:
+                        self._condition.notify_all()
+
+        return publish
+
+    def drain(self):
+        with self._condition:
+            self._closed = True
+            self._condition.wait_for(lambda: not self._pending)
+
+
 def run_processes(config, stop, *, host, services, docker, clock, store, log=None, inline=False,
                   reconcile_request=None, presence=None, cgroup_io=None):
     log = log or ObserverLog(None)
+    store = _RunStore(store)
     log.line(
         f'watch-dog-processes: start project={config.project_id} host={config.host_id} '
         f'database={config.storage.path} census={config.census.mode}')
@@ -47,13 +128,30 @@ def run_processes(config, stop, *, host, services, docker, clock, store, log=Non
         pump = _PresencePump(
             config, host, store, book, presence if presence is not None else _default_source(),
             reconcile_request, log)
-        if inline:
-            pass
-        else:
+        if not inline:
             presence_thread = threading.Thread(
                 target=pump.run, args=(clock, stop), name='watch-dog-presence', daemon=True)
             presence_thread.start()
-    jobs = {name: _Job() for name in ('tracked', 'census', 'docker')}
+    jobs = {name: _Job() for name in ('tracked', 'census', 'docker', 'expire')}
+    try:
+        _run_schedules(config, stop, host, services, docker, clock, store, log, inline,
+                       reconcile_request, book, pump, jobs, cgroup_io)
+    finally:
+        if not stop.is_set():
+            stop.set()
+        for name, job in jobs.items():
+            # Only the cleanup job has no external calls.
+            job.join(None if name == 'expire' else 2)
+        if presence_thread is not None:
+            presence_thread.join(2)
+        store.drain()
+        if pump is not None:
+            pump.close()
+
+
+def _run_schedules(config, stop, host, services, docker, clock, store, log, inline,
+                   reconcile_request, book, pump, jobs, cgroup_io):
+    expire = _ExpirePass(store, log, _expire_period(config))
     next_due = {}
     now = clock.monotonic()
     if config.tracked.enabled:
@@ -80,27 +178,29 @@ def run_processes(config, stop, *, host, services, docker, clock, store, log=Non
                 continue
             spec = _spec(config, name)
             next_due[name] = mono + spec.interval_seconds
-            slot = slot_to_sample(wall, spec.interval_seconds, store.last_slot(name))
+            last_slot = store.last_slot(name)
+            slot = slot_to_sample(wall, spec.interval_seconds, last_slot)
             if slot is None:
+                # Restarting in a filled slot or waking just before a wall-clock
+                # boundary must not postpone the next sample by a full period.
+                remaining = last_slot + spec.interval_seconds - wall
+                next_due[name] = mono + min(spec.interval_seconds, max(.01, remaining))
                 continue
             work = _work(name, config, host, services, docker, store, slot, wall, spec, log, book, cgroup_io)
             if inline:
                 work()
             else:
                 jobs[name].start(work)
+        # Check for completion before reading the deadline set by that job.
+        if not stop.is_set() and not jobs['expire'].busy() and expire.due(mono):
+            if inline:
+                expire.run(clock)
+            else:
+                jobs['expire'].start(lambda: expire.run(clock))
         if not next_due and pump is None:
             break
         delay = min(next_due.values()) - clock.monotonic() if next_due else 0.05
         clock.sleep(0.05 if delay > 0.05 else max(delay, 0.01), stop)
-        if inline and next_due and all(clock.monotonic() >= due for due in next_due.values()):
-            # The injected clock advances inside sleep. Inline tests stop themselves.
-            pass
-    for job in jobs.values():
-        job.join(2)
-    if presence_thread is not None:
-        presence_thread.join(2)
-    if pump is not None:
-        pump.close()
 
 
 def _spec(config, name):
@@ -155,7 +255,6 @@ def _tracked(config, host, services, store, slot, wall, spec, log, book, cgroup_
             tuple(rule.id for rule in config.enabled_rules()), config.docker.enabled,
             spec.interval_seconds, listed.detail or report.detail,
             host_enumeration=host_enumeration, cgroup_io=readings)
-        store.expire(int(wall))
     except Exception:
         log.line('watch-dog-processes: tracked sample was not stored')
 
@@ -168,7 +267,6 @@ def _census(config, host, store, slot, wall, spec, log):
         log.line('watch-dog-processes: census process list failed')
     try:
         store.publish_census(slot, int(wall), listed.state, listed.processes, listed.detail)
-        store.expire(int(wall))
     except Exception:
         log.line('watch-dog-processes: census sample was not stored')
 
@@ -181,7 +279,6 @@ def _docker(docker, store, slot, wall, spec, log):
         log.line('watch-dog-processes: docker poll failed')
     try:
         store.publish_docker(slot, int(wall), poll, spec.interval_seconds)
-        store.expire(int(wall))
     except Exception:
         log.line('watch-dog-processes: docker sample was not stored')
 
@@ -490,10 +587,10 @@ class _PresencePump:
         if not changes and not heartbeat and gap is None and state == 'ok' and outage is None:
             return True
         try:
-            self.store.publish_presence(
+            accepted = self.store.publish_presence(
                 now, changes, state=state, detail=detail, gap=gap, heartbeat=heartbeat, outage=outage)
-            if changes or gap is not None or outage is not None:
-                self.store.expire(now)
+            if accepted is False:
+                return False
             self.last_heartbeat = now
             self._storage_failed_at = None
             self._write_blocked = False
@@ -551,8 +648,9 @@ class _Job:
     def start(self, target):
         if self.busy():
             return False
-        self._thread = threading.Thread(target=target, name='watch-dog-processes', daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=target, name='watch-dog-processes', daemon=True)
+        thread.start()
+        self._thread = thread
         return True
 
     def join(self, timeout):

@@ -5,14 +5,17 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from watch_dog.processes.config import load_processes_config
 from watch_dog.processes.docker import DockerPoll
 from watch_dog.processes.presence import KernelEvent, PresenceBook, reconcile
 from watch_dog.processes.reader import read_gaps, read_sources
-from watch_dog.processes.runner import SystemClock, _PresencePump, _tracked, run_processes, slot_to_sample
+from watch_dog.processes.runner import (
+    SystemClock, _ExpirePass, _Job, _PresencePump, _RunStore, _tracked, run_processes, slot_to_sample,
+)
 from watch_dog.processes.sources import ProcessFact, ProcessList, ServiceReport
-from watch_dog.processes.storage import ProcessesStore
+from watch_dog.processes.storage import BATCH_LIMIT, ProcessesStore
 
 
 class RunnerTests(unittest.TestCase):
@@ -25,6 +28,76 @@ class RunnerTests(unittest.TestCase):
         path = self.root / 'watch-dog-processes.toml'
         path.write_text(text, encoding='utf-8')
         return load_processes_config(path, platform='linux')
+
+    def test_event_bursts_persist_every_transition_without_a_cleanup_per_event(self):
+        config = self.config('''
+project_id = "burst"
+[tracked]
+enabled = false
+[census]
+mode = "subscriber"
+interval_seconds = 600
+[docker]
+enabled = false
+''')
+        clock = _Clock()
+
+        class Bursts(_Feed):
+            step = 0
+
+            def poll(self):
+                self.step += 1
+                if self.step == 1:  # Initial empty walk.
+                    return []
+                pid = self.step + 10
+                at = int(clock.wall())
+                return [KernelEvent('start', pid, 10_000, pid, 'worker', at=at),
+                        KernelEvent('exit', pid, 10_000, pid, at=at)]
+
+        feed = Bursts()
+        with ProcessesStore(config) as store, patch.object(store, 'expire', wraps=store.expire) as cleanup:
+            run_processes(config, threading.Event(), host=_ScriptHost([()]), services=_Idle(),
+                          docker=_Idle(), clock=clock, store=store, presence=feed, inline=True, log=_Quiet())
+            self.assertGreater(feed.step, 10)
+            self.assertEqual(cleanup.call_count, 1)
+            events = dict(store.conn.execute('SELECT event_type, COUNT(*) FROM events GROUP BY event_type'))
+            self.assertEqual(events, {'discovered': feed.step - 1, 'absent': feed.step - 1})
+            self.assertEqual(read_gaps(config.storage.path), [])
+
+    def test_expiry_retry_and_full_batches_are_paced_from_completion(self):
+        clock = _Clock()
+        with ProcessesStore(self.config('project_id="drain"\n')) as store:
+            outcomes = [sqlite3.OperationalError('busy'), BATCH_LIMIT, 1]
+            with patch.object(store, 'expire', side_effect=outcomes) as cleanup:
+                task = _ExpirePass(store, _Quiet(), 30)
+                for delay in (1, 1, 30):
+                    self.assertTrue(task.due(clock.monotonic()))
+                    task.run(clock)
+                    clock.now -= 600  # Wall clock rollback does not trigger a retry storm.
+                    self.assertFalse(task.due(clock.monotonic() + delay - .05))
+                    clock.mono += delay
+                self.assertTrue(task.due(clock.monotonic()))
+                self.assertEqual([x.args[0] for x in cleanup.call_args_list], [1_000_000, 999_400, 998_800])
+
+    def test_fast_polls_preserve_their_schedule_even_when_cleanup_fails(self):
+        config = self.config('''
+project_id = "fast"
+[storage]
+event_retention_seconds = 2
+[tracked]
+enabled = false
+[census]
+interval_seconds = 1
+[docker]
+enabled = false
+''')
+        with ProcessesStore(config) as store:
+            with patch.object(store, 'expire', side_effect=[sqlite3.OperationalError('busy'), 0, 0]) as cleanup:
+                run_processes(config, threading.Event(), host=_ScriptHost([()] * 6), services=_Idle(),
+                              docker=_Idle(), clock=_Clock(), store=store, inline=True, log=_Quiet())
+                self.assertEqual(cleanup.call_count, 2)
+            rows = store.conn.execute('SELECT slot_start FROM snapshots ORDER BY slot_start').fetchall()
+            self.assertEqual([r[0] for r in rows], [1_000_000, 1_000_001, 1_000_002])
 
     def test_skipped_slots_are_not_filled_after_a_restart(self):
         config = self.config('''
@@ -49,6 +122,143 @@ enabled = false
         self.addCleanup(restarted.close)
         self.assertIsNone(slot_to_sample(999_600, 600, restarted.last_slot('census')))
         self.assertEqual(slot_to_sample(1_000_800, 600, restarted.last_slot('census')), 1_000_800)
+
+    def test_restart_just_before_next_slot_retries_at_the_boundary(self):
+        config = self.config('''
+project_id = "restart"
+[tracked]
+enabled = false
+[census]
+interval_seconds = 60
+[docker]
+enabled = false
+''')
+        with ProcessesStore(config) as old:
+            old.publish_census(999_960, 999_960, 'ok', ())
+        clock = _Clock()
+        clock.now = 1_000_019.9  # 100 ms before the next minute.
+        with ProcessesStore(config) as store:
+            run_processes(config, threading.Event(), host=_ScriptHost([()]), services=_Idle(),
+                          docker=_Idle(), clock=clock, store=store, inline=True, log=_Quiet())
+            times = [r[0] for r in store.conn.execute('SELECT slot_start FROM snapshots ORDER BY slot_start')]
+            self.assertEqual(times, [999_960, 1_000_020])
+
+    def test_failed_worker_start_does_not_prevent_shutdown(self):
+        job = _Job()
+        with patch.object(threading.Thread, 'start', side_effect=RuntimeError('no thread')):
+            with self.assertRaisesRegex(RuntimeError, 'no thread'):
+                job.start(lambda: None)
+        job.join(0)
+        self.assertFalse(job.busy())
+
+    def test_schedule_failure_closes_subscription_and_keeps_late_data_out_of_book(self):
+        config = self.config('''
+project_id = "interrupted"
+[tracked]
+enabled = false
+[census]
+mode = "subscriber"
+[docker]
+enabled = false
+''')
+        stop, feed = threading.Event(), _Feed()
+        with ProcessesStore(config) as store:
+            with (patch.object(feed, 'close') as close,
+                  patch.object(_Job, 'start', side_effect=RuntimeError('no thread'))):
+                with self.assertRaisesRegex(RuntimeError, 'no thread'):
+                    run_processes(config, stop, host=_ScriptHost([()]), services=_Idle(), docker=_Idle(),
+                                  clock=SystemClock(), store=store, presence=feed, log=_Quiet())
+            self.assertTrue(stop.is_set())
+            close.assert_called_once_with()
+            gate, book = _RunStore(store), PresenceBook()
+            pump = _PresencePump(config, _ScriptHost([()]), gate, book, feed, threading.Event(), _Quiet())
+            before = book.snapshot()
+            result = reconcile((), ProcessList('ok', (ProcessFact(9, 10, 'late'),), True), (), 100)
+            gate.drain()
+            with patch.object(store, 'publish_presence') as publish:
+                self.assertFalse(pump._commit(result, 100, heartbeat=True))
+                publish.assert_not_called()
+            self.assertEqual(book.snapshot(), before)
+
+    def test_stop_drains_a_pending_write_and_ignores_a_late_poll(self):
+        config = self.config('''
+project_id = "stop"
+[tracked]
+enabled = false
+[census]
+interval_seconds = 60
+[docker]
+enabled = false
+''')
+        stop = threading.Event()
+        publishing = threading.Event()
+        draining = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        errors = []
+        real_join = _Job.join
+        real_drain = _RunStore.drain
+
+        def join(job, timeout):
+            # Model a timed-out source without actually waiting two seconds.
+            real_join(job, 0 if timeout is not None else None)
+
+        def drain(gate):
+            draining.set()
+            real_drain(gate)
+
+        class Host:
+            def list_processes(self, timeout):
+                worker.append(threading.current_thread())
+                if late:
+                    stop.set()
+                    release.wait(5)
+                return ProcessList('ok', (), True)
+
+        def before_commit():
+            publishing.set()
+            stop.set()
+            release.wait(5)
+
+        def run():
+            try:
+                run_processes(config, stop, host=Host(), services=_Idle(), docker=_Idle(),
+                              clock=SystemClock(), store=store, log=_Quiet())
+            except Exception as error:
+                errors.append(error)
+            finally:
+                finished.set()
+
+        for late in (True, False):
+            with self.subTest(late=late), ProcessesStore(config) as store:
+                # The same frozen wall clock would otherwise reuse the previous slot.
+                worker = []
+                for event in (stop, publishing, draining, release, finished):
+                    event.clear()
+                store.before_commit = before_commit
+                with (patch.object(store, 'expire', return_value=0),
+                      patch.object(store, 'publish_census', wraps=store.publish_census) as publish,
+                      patch.object(_Job, 'join', join), patch.object(_RunStore, 'drain', drain)):
+                    thread = threading.Thread(target=run, daemon=True)
+                    thread.start()
+                    try:
+                        self.assertTrue(draining.wait(3))
+                        self.assertEqual(publishing.is_set(), not late)
+                        if late:
+                            self.assertTrue(finished.wait(3))
+                        else:
+                            self.assertFalse(finished.is_set())
+                    finally:
+                        release.set()
+                        thread.join(3)
+                        for source in worker:
+                            source.join(3)
+                    self.assertTrue(finished.is_set())
+                    self.assertFalse(errors)
+                    self.assertEqual(publish.call_count, 0 if late else 1)
+
+        with ProcessesStore(config) as reopened:
+            self.assertEqual(reopened.conn.execute('SELECT count(*) FROM snapshots').fetchone()[0], 1)
 
     def test_a_hung_docker_poll_and_a_hung_service_lookup_do_not_stop_the_host(self):
         config = self.config('''
