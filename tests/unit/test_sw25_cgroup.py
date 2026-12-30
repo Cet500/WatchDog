@@ -6,7 +6,7 @@ import unittest
 
 from watch_dog.processes.cgroup_io import (
     CgroupIoReading, DeviceCounters, SysfsCgroupIo, collect_cgroup_io, fold_cgroup_io,
-    parse_io_stat, resolve_cgroup_dir, safe_control_group, unit_cgroup_path,
+    cgroup_path_parts, parse_io_stat, resolve_cgroup_dir, safe_control_group, unit_cgroup_path,
 )
 from watch_dog.processes.config import load_processes_config
 from watch_dog.processes.reader import read_cgroup_io, read_cgroup_io_status, read_samples
@@ -32,6 +32,9 @@ def draft_for(member, key='group:host-a:app:systemd:app.service:inv1', rule='app
 
 class PathEscapeTests(unittest.TestCase):
     def test_systemd_slice_escape_is_a_safe_control_group(self):
+        self.assertEqual(
+            cgroup_path_parts(ESCAPED_SLICE),
+            ('system.slice', r'system-serial\x2dgetty.slice', ESCAPED_UNIT))
         self.assertEqual(safe_control_group(ESCAPED_SLICE), ESCAPED_SLICE)
         self.assertEqual(
             unit_cgroup_path(ESCAPED_SLICE, ESCAPED_UNIT),
@@ -78,20 +81,25 @@ class PathEscapeTests(unittest.TestCase):
         self.assertEqual(readings[0].state, 'ok')
         self.assertEqual(readings[0].detail, None)
 
-    @unittest.skipUnless(sys.platform.startswith('linux'), 'escaped cgroup names are Linux directory names')
-    def test_linux_sysfs_reads_escaped_slice_directory(self):
+    def test_sysfs_reads_nested_slice_directory(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         (root / 'cgroup.controllers').write_text('cpu io memory\n', encoding='utf-8')
-        unit = root / 'system.slice' / 'system-serial\\x2dgetty.slice' / ESCAPED_UNIT
-        unit.mkdir(parents=True)
-        (unit / 'io.stat').write_text('8:0 rbytes=9 wbytes=15 rios=1 wios=2\n', encoding='utf-8')
-        status, detail, inode, devices = SysfsCgroupIo(root).read(ESCAPED_SLICE)
-        self.assertEqual(status, 'ok')
-        self.assertIsNone(detail)
-        self.assertIsNotNone(inode)
-        self.assertEqual(devices[0].wbytes, 15)
+        slices = ['/system.slice/serial.slice/' + ESCAPED_UNIT]
+        if sys.platform.startswith('linux'):
+            # On Linux a literal backslash is part of the systemd directory name.
+            slices.append(ESCAPED_SLICE)
+        for directory in slices:
+            with self.subTest(directory=directory):
+                unit = root.joinpath(*directory.lstrip('/').split('/'))
+                unit.mkdir(parents=True)
+                (unit / 'io.stat').write_text('8:0 rbytes=9 wbytes=15 rios=1 wios=2\n', encoding='utf-8')
+                status, detail, inode, devices = SysfsCgroupIo(root).read(directory)
+                self.assertEqual(status, 'ok')
+                self.assertIsNone(detail)
+                self.assertIsNotNone(inode)
+                self.assertEqual(devices[0].wbytes, 15)
 
 
 class CounterAndStorageTests(unittest.TestCase):
