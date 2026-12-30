@@ -118,32 +118,6 @@ def cell(value, width):
     return text + ' ' * max(0, width - display_width(text))
 
 
-def input_window(text, caret, width, start):
-    """Visible slice of an input line. The caret stays inside the window."""
-    caret = min(max(0, caret), len(text))
-    start = min(max(0, start), caret)
-    if width <= 0:
-        return '', 0, 0
-    prefixes = [0]
-    for ch in text:
-        prefixes.append(prefixes[-1] + char_width(ch))
-    caret_col = prefixes[caret]
-    if prefixes[-1] <= width:
-        start = 0
-    while caret_col - prefixes[start] >= width:
-        start += 1
-    shown = []
-    used = 0
-    for ch in text[start:]:
-        cell = char_width(ch)
-        if used + cell > width:
-            break
-        if ch.isprintable():
-            shown.append(ch)
-        used += cell
-    return ''.join(shown), caret_col - prefixes[start], start
-
-
 def slice_width(text, start, width):
     """Take a display-column window. A wide character is not split.
 
@@ -326,14 +300,22 @@ def translate_key(curses, key, mode=None):
     return None
 
 
+def display_time(moment, zone):
+    # Local time must follow the offset at the observation, including DST changes.
+    try:
+        return moment.astimezone(zone)
+    except OSError:
+        # Windows cannot query historical offsets before the epoch when panning.
+        return moment.astimezone(datetime.now().astimezone().tzinfo)
+
+
 def clock_text(value, now=None, zone=None):
     try:
         moment = parse_stamp(value)
     except (TypeError, ValueError):
         return ''
-    zone = zone or datetime.now().astimezone().tzinfo
-    local = moment.astimezone(zone)
-    current = (now or moment).astimezone(zone)
+    local = display_time(moment, zone)
+    current = display_time(now or moment, zone)
     if local.date() == current.date():
         return local.strftime('%H:%M:%S')
     if local.year == current.year:
@@ -465,6 +447,19 @@ def human_detail(detail):
     match = re.fullmatch(r'indexed=(\d+);\s*expected=(\d+)', text)
     if match:
         return f'{int(match.group(1))} indexed, {int(match.group(2))} expected'
+    match = re.fullmatch(
+        r'path=([^;]+);volume=([^;]+)(?:;mode=(rw|ro))?'
+        r'(?:;free_inodes=([0-9]+))?(?:;ext4_base=([0-9]+)\|([^;]+))?', text)
+    if match:
+        path, volume, mode, free, baseline, source = match.groups()
+        if source and source != volume:
+            return text
+        fields = [mode] if mode else []
+        if free:
+            fields.append('1 free inode' if free == '1' else f'{free} free inodes')
+        if baseline:
+            fields.append(f'ext4 baseline {baseline}')
+        return '  '.join([*fields, path, volume])
     return text
 
 
@@ -646,6 +641,10 @@ def paint(header, items, scroll, hint, rows, cols):
     """Keep the header on screen. Only the rows under it move."""
     rows, cols = max(0, int(rows)), max(0, int(cols))
     width = content_width(cols)
+    if hint == HINT_LIST and len(HINT_LIST) > width:
+        hint = 'Enter  m metrics  p processes  q' if width >= 32 else 'Enter  m  p  q'
+    elif hint == HINT_DETAIL and len(HINT_DETAIL) > width:
+        hint = 'Esc  q'
     hint = clip(hint, width)
     if rows <= 0:
         return []
@@ -800,6 +799,13 @@ class Board:
         state = snap.get('journal_state', 'unread')
         if state != 'ready':
             body = [self._title(), '', 'No current observation.', '', state]
+            if state == 'missing':
+                if self.config.checks:
+                    body.append('Run watch-dog once with the same --config.')
+                if self.metrics.path is not None:
+                    body.append('Press m to view metrics.')
+                if self.processes.path is not None:
+                    body.append('Press p to view processes.')
             return paint(body, [], 0, HINT_LIST, rows, cols)
         if self.opened:
             return self._opened_lines(rows)
@@ -864,7 +870,14 @@ class Board:
         header = self._detail_header()
         visible = visible_slots(rows, len(header))
         if visible <= 0:
-            return paint([self._title(), '', 'Window is too small'], [], 0, HINT_DETAIL, rows, self.screen_cols)
+            # Drop the history section first. Keep the current result during a resize.
+            observation = self._detail_header(history=False)
+            packed = [line for line in observation if str(line).strip()]
+            budget = max(0, content_room(rows) - 1)
+            if budget == 1 and len(packed) > 1:
+                packed = packed[1:]
+            return paint(packed[:budget] + ['Window is too small'], [], 0,
+                         HINT_DETAIL, rows, self.screen_cols)
         self._fill_history(visible)
         pairs = self._history_pairs()
         if self.history_state != 'ready':
@@ -878,7 +891,7 @@ class Board:
             items = format_history(pairs, self.row)
         return paint(header, items, self.scroll, HINT_DETAIL, rows, self.screen_cols)
 
-    def _detail_header(self):
+    def _detail_header(self, *, history=True):
         lines = [self._title(), '']
         selected = next((item for item in (self.snapshot or {}).get('checks', []) if item['check_id'] == self.selected), None)
         if not selected:
@@ -887,11 +900,19 @@ class Board:
         last = selected.get('last_result') or {}
         lines.append(self._summary_line(selected, last, content_width(self.screen_cols)))
         if last:
-            detail = human_detail(last.get('detail'))
+            raw = str(last.get('detail') or '').strip()
+            detail = human_detail(raw)
             if detail:
                 lines.append(detail)
-            lines.extend(duration_lines(last))
-        lines.extend(['', _gray('history'), ''])
+            durations = duration_lines(last)
+            # Extra raw context may not displace the last visible history row.
+            if (history and detail != raw and raw.startswith('path=')
+                    and display_width(raw) <= content_width(self.screen_cols)
+                    and visible_slots(self.screen_rows, len(lines) + 1 + len(durations) + 3)):
+                lines.append(_gray(raw))
+            lines.extend(durations)
+        if history:
+            lines.extend(['', _gray('history'), ''])
         return lines
 
     def _summary_line(self, selected, last, width):

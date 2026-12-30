@@ -284,6 +284,108 @@ class DocumentTests(unittest.TestCase):
 
 
 class InteractionTests(unittest.TestCase):
+    def test_cancel_new_id_returns_to_add_and_allows_retry(self):
+        for module, name, label in (('core', 'watch-dog.toml', 'Check ping'),
+                                    ('processes', 'watch-dog-processes.toml', 'New rule')):
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / name
+                raw = example(name)
+                path.write_bytes(raw)
+                model = EditorModel(EditSession.open(module, path))
+                model.handle('add')
+                self._select(model, label)
+                model.handle('enter')
+                model.handle(('text', 'cancelled'))
+                model.handle('back')
+                self.assertEqual(model.mode, 'add')
+                for cols in (80, 20):
+                    self.assertIn('Esc back', str(model.lines(24, cols)[-1]))
+                model.handle('enter')
+                self.assertEqual(model.mode, 'add_text')
+                self.assertEqual(model.draft, '')
+                model.handle(('text', 'retry'))
+                model.handle('enter')
+                self.assertEqual(model.mode, 'list')
+                self.assertTrue(model.session.changed)
+                model.handle('quit')
+                model.handle('quit')
+                self.assertTrue(model.done)
+                self.assertEqual(path.read_bytes(), raw)
+
+    def test_list_editor_keeps_caret_and_error_visible_across_resize(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'watch-dog.toml'
+            args = ', '.join(f'"arg{i:02d}"' for i in range(30))
+            raw = ('project_id="demo"\njournal_path="journal.db"\n[[checks]]\n'
+                   f'id="job"\nkind="command"\nargv=[{args}]\n')
+            path.write_text(raw, encoding='utf-8')
+            model = EditorModel(EditSession.open('core', path))
+            self._select(model, '[command]  job')
+            model.handle('enter')
+            self.assertIn('Esc', model.lines(10, 20)[-1])
+            self._select(model, 'argv')
+            model.handle('enter')
+            for size, index in (((24, 80), 29), ((10, 40), 28), ((6, 20), 27)):
+                lines = model.lines(*size)
+                self.assertIn(f'arg{index:02d}', lines[model.caret_at[0]])
+                model.handle('up')
+            for _ in range(26):
+                model.handle('up')
+            model.handle('home')
+            for _ in 'arg00':
+                model.handle('delete')
+            model.handle('enter')
+            self.assertTrue(model.error)
+            for _ in range(29):
+                model.handle('down')
+            lines = model.lines(10, 80)
+            self.assertIn('arg29', lines[model.caret_at[0]])
+            self.assertIn(model.error, '\n'.join(lines))
+            model.handle('back')
+            self.assertFalse(model.session.changed)
+            self.assertEqual(path.read_text(encoding='utf-8'), raw)
+
+    def test_input_window_handles_zero_width_and_combining_marks(self):
+        from watch_dog.terminal_output import input_window
+        self.assertEqual(input_window('data', 4, 0, 0), ('', 0, 0))
+        self.assertEqual(input_window('e\u0301', 2, 1, 0), ('e\u0301', 1, 0))
+
+    def test_exact_width_keeps_first_character_and_last_column_for_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'watch-dog.toml'
+            path.write_bytes(example(path.name))
+            model = EditorModel(EditSession.open('core', path))
+            model.handle('enter')
+            for text in ('ф' * 19, 'a' * 17 + '界'):
+                with self.subTest(text=text):
+                    model._start_draft(text + 'x')
+                    model.lines(8, 20)
+                    model.handle('backspace')
+                    lines = model.lines(8, 20)
+                    y, x = model.caret_at
+                    self.assertEqual(lines[y], text)
+                    self.assertEqual(x, 19)
+                    model.handle('left')
+                    self.assertEqual(model.lines(8, 20)[y], text)
+
+    def test_small_editor_can_quit_only_from_a_clean_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'watch-dog.toml'
+            raw = example(path.name)
+            path.write_bytes(raw)
+            model = EditorModel(EditSession.open('core', path))
+            self.assertIn('q', model.lines(10, 22)[-1])
+            self.assertIn('q quit', model.lines(5, 16))
+            model.handle('quit')
+            self.assertTrue(model.done)
+            model = EditorModel(EditSession.open('core', path))
+            model.session.set_value(('field', 'interval_seconds'), 60)
+            self.assertNotIn('q quit', model.lines(5, 16))
+            model.handle('quit')
+            self.assertFalse(model.done)
+            self.assertTrue(model.session.changed)
+            self.assertEqual(path.read_bytes(), raw)
+
     def test_transitions_cancel_and_narrow_window(self):
         raw = example('watch-dog.toml')
         with tempfile.TemporaryDirectory() as tmp:

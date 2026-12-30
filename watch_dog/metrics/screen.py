@@ -7,6 +7,7 @@ from .storage import MetricsStorageError
 
 
 HINT_METRICS = 'up down  left right  + - scale  Esc  q'
+MIN_CHART_ROWS = 19
 LABEL_WIDTH = 8
 NAME_WIDTH = 28
 HISTORY_PAGE = 10000
@@ -102,17 +103,22 @@ def _empty_chart(width, height, message):
     return lines
 
 
-def column_chart(windows, width, height, unit='percent', scale=None, now=None, column_seconds=None):
+def column_chart(
+        windows, width, height, unit='percent', scale=None, now=None, column_seconds=None,
+        *, zone=timezone.utc, today=None):
     """Vertical bars for the newest windows that fit.
 
-    The scale is the whole quantity, not the spread of the samples. Percent
-    is always 0–100. A byte series uses `scale` when the caller knows the
+    The scale is the whole quantity, not the spread of the samples. Host
+    percent stays 0–100. A process share of one core can pass 100, and then
+    the top is that peak. A byte series uses `scale` when the caller knows the
     total, so the empty part of the column is the remainder. Without a total,
     the top is the highest bar and the axis names that amount. A wider bucket
     is a wider bar. A hole between windows is a blank column. A real zero
     sits on the baseline. A missing window does not. When `now` is set, the
     right edge is that clock. Samples sit where they happened, and the time
     since the last one stays empty. `column_seconds` is the width of one column.
+    Axis clocks use `zone` (UTC by default, None for local time). When the
+    range is outside `today`, the labels keep the date.
     """
     width, height = int(width), int(height)
     if height < 2:
@@ -145,7 +151,7 @@ def column_chart(windows, width, height, unit='percent', scale=None, now=None, c
     lines = [
         _chart_row(index, height, placed, top, unit, plot_width, heat, gutter)
         for index in range(height)]
-    lines.append(_time_axis(placed, plot_width, edge, origin, gutter))
+    lines.append(_time_axis(placed, plot_width, edge, origin, gutter, zone, today))
     return lines, _caption(placed, hidden, unit, edge, column)
 
 
@@ -376,6 +382,8 @@ class MetricsScreen:
         summary = _colored(self._summary(row), row['value_text'], row['value_color'], '', False)
         height = _chart_height(term_rows)
         chart, caption = self._chart(row, height)
+        if not height and self.history:
+            caption = f'Chart needs {MIN_CHART_ROWS} rows'
         header = [title, '', summary, self._when(row)]
         if caption:
             header.append(caption)
@@ -404,7 +412,8 @@ class MetricsScreen:
             return _empty_chart(self.cols, height, note), 'no history'
         _start, end, column = self._viewport(row)
         chart, caption = column_chart(
-            self.history, self.cols, height, row['unit'] or '', row.get('scale'), end, column)
+            self.history, self.cols, height, row['unit'] or '', row.get('scale'), end, column,
+            today=self.now)
         if caption and not self.follow and caption != 'no history':
             caption = f'{caption}    held'
         if caption and self.clipped:
@@ -718,10 +727,9 @@ def _level_color(unit, value):
 def _chart_height(term_rows):
     # Leave the title, the value, the time, a blank on each side of the chart,
     # the caption and a few list rows. Give the rest to the bars.
-    room = int(term_rows) - 15
-    if room < 4:
+    if term_rows < MIN_CHART_ROWS:
         return 0
-    return min(12, room)
+    return min(12, 4 + int(term_rows) - MIN_CHART_ROWS)
 
 
 def _place_bars(windows, plot_width):
@@ -803,12 +811,10 @@ def _place_until(windows, plot_width, now, column_seconds=None):
 
 
 def _scale_top(placed, unit, scale):
-    if unit == 'percent':
-        return 100.0
-    if scale is not None and scale > 0:
+    if unit != 'percent' and scale is not None and scale > 0:
         return float(scale)
     top = max((bar['value'] for bar in placed if bar['kind'] == 'bar'), default=0)
-    return float(top)
+    return max(100.0, float(top)) if unit == 'percent' else float(top)
 
 
 def _accumulate(slots, windows, origin, end, column):
@@ -982,11 +988,10 @@ def _left_pad(placed, plot_width):
     return max(0, plot_width - span)
 
 
-def _time_axis(placed, plot_width, edge=None, origin=None, gutter=LABEL_WIDTH):
+def _time_axis(placed, plot_width, edge=None, origin=None, gutter=LABEL_WIDTH, zone=timezone.utc, today=None):
     bars = [bar for bar in placed if bar['kind'] == 'bar']
     if edge is not None and origin is not None:
-        left = _utc_clock(origin)
-        right = _utc_clock(edge)
+        left, right = _axis_labels(origin, edge, zone, today, plot_width)
         if plot_width >= len(left) + len(right) + 1:
             body = left + ' ' * (plot_width - len(left) - len(right)) + right
         elif plot_width >= len(right):
@@ -996,8 +1001,8 @@ def _time_axis(placed, plot_width, edge=None, origin=None, gutter=LABEL_WIDTH):
         return f'{" " * (gutter + 1)}{body}'
     if not bars:
         return ''
-    left = _utc_clock(bars[0]['bucket_start'])
-    right = _utc_clock(bars[-1]['bucket_end'])
+    start, stop = bars[0]['bucket_start'], bars[-1]['bucket_end']
+    left, right = _axis_labels(start, stop, zone, today, plot_width)
     pad = _left_pad(placed, plot_width)
     right_at = plot_width - len(right)
     if right_at < 0:
@@ -1109,5 +1114,14 @@ def _duration_text(value):
     return ' '.join(parts) or '0s'
 
 
-def _utc_clock(epoch):
-    return datetime.fromtimestamp(int(epoch), timezone.utc).strftime('%H:%M:%S')
+def _axis_labels(start, end, zone, today, width):
+    from ..visual import display_time
+    left = display_time(datetime.fromtimestamp(int(start), timezone.utc), zone)
+    right = display_time(datetime.fromtimestamp(int(end), timezone.utc), zone)
+    fmt = '%H:%M:%S'
+    if today is not None and not (left.date() == right.date() == display_time(today, zone).date()):
+        if width >= 19:
+            fmt = '%Y-%m-%d %H:%M:%S'
+        elif width >= 11:
+            fmt = '%m-%d %H:%M'
+    return left.strftime(fmt), right.strftime(fmt)

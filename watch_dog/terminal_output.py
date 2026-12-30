@@ -72,12 +72,39 @@ class WindowsOutput:
         self.stream.flush()
 
 
+def _cell_width(ch):
+    if not ch.isprintable() or unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+
+
+def input_window(text, caret, width, start):
+    """Show at most width cells. The terminal reserves one more for the end cursor."""
+    if width <= 0:
+        return '', 0, 0
+    caret = min(max(0, caret), len(text))
+    start = min(max(0, start), caret)
+    offsets = [0]
+    for ch in text:
+        offsets.append(offsets[-1] + _cell_width(ch))
+    if offsets[-1] <= width:
+        start = 0
+    # In the middle, keep the full character under the caret visible as well.
+    edge = offsets[min(caret + 1, len(text))]
+    while start < caret and edge - offsets[start] > width:
+        start += 1
+    end = start
+    while end < len(text) and offsets[end + 1] - offsets[start] <= width:
+        end += 1
+    shown = ''.join(ch for ch in text[start:end] if ch.isprintable())
+    return shown, offsets[caret] - offsets[start], start
+
+
 def _render_line(line, width, styles):
     used = 0
     end = 0
     for ch in line:
-        if ch.isprintable() and not unicodedata.combining(ch):
-            used += 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+        used += _cell_width(ch)
         if used > width:
             break
         end += 1

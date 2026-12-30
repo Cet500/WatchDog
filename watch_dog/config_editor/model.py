@@ -2,8 +2,8 @@
 
 from dataclasses import dataclass
 import re
-import unicodedata
 
+from ..terminal_output import input_window
 from .document import ConfigEditError, _plain
 from .view import (
     add_rows, choice_hint, describe_value, field_choices, field_hint, overview_rows,
@@ -57,6 +57,8 @@ class EditorModel:
         if self.done or event in (None, 'resize'):
             return
         if self.narrow:
+            if event == 'quit' and self.mode == 'list' and not self.session.changed:
+                self.done = True
             return
         if isinstance(event, tuple):
             if self.mode in ('edit', 'add_text') and event[0] == 'text':
@@ -85,18 +87,19 @@ class EditorModel:
         self._refresh()
         self.narrow = rows < 6 or cols < 20
         if self.narrow:
-            return ['Window is too small']
+            hint = 'q quit' if self.mode == 'list' and not self.session.changed else 'Resize to 20x6'
+            return ['Window is too small' if cols >= 20 else 'Too small', hint][:rows]
         header = [visible(f'{self.session.module}  {self.session.path}'), '']
         guide = paint(self._guide(), ((0, len(self._guide()), 'hint'),)) if self._guide() else ''
         status = self._status_line()
         if self.mode in ('edit', 'add_text') and self.edit_kind == 'list':
-            body, line_index, column = self._list_editor(cols)
+            body, line_index, column = self._list_editor(rows, cols)
             header = header[:max(0, rows - _chrome(rows) - len(body))]
             self.caret_at = (len(header) + 1 + line_index, column)
             hint = 'Up/Down line  Left/Right Home/End Del  Enter apply  Esc back'
             items, scroll = [], 0
         elif self.mode in ('edit', 'add_text'):
-            shown_draft, column, self.input_start = _visible_input(
+            shown_draft, column, self.input_start = input_window(
                 self.draft, self.caret, cols - 1, self.input_start,
             )
             body = self._input_lines(shown_draft)
@@ -131,10 +134,12 @@ class EditorModel:
             items, scroll = [], 0
         else:
             body = []
-            hint = self._list_hint()
+            hint = self._list_hint(cols)
             items, scroll = self._browser_items(rows, len(header))
             if self.mode == 'add' and not self.frame.rows:
                 body = ['Nothing to add. Edit an existing row, or press Esc.']
+        if len(hint) >= cols and self.mode in ('edit', 'add_text', 'choice', 'toggle'):
+            hint = 'Enter apply  Esc'
         shown = _paint(header + body, items, scroll, hint, rows, cols, guide, status)
         if shown:
             hint_text = str(shown[-1])
@@ -228,6 +233,12 @@ class EditorModel:
         elif key == 'enter':
             self._apply_draft()
         elif key == 'back':
+            if self.mode == 'add_text':
+                self.pending = None
+                self.mode = 'add'
+                self._start_draft()
+                self.error = ''
+                return
             self._close_form()
 
     def _insert(self, text):
@@ -399,6 +410,7 @@ class EditorModel:
         self.draft = text
         self.caret = len(text)
         self.input_start = 0
+        self.list_scroll = 0
 
     def _open_add(self):
         rows = add_rows(self.session)
@@ -677,16 +689,23 @@ class EditorModel:
         self.frame.scroll = max(0, scroll)
         return items, self.frame.scroll
 
-    def _list_editor(self, cols):
+    def _list_editor(self, rows, cols):
         title = str(self.edit_pointer[-1] if self.edit_pointer else 'value')
         lines = self.draft.split('\n')
         line_index, column = _caret_in_line(self.draft, self.caret)
         line_index = min(line_index, len(lines) - 1)
+        # Keep the title, error and current item even when the path no longer fits.
+        room = rows - _chrome(rows) - 1 - bool(self.error)
+        item_slots = room - 2 if room >= 3 else room
+        self.list_scroll = min(self.list_scroll, line_index, max(0, len(lines) - item_slots))
+        self.list_scroll = max(self.list_scroll, line_index - item_slots + 1)
+        visible = lines[self.list_scroll:self.list_scroll + item_slots]
         body = [paint(title, ((0, len(title), 'header'),))]
-        width = max(1, cols - 2)
-        for index, item in enumerate(lines):
+        width = max(1, cols - 3)  # two cells for the marker, one for the cursor
+        for offset, item in enumerate(visible):
+            index = self.list_scroll + offset
             if index == line_index:
-                shown, caret_column, self.input_start = _visible_input(
+                shown, caret_column, self.input_start = input_window(
                     item, column, width, self.input_start,
                 )
                 column = caret_column + 2
@@ -696,7 +715,7 @@ class EditorModel:
             body.append(paint(text, ((0, 1, 'white'), (2, len(text), 'value'))))
         if self.error:
             body.append(paint(self.error, ((0, len(self.error), 'error'),)))
-        return body, line_index, column
+        return body, line_index - self.list_scroll, column
 
     def _line_start(self):
         line, _column = _caret_in_line(self.draft, self.caret)
@@ -797,7 +816,7 @@ class EditorModel:
             lines.append(f'{mark} {value}')
         return lines
 
-    def _list_hint(self):
+    def _list_hint(self, cols):
         mark = 'L ru' if self.lang == 'ru' else 'L en'
         if self.mode == 'add':
             text = 'up down  Enter  u undo  Esc back'
@@ -805,7 +824,14 @@ class EditorModel:
             text = 'up down  Enter  a add  s save  d delete  u undo  Esc back  q quit'
         else:
             text = 'up down  Enter  a add  s save  d delete  u undo  q quit'
-        return f'{text}  {mark}'
+        full = f'{text}  {mark}'
+        if len(full) < cols:
+            return full
+        if self.mode == 'add':
+            return 'Enter  u  Esc back'
+        if len(self.frames) > 1:
+            return 'Enter a s d u Esc q'
+        return 'Enter a add s save q quit L' if cols >= 28 else 'Enter a s d u q L'
 
 
 def _caret_in_line(text, caret):
@@ -882,37 +908,6 @@ def _can_type(kind, text):
     if kind == 'number':
         return _NUMBER_PARTIAL.fullmatch(text) is not None
     return True
-
-
-def _char_width(ch):
-    if not ch.isprintable() or unicodedata.combining(ch):
-        return 0
-    return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
-
-
-def _visible_input(text, caret, width, start):
-    """Keep the viewport in place until the caret crosses one of its edges."""
-    caret = min(max(0, caret), len(text))
-    start = min(start, caret)
-    prefixes = [0]
-    for ch in text:
-        prefixes.append(prefixes[-1] + _char_width(ch))
-    caret_col = prefixes[caret]
-    if prefixes[-1] < width:
-        start = 0
-    while caret_col - prefixes[start] >= width:
-        start += 1
-    shown = [ch for ch in text[start:caret] if ch.isprintable()]
-    column = caret_col - prefixes[start]
-    used = column
-    for ch in text[caret:]:
-        cell = _char_width(ch)
-        if used + cell > width:
-            break
-        if ch.isprintable():
-            shown.append(ch)
-        used += cell
-    return ''.join(shown), column, start
 
 
 class Painted(str):

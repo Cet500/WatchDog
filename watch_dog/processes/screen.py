@@ -334,7 +334,8 @@ class ProcessesScreen:
         return HINT_PROCESSES
 
     def _find_hint(self, width):
-        from ..visual import display_width, input_window
+        from ..terminal_output import input_window
+        from ..visual import display_width
         if width <= 0:
             self.find_column = 0
             return ''
@@ -346,8 +347,6 @@ class ProcessesScreen:
             return shown
         visible, column, self.caret_view = input_window(self.draft, self.caret, room, self.caret_view)
         self.find_column = display_width(prompt) + column
-        if self.find_column >= width:
-            self.find_column = width - 1
         return prompt + visible
 
     def _detail_header(self, project_id, width):
@@ -363,7 +362,7 @@ class ProcessesScreen:
             else:
                 chosen = next((item for item in series if item['label'] == self.metric), series[0])
                 start, end, column = self._viewport(chosen)
-                chart, caption = _one_chart(chosen, width, end, column)
+                chart, caption = _one_chart(chosen, width, end, column, self.now)
                 if self.focus != 'metrics':
                     chart = _dim_chart(chart)
                 if caption and end is not None and not self.follow and caption != 'no history':
@@ -966,12 +965,13 @@ def _dim_chart(lines):
     return dimmed
 
 
-def _one_chart(series, width, end, column):
+def _one_chart(series, width, end, column, today=None):
     from ..metrics.screen import column_chart
     if end is None:
-        return column_chart(series['windows'], width, 5, series['unit'])
+        return column_chart(series['windows'], width, 5, series['unit'], zone=None, today=today)
     return column_chart(
-        series['windows'], width, 5, series['unit'], now=end, column_seconds=column)
+        series['windows'], width, 5, series['unit'], now=end, column_seconds=column,
+        zone=None, today=today)
 
 
 def _column_seconds(series, shift):

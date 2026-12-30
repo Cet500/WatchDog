@@ -623,6 +623,16 @@ class VisualBoardTests(unittest.TestCase):
         self.assertTrue(screen.closed)
         self.assertGreaterEqual(screen.timeouts[0], 1)
 
+    def test_viewer_only_shows_shortcuts_without_recommending_an_empty_core_run(self):
+        board = Board(config_for(self.root / 'absent.db', ()),
+                      metrics_path=self.root / 'metrics.db', processes_path=self.root / 'processes.db')
+        board.refresh()
+        text = '\n'.join(board.lines(16, 50))
+        self.assertIn('Press m', text)
+        self.assertIn('Press p', text)
+        self.assertNotIn('watch-dog once', text)
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_missing_stale_and_broken_are_distinct_and_drop_previous_result(self):
         path = self.root / 'journal.db'
         cfg = config_for(path, (spec(),))
@@ -630,6 +640,9 @@ class VisualBoardTests(unittest.TestCase):
         board.refresh()
         self.assertIn('missing', '\n'.join(board.lines(24, 80)))
         self.assertIn('No current observation.', '\n'.join(board.lines(24, 80)))
+        self.assertIn('watch-dog once', '\n'.join(board.lines(24, 80)))
+        self.assertIn('m  p  q', board.lines(10, 24)[-1])
+        self.assertFalse(path.exists())
         write_rows(path, [('ok', 'fresh_ok', 'good')], when=utc_now() - timedelta(hours=5))
         board.refresh()
         shown = '\n'.join(board.lines(24, 80))
@@ -639,6 +652,7 @@ class VisualBoardTests(unittest.TestCase):
         board.refresh()
         shown = '\n'.join(board.lines(24, 80))
         self.assertIn('broken', shown)
+        self.assertNotIn('watch-dog once', shown)
         self.assertNotIn('fresh_ok', shown)
         self.assertNotIn('\x1b', shown)
 
@@ -830,6 +844,27 @@ class VisualBoardTests(unittest.TestCase):
         self.assertIn('fresh', first)
         self.assertIn('stale', second)
         self.assertIn('ok', second)
+
+    def test_low_window_keeps_current_status_reason_age_and_filesystem_details(self):
+        detail = 'path=/var/data;volume=fs:demo;mode=ro;free_inodes=0;ext4_base=5|fs:demo'
+        cfg = write_rows(self.root / 'journal.db', [('fail', 'read_only', detail)])
+        board = Board(cfg)
+        board.refresh()
+        board.handle('enter')
+        for height, width in ((24, 120), (9, 60), (7, 45), (24, 80)):
+            with self.subTest(height=height, width=width):
+                lines = board.lines(height, width)
+                text = '\n'.join(lines)
+                self.assertIn('fail', text)
+                self.assertIn('read_only', text)
+                self.assertIn('ago', text)
+                self.assertIn('ro  0 free inodes', text)
+                self.assertTrue(all(display_width(line) < width for line in lines))
+        self.assertIn('read_only', '\n'.join(board.lines(3, 80)))
+        self.assertIn('ext4 baseline 5', human_detail(detail))
+        for unknown in (detail + ';new_field=5', 'path=/a;volume=fs:b;free_inodes=-1',
+                        'path=/a;volume=fs:b;ext4_base=7|fs:c'):
+            self.assertEqual(human_detail(unknown), unknown)
 
     def test_small_window_explains_itself_and_keeps_the_place(self):
         path = self.root / 'journal.db'

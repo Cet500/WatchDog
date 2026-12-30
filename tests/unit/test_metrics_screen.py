@@ -35,6 +35,29 @@ def sample(metric, target, path, unit, value, reason=None):
 
 
 class PlotTests(unittest.TestCase):
+    def test_process_cpu_can_exceed_one_core_and_normal_scale_is_preserved(self):
+        for value, top in ((50, '100%'), (100, '100%'), (250, '250%')):
+            with self.subTest(value=value):
+                plot, caption = column_chart([window(BASE, 5, value)], 60, 6, 'percent')
+                self.assertIn(top, plot[0])
+                self.assertIn(f'max {value}%', caption)
+
+    def test_axis_dates_follow_visible_range_and_time_zone(self):
+        from datetime import timedelta
+        zone = timezone(timedelta(hours=10))
+        end = datetime(2026, 12, 27, 0, 1, tzinfo=zone)
+        rows = [window(int(end.timestamp()) - 10, 5, 25)]
+        chart, _ = column_chart(rows, 80, 5, now=end.timestamp(), zone=zone, today=end)
+        self.assertIn('2026-12-26 23:', chart[-1])
+        self.assertIn('2026-12-27 00:01:00', chart[-1])
+        narrow, _ = column_chart(rows, 24, 5, now=end.timestamp(), zone=zone, today=end)
+        self.assertTrue(narrow[-1].endswith('12-27 00:01'))
+        utc, _ = column_chart(rows, 80, 5, now=end.timestamp(), today=end)
+        self.assertTrue(utc[-1].endswith('14:01:00'))
+        self.assertNotIn('2026-', utc[-1])
+        held, _ = column_chart(rows, 80, 5, now=end.timestamp(), today=end + timedelta(days=1))
+        self.assertIn('2026-12-26 14:01:00', held[-1])
+
     def test_bars_keep_height_width_and_a_visible_gap(self):
         rows = [window(0, 5, 10), window(5, 5, 100), window(20, 60, 20)]
         self.assertEqual(history_gaps(rows), [(10, 20)])
@@ -403,6 +426,12 @@ class ScreenTests(unittest.TestCase):
     def test_narrow_terminal_and_resize_redraw_the_same_series(self):
         path = self.database()
         journal = write_rows(self.root / 'journal.sqlite3', [('ok', 'ready', 'up')], (spec(),))
+        screen = MetricsScreen(path)
+        screen.refresh(NOW)
+        short = '\n'.join(screen.view(16, 56, 'demo')[0])
+        self.assertIn('Chart needs 19 rows', short)
+        self.assertIn('12.5%', short)
+        self.assertIn('█', '\n'.join(screen.view(19, 56, 'demo')[0]))
         sizes = [(24, 80), (24, 30)]
 
         def apply(screen):

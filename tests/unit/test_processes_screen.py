@@ -94,6 +94,16 @@ class ProcessesScreenTests(unittest.TestCase):
             store.close()
         return self.root / 'processes.sqlite3'
 
+    def test_chart_uses_the_same_local_clock_as_the_process_table(self):
+        from watch_dog.processes.screen import _clock, _one_chart
+        now = datetime.fromisoformat('2026-12-27T09:10:00+00:00')
+        edge = int(now.timestamp())
+        series = {'unit': 'percent', 'windows': [
+            {'bucket_start': edge - 60, 'bucket_end': edge, 'bucket_seconds': 60, 'max': 250}]}
+        lines, _ = _one_chart(series, 96, edge, 60, now)
+        self.assertIn('250%', lines[0])
+        self.assertTrue(lines[-1].endswith(_clock(edge, now)))
+
     def test_model_shows_two_workers_a_group_a_container_and_a_closed_docker(self):
         path = self.fill()
         screen = ProcessesScreen(path)
@@ -644,6 +654,16 @@ class ProcessesScreenTests(unittest.TestCase):
         self.assertLess(board.caret[1], 12)
         self.assertLessEqual(display_width(squeezed[-1]), 11)
         self.assertIn(board.processes.draft[-1], squeezed[-1])
+
+    def test_find_allows_exact_fill_with_cursor_in_reserved_column(self):
+        screen = ProcessesScreen(None)
+        screen.draft = 'f' + 'x' * 72
+        screen.caret = len(screen.draft)
+        self.assertEqual(screen._find_hint(79), 'Find: ' + screen.draft)
+        self.assertEqual(screen.find_column, 79)
+        screen.caret -= 1
+        self.assertEqual(screen._find_hint(79), 'Find: ' + screen.draft)
+        self.assertEqual(screen.find_column, 78)
 
     def test_find_keys_reach_the_query_through_visual(self):
         path = self._search_db()
