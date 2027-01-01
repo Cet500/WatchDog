@@ -1,0 +1,15 @@
+# Local Core profile for one Windows user. Paths are relative to this file.
+# Free space on C: only: no hosts, URLs or ports.
+project_id = "workstation"
+journal_path = "core.sqlite3"
+interval_seconds = 60
+gap_seconds = 120
+timeout_seconds = 5
+
+[[checks]]
+id = "disk"
+kind = "disk"
+path = "C:\\"
+min_free_pct = 10
+min_free_bytes = 1073741824
+interval_seconds = 300
