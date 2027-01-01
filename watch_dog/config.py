@@ -20,7 +20,7 @@ class ConfigError(ValueError):
 CONFIG_FILENAME = 'watch-dog.toml'
 CONFIG_FIELDS = {
     'project_id', 'journal_path', 'interval_seconds', 'gap_seconds',
-    'timeout_seconds', 'checks', 'log_path', 'export',
+    'timeout_seconds', 'checks', 'log_path', 'export', 'split_utc_hour',
 }
 CHECK_FIELDS = {'id', 'kind', 'enabled', 'interval_seconds', 'timeout_seconds', 'warn_after_ms'}
 EXPORT_FIELDS = {'instance_id', 'root', 'period_seconds'}
@@ -42,7 +42,7 @@ KINDS = {
     'filesystem': {'path', 'min_free_inodes', 'volume', 'require_rw', 'ext4_errors'},
     'file': {'path'},
     'heartbeat': {'path', 'max_age_seconds'},
-    'command': {'argv', 'env', 'cwd'},
+    'command': {'argv', 'env', 'cwd', 'max_age_seconds'},
     'datasaver': {
         'path', 'project_id', 'instance_id', 'clock_skew_seconds',
         'stale_export_seconds', 'stale_backup_seconds', 'destinations',
@@ -81,6 +81,7 @@ class Config:
     log_path: Path | None = None
     export: ExportSpec | None = None
     aligned_schedule: bool = False
+    split_utc_hour: bool = False
 
 
 def check_period(config, spec):
@@ -259,6 +260,9 @@ def config_from_mapping(data, path, *, require_runtime=True):
     gap = number(data.get('gap_seconds', interval * 2), 'gap_seconds')
     if gap < interval:
         raise ConfigError('gap_seconds must be >= interval_seconds')
+    split_utc_hour = data.get('split_utc_hour', False)
+    if not isinstance(split_utc_hour, bool):
+        raise ConfigError('split_utc_hour must be boolean')
     timeout = timer(data.get('timeout_seconds', 5), 'timeout_seconds')
     journal = path.parent / text(data.get('journal_path', 'data/watch-dog.sqlite3'), 'journal_path')
     log_path = (path.parent / text(data['log_path'], 'log_path')).resolve() if 'log_path' in data else None
@@ -421,7 +425,7 @@ def config_from_mapping(data, path, *, require_runtime=True):
             _require_aligned(check_interval, f'checks.{cid}.interval_seconds', cid)
     config = Config(
         project, journal.resolve(), interval, gap, tuple(checks), log_path,
-        _export_spec(data.get('export'), path), bool(explicit),
+        _export_spec(data.get('export'), path), bool(explicit), split_utc_hour,
     )
     if config.log_path is not None and any(same_path(config.log_path, item) for item in reserved_log_paths(path, config.journal_path)):
         raise ConfigError('log_path: overlaps the journal, its sidecars, lock, or configuration')

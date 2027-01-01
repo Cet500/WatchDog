@@ -1,4 +1,6 @@
 # Independent core; a project owns its actual connections and thresholds.
+# Pass --config examples/watch-dog.toml: the clone has no watch-dog.toml in the root.
+# Paths below are relative to this file, so the journal is data/watch-dog.sqlite3.
 project_id = "example"
 journal_path = "../data/watch-dog.sqlite3"
 interval_seconds = 60

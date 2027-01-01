@@ -25,6 +25,7 @@ class ProbeResult:
     status: str
     reason_code: str
     detail: str = ''
+    observed_at: str | None = None
 
     def __post_init__(self):
         if self.status not in ('ok', 'warn', 'fail', 'disabled', 'unknown'):
@@ -34,3 +35,7 @@ class ProbeResult:
         if not isinstance(self.detail, str) or len(self.detail) > 2000:
             raise ValueError('invalid probe detail')
         self.detail.encode('utf-8')  # Reject isolated surrogates before the SQLite boundary.
+        if self.observed_at is not None:
+            if not isinstance(self.observed_at, str) or not self.observed_at:
+                raise ValueError('invalid observed_at')
+            parse_stamp(self.observed_at)

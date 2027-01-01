@@ -34,7 +34,7 @@ def import_legacy(source,target,*,project_id,source_id,interval_seconds=300,gap_
         fields=['id','service_id','ok','detail','checked_at']+(['status','latency_ms'] if extended else [])
         if not dry_run:
             lock=WriterLock(target); lock.__enter__()
-            journal=Journal(Config(project_id,target,interval_seconds,gap_seconds,()))
+            journal=Journal(Config(project_id,target,interval_seconds,gap_seconds,()), publish_active=False)
         for row in conn.execute('SELECT '+','.join(fields)+' FROM service_checks ORDER BY id'):
             report['read']+=1
             raw=dict(row); rid=raw['id']

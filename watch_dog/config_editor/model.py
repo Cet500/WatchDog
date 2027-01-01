@@ -112,7 +112,7 @@ class EditorModel:
             hint = 'left right choose  Enter apply  Esc back'
             items, scroll = [], 0
         elif self.mode == 'choice':
-            body = self._choice_lines()
+            body = self._choice_lines(rows - _chrome(rows))
             hint = 'up down choose  Enter apply  Esc back'
             items, scroll = [], 0
         elif self.mode == 'preview':
@@ -123,6 +123,8 @@ class EditorModel:
         elif self.mode == 'discard':
             body = ['Unsaved changes.']
             hint = 'Esc return  q quit and discard'
+            if len(hint) >= cols:
+                hint = 'Esc back  q discard'
             items, scroll = [], 0
         elif self.mode == 'delete':
             body = ['Delete this?', '', visible(self.delete_text)]
@@ -138,7 +140,13 @@ class EditorModel:
             items, scroll = self._browser_items(rows, len(header))
             if self.mode == 'add' and not self.frame.rows:
                 body = ['Nothing to add. Edit an existing row, or press Esc.']
-        if len(hint) >= cols and self.mode in ('edit', 'add_text', 'choice', 'toggle'):
+        # A short terminal still needs the target, active choice or a scrollable diff.
+        if self.mode in ('toggle', 'choice', 'delete', 'preview'):
+            room = rows - _chrome(rows) - len(body) - min(2, len(items))
+            header = header[:max(0, room)]
+        if len(hint) >= cols and self.mode in ('choice', 'toggle'):
+            hint = '←→ Enter apply Esc'
+        if len(hint) >= cols and self.mode in ('edit', 'add_text'):
             hint = 'Enter apply  Esc'
         shown = _paint(header + body, items, scroll, hint, rows, cols, guide, status)
         if shown:
@@ -526,6 +534,12 @@ class EditorModel:
         self._start_draft()
         self.error = ''
         self.notice = ''
+        if self.pending and self.pending[0] == 'check' and self.pending[1] == 'command':
+            pair = (
+                'The command stub reports unknown until you replace it.',
+                'Заготовка команды даёт unknown, пока вы её не замените.',
+            )
+            self.notice = pair[1] if self.lang == 'ru' else pair[0]
 
     def _open_preview(self):
         if not self.session.changed:
@@ -711,6 +725,10 @@ class EditorModel:
         anchor = anchors[cursor]
         next_anchor = anchors[cursor + 1] if cursor + 1 < len(anchors) else len(items)
         end = max(anchor, next_anchor - 1)
+        # Headers after the last selectable row cannot take the cursor, so keep
+        # that tail on screen when the selected row still fits.
+        if not any(_can_select(row, self.session) for row in self.frame.rows[cursor + 1:]):
+            end = max(end, len(items) - 1)
         scroll = self.frame.scroll
         if end >= scroll + window:
             scroll = end - window + 1
@@ -807,6 +825,8 @@ class EditorModel:
         if current is None and len(self.edit_pointer) == 3:
             _, section, field = self.edit_pointer
             return source_defaults(self.session.module, section).get(field)
+        if current is None and self.edit_pointer == ('field', 'split_utc_hour'):
+            return False
         return current
 
     def _toggle_lines(self):
@@ -832,7 +852,7 @@ class EditorModel:
             )),
         ]
 
-    def _choice_lines(self):
+    def _choice_lines(self, room):
         name = str(self.edit_pointer[-1] if self.edit_pointer else 'value')
         current = _lookup(self.session.doc, self.edit_pointer)
         if current is None and name == 'interval_seconds':
@@ -851,6 +871,11 @@ class EditorModel:
         for index, value in enumerate(self._choices()):
             mark = '>' if index == self.choice_index else ' '
             lines.append(f'{mark} {value}')
+        if len(lines) > room:
+            # Keep the field and its current value, then show a page of choices.
+            count = room - 2
+            start = 3 + max(0, self.choice_index - count + 1)
+            return lines[:2] + lines[start:start + count]
         return lines
 
     def _list_hint(self, cols):

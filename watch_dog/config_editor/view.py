@@ -14,7 +14,7 @@ from .document import _plain, source_defaults
 
 _BOOLEANS = {
     'enabled', 'tls', 'roundtrip', 'require_usable', 'require_complete', 'strict_body_limit',
-    'require_rw', 'ext4_errors',
+    'require_rw', 'ext4_errors', 'split_utc_hour',
 }
 _SEQUENCES = {
     'argv', 'env', 'destinations', 'integrity_methods', 'restore_methods',
@@ -23,6 +23,7 @@ _SEQUENCES = {
 _CORE_INTS = {'port', 'db', 'allowed_redirects', 'min_free_inodes'}
 _ROOT_ORDER = (
     'project_id', 'journal_path', 'interval_seconds', 'gap_seconds', 'timeout_seconds', 'log_path',
+    'split_utc_hour',
 )
 _PROCESS_ROOT = ('project_id', 'host_id')
 _LOCKED = {'id', 'kind', 'project_id'}
@@ -134,6 +135,10 @@ _HINTS = {
     'gap_seconds': ('After this long a result is stale.', 'Через сколько секунд результат считается устаревшим.'),
     'timeout_seconds': ('Maximum time for one check.', 'Максимальное время одной проверки.'),
     'log_path': ('Optional text log.', 'Необязательный текстовый журнал.'),
+    'split_utc_hour': (
+        'Split intervals at each UTC hour. Off by default.',
+        'Делить интервалы в начале часа UTC. По умолчанию выкл.',
+    ),
     'id': ('Unique name of this block.', 'Уникальное имя этого блока.'),
     'kind': ('Chosen when the check is added and cannot be changed.', 'Выбирается при добавлении проверки и больше не меняется.'),
     'enabled': ('Turn this block on or off.', 'Включить или выключить этот блок.'),
@@ -155,8 +160,8 @@ _HINTS = {
     'min_free_bytes': ('Warn when fewer bytes are free.', 'Предупреждать, когда свободно меньше байтов.'),
     'min_free_pct': ('Warn when the free share falls below this percent.', 'Предупреждать, когда свободная доля ниже этого процента.'),
     'min_free_inodes': (
-        'Warn when fewer inodes are free. No tree walk and no write probe.',
-        'Предупреждать, когда свободно меньше inode. Без обхода дерева и пробной записи.',
+        'Warn when fewer inodes are free. No tree walk and no write probe. Windows has no inode count, so the result is unknown.',
+        'Предупреждать, когда свободно меньше inode. Без обхода дерева и пробной записи. На Windows счётчика нет, результат unknown.',
     ),
     'volume': (
         'Expected volume id at path, such as fs:<uuid>. The parent after unmount does not match.',
@@ -170,8 +175,14 @@ _HINTS = {
         'Report growth of the ext4 error counter. A stable count is not a new event.',
         'Сообщать о росте счётчика ошибок ext4. Стабильное значение не новое событие.',
     ),
-    'max_age_seconds': ('Warn when the heartbeat file is older than this.', 'Предупреждать, когда файл heartbeat старше этого.'),
-    'argv': ('Program and arguments, one on each line.', 'Программа и аргументы, по одному на строку.'),
+    'max_age_seconds': (
+        'Reject a heartbeat or command result older than this. Command checks need observed_at.',
+        'Отклонять heartbeat или ответ команды старше этого возраста. Команде нужен observed_at.',
+    ),
+    'argv': (
+        'Program and arguments, one on each line. A new command stub reports unknown until you replace it.',
+        'Программа и аргументы, по одному на строку. Новая заготовка команды даёт unknown, пока вы её не замените.',
+    ),
     'env': ('Names of environment variables to pass through.', 'Имена переменных окружения, которые нужно передать.'),
     'cwd': ('Working directory for the command.', 'Рабочий каталог команды.'),
     'instance_id': ('Export identity.', 'Идентификатор экспорта.'),
@@ -233,7 +244,10 @@ _CHOICE_HINTS = {
 
 
 def field_hint(name, lang='en', module='core'):
-    if name == 'interval_seconds' and module == 'metrics':
+    if name == 'id' and module == 'processes':
+        pair = ('a-z, 0-9, hyphen except first. Up to 63 characters. docker-engine is reserved.',
+                'a-z, 0-9, дефис после первого знака. До 63 знаков. docker-engine зарезервирован.')
+    elif name == 'interval_seconds' and module == 'metrics':
         pair = ('Seconds between polls (1+). Changing a stored period needs a new database.',
                 'Интервал опроса от 1 с. Для смены шага у ряда с данными нужна новая база.')
     elif name == 'interval_seconds' and module == 'processes':
@@ -435,7 +449,10 @@ def _root_fields(session, names):
     for name in names:
         present = name in session.doc
         value = session.doc.get(name) if present else None
-        rows.append(_field_row(session.module, (name,), name, value, present, locked=name in _LOCKED))
+        blank = 'no (default)' if name == 'split_utc_hour' and not present else None
+        rows.append(_field_row(
+            session.module, (name,), name, value, present, locked=name in _LOCKED, blank=blank,
+        ))
     return rows
 
 

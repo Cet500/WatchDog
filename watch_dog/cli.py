@@ -8,7 +8,7 @@ import threading
 from .config import CONFIG_FILENAME, load_config, ConfigError
 from .journal import JournalError
 from .log import ObserverLog
-from .reader import read_snapshot, read_history
+from .reader import compact_snapshot, read_snapshot, read_history
 from .model import parse_stamp
 
 
@@ -105,6 +105,12 @@ def main(argv=None):
         p=subs.add_parser(name, help=description)
         p.add_argument('--config', type=Path, help='TOML path (default: .watch-dog-config or watch-dog.toml in the current directory)')
         p.add_argument('--json',action='store_true')
+        if name=='once':
+            p.add_argument('--timing', action='store_true',
+                           help='split internal worker probe time from launch and IPC overhead')
+        if name=='status':
+            p.add_argument('--compact', action='store_true',
+                           help='current checks as watch_dog.compact JSON without detail')
         if name=='history':
             p.add_argument('--check'); p.add_argument('--since'); p.add_argument('--until')
             p.add_argument('--limit',type=int,default=1000); p.add_argument('--before-id',type=int)
@@ -159,7 +165,7 @@ def main(argv=None):
         if args.command=='config-check':
             out={'valid':True,'project_id':config.project_id,'checks':len(config.checks)}
         elif args.command=='status':
-            out=read_snapshot(config)
+            out=compact_snapshot(config) if args.compact else read_snapshot(config)
             if out['journal_state']!='ready': exitcode=3
         elif args.command=='history':
             out=read_history(config.journal_path,args.check,parse_stamp(args.since) if args.since else None,parse_stamp(args.until) if args.until else None,args.limit,args.before_id)
@@ -171,7 +177,7 @@ def main(argv=None):
             return run_visual(config, metrics_path=args.metrics, processes_path=args.processes)
         elif args.command=='once':
             from .runner import run_once
-            out={'kind':'watch_dog.run','version':1,'results':run_once(config)}
+            out={'kind':'watch_dog.run','version':1,'results':run_once(config, timing=args.timing)}
         elif args.command=='export':
             from .export import perform
             spec=config.export
@@ -189,7 +195,7 @@ def main(argv=None):
                 signal.signal(sig,lambda *_:stop.set())
             run_daemon(config,stop)
             return 0
-        if args.json:
+        if args.json or (args.command=='status' and args.compact):
             print(json.dumps(out,ensure_ascii=False,allow_nan=False))
         elif args.command=='status':
             print(f"{out['project_id']}: journal={out['journal_state']}")

@@ -1,0 +1,14 @@
+# Trusted local status file from another writer. Core checks observed_at age.
+project_id = "age-example"
+journal_path = "../data/watch-dog-age/journal.sqlite3"
+interval_seconds = 60
+# Let the source expire before the collector in the 121 second exercise.
+gap_seconds = 300
+timeout_seconds = 5
+
+[[checks]]
+id = "external-status"
+kind = "command"
+argv = ["python", "age_status.py", "../data/watch-dog-age/status.json"]
+cwd = "."
+max_age_seconds = 120

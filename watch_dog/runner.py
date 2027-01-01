@@ -1,7 +1,10 @@
 from dataclasses import asdict, replace
+from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -10,7 +13,7 @@ from .checks import safe_probe
 from .journal import Journal
 from .lock import WriterLock
 from .log import ObserverLog
-from .model import ProbeResult, utc_now
+from .model import ProbeResult, stamp, utc_now
 
 
 def _summary(results):
@@ -29,9 +32,73 @@ def child_env(spec):
     return env
 
 
-def run_check(spec,stop=None):
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+# Aware RFC 3339: date, T, HH<=23, MM/SS<=59, optional fraction, Z or ±HH:MM.
+_OBSERVED_RFC3339 = re.compile(
+    r'\A\d{4}-\d{2}-\d{2}[Tt](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?'
+    r'(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)\Z'
+)
+
+
+def _observed_moment(value):
+    """Parse adapter observed_at. Unix seconds or an aware RFC 3339 stamp."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError('observed_at is not a time')
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            raise ValueError('observed_at is not a finite number')
+        try:
+            # timedelta keeps pre-epoch seconds portable; fromtimestamp is not.
+            return _UNIX_EPOCH + timedelta(seconds=value)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise ValueError('observed_at is out of range') from exc
+    if not isinstance(value, str) or _OBSERVED_RFC3339.fullmatch(value) is None:
+        raise ValueError('observed_at is not an aware RFC 3339 stamp')
+    text = value[:-1] + '+00:00' if value[-1] in 'Zz' else value
+    if text[10] == 't':
+        text = text[:10] + 'T' + text[11:]
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError('observed_at is not a usable time') from exc
+    if parsed.tzinfo is None:
+        raise ValueError('observed_at must be timezone-aware')
+    return parsed.astimezone(timezone.utc)
+
+
+def apply_command_freshness(result, data, max_age_seconds, now=None):
+    """Keep a command result only when observed_at is present, parsable, and fresh.
+
+    observed_at is the external observation time. It is not the probe start, the
+    journal last_checked_at, or duration_ms.
+    """
+    if 'observed_at' not in data:
+        # A missing or unreadable source has no observation to date. Keep
+        # that failure instead of overwriting its cause or inventing a time.
+        if result.status in ('fail', 'unknown'):
+            return result
+        return ProbeResult('unknown', 'observed_at_missing', 'Adapter omitted observed_at')
+    try:
+        observed = _observed_moment(data['observed_at'])
+        observed_at = stamp(observed)
+        # Age is judged at check exit, after the adapter returned.
+        age = ((now or utc_now()) - observed).total_seconds()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ProbeResult('unknown', 'observed_at_invalid', 'Adapter observed_at is not a usable time')
+    if age < 0:
+        return ProbeResult(
+            'unknown', 'observed_at_future', 'Adapter observed_at is in the future',
+            observed_at=observed_at,
+        )
+    if age > max_age_seconds:
+        return ProbeResult('fail', 'result_stale', f'age_seconds={int(age)}', observed_at=observed_at)
+    return replace(result, observed_at=observed_at)
+
+
+def run_check(spec,stop=None,timing=None):
     start=time.monotonic()
     ping_duration=None
+    internal=None
     if spec.kind in ('disk','file','heartbeat','ping','filesystem'):
         # Ping stays in-process: one ICMP gate serializes echoes across threads,
         # and a worker process would only add startup noise around the RTT.
@@ -47,7 +114,10 @@ def run_check(spec,stop=None):
             else:
                 argv=[sys.executable,'-m','watch_dog.worker']
                 cwd=str(Path(__file__).resolve().parent.parent)
-                stdin=json.dumps({'kind':spec.kind,'options':spec.options,'timeout_seconds':spec.timeout_seconds},allow_nan=False).encode()
+                payload={'kind':spec.kind,'options':spec.options,'timeout_seconds':spec.timeout_seconds}
+                if timing is not None:
+                    payload['timing']=True
+                stdin=json.dumps(payload,allow_nan=False).encode()
                 if len(stdin)>65536: raise ValueError('oversize configuration')
             # A built-in worker uses timeout_seconds for the service call. The process
             # may take a moment to report that completed timeout; a command adapter's
@@ -69,6 +139,10 @@ def run_check(spec,stop=None):
                 if data.get('status') not in ('ok','warn','fail','unknown'):
                     raise ValueError('unsupported probe status')
                 result=ProbeResult(data['status'],data['reason_code'],data.get('detail',''))
+                if timing is not None and spec.kind!='command':
+                    internal=data
+                if spec.kind=='command' and 'max_age_seconds' in spec.options:
+                    result=apply_command_freshness(result, data, spec.options['max_age_seconds'])
         except (ValueError,KeyError,TypeError,UnicodeError):
             result=ProbeResult('unknown','invalid_result','Invalid or unsupported probe result')
         except OSError:
@@ -81,36 +155,54 @@ def run_check(spec,stop=None):
         if secret:
             detail=detail.replace(secret,'[REDACTED]')
             if secret in reason: reason='redacted_reason'
-    result=ProbeResult(result.status,reason,detail[:2000])
+    result=ProbeResult(result.status,reason,detail[:2000],observed_at=result.observed_at)
     duration=int((time.monotonic()-start)*1000)
     if spec.kind=='ping':
         # Queue wait and resolve are not the echo RTT. None means no echo measured.
         duration=ping_duration
     if result.status=='ok' and spec.warn_after_ms is not None and duration is not None and duration>=spec.warn_after_ms:
-        result=ProbeResult('warn','slow_response',result.detail)
+        result=replace(result, status='warn', reason_code='slow_response')
+    if timing is not None:
+        raw=None if internal is None else internal.get('probe_ms')
+        probe=raw if type(raw) is int and duration is not None and 0<=raw<=duration else None
+        timing['probe_ms']=probe
+        timing['overhead_ms']=None if probe is None else duration-probe
     return result,duration
 
 
-def _pass(config,journal,stop):
+def _pass(config,journal,stop,timing=False):
     results=[]
     for spec in config.checks:
         if stop.is_set(): break
+        clock={} if timing and spec.enabled else None
         if spec.enabled:
-            result,duration=run_check(_with_baseline(journal, spec),stop)
+            active = _with_baseline(journal, spec)
+            if timing:
+                result,duration=run_check(active,stop,timing=clock)
+            else:
+                result,duration=run_check(active,stop)
         else:
             result,duration=ProbeResult('disabled','config_disabled',''),None
         if stop.is_set(): break  # Planned shutdown is not a service failure.
         at=utc_now()
         journal.record(spec,result,at,duration)
-        results.append({'check_id':spec.id,**asdict(result),'duration_ms':duration})
+        item={'check_id':spec.id,**asdict(result),'duration_ms':duration}
+        if result.observed_at is None:
+            item.pop('observed_at', None)
+        else:
+            item['collected_at'] = stamp(at)
+        if timing:
+            item['probe_ms']=None if clock is None else clock.get('probe_ms')
+            item['overhead_ms']=None if clock is None else clock.get('overhead_ms')
+        results.append(item)
     return results
 
 
-def run_once(config):
+def run_once(config, timing=False):
     log=ObserverLog(config.log_path)
     log.line(f'watch-dog: start project={config.project_id} command=once checks={len(config.checks)}')
     with WriterLock(config.journal_path), Journal(config) as journal:
-        results=_pass(config,journal,threading.Event())
+        results=_pass(config,journal,threading.Event(),timing)
     log.line('watch-dog: pass '+_summary(results))
     return results
 
@@ -370,10 +462,12 @@ def _run_legacy(config, journal, stop, log):
         stop.wait(wait)
 
 
-def run_daemon(config, stop, *, clock=None, execute=None, on_start=None, inline=False):
+def run_daemon(config, stop, *, clock=None, execute=None, on_start=None, inline=False, on_ready=None):
     log=ObserverLog(config.log_path)
     log.line(f'watch-dog: start project={config.project_id} command=run checks={len(config.checks)}')
     with WriterLock(config.journal_path), Journal(config) as journal:
+        if on_ready is not None:
+            on_ready()
         if getattr(config, 'aligned_schedule', False):
             _run_slots(config, journal, stop, log, clock or SystemClock(), execute or run_check, on_start, inline)
         else:

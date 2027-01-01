@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import time
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timezone
 from .model import parse_stamp, utc_now
 from .reader import read_history, read_snapshot
 from .terminal_output import open_windows_output
@@ -18,7 +18,7 @@ HINT_DETAIL = 'up down history  Esc  q'
 # check fits the longer installed ids. duration/min/max fit "999.99 ms".
 # A narrow window scrolls this row; it does not drop columns.
 COLUMNS = (
-    ('check', 24), ('state', 12), ('status', 8), ('reason', 16),
+    ('check', 24), ('state', 13), ('status', 8), ('reason', 16),
     ('min', 10), ('duration', 10), ('max', 10), ('age', 6),
 )
 ANSI = re.compile(r'\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
@@ -92,23 +92,25 @@ def clip(value, width):
 class Painted(str):
     """Visible text plus color spans. It still behaves as that text."""
 
-    def __new__(cls, text, spans=(), marked=False):
+    def __new__(cls, text, spans=(), marked=False, *, past_ok=False):
         line = str.__new__(cls, text)
         line.spans = tuple(spans)
         line.marked = bool(marked)
+        line.past_ok = past_ok
         return line
 
 
 def _with_spans(source, text, keep=None):
     spans = getattr(source, 'spans', ())
     marked = bool(getattr(source, 'marked', False))
-    if not spans and not marked:
+    past_ok = getattr(source, 'past_ok', False)
+    if not spans and not marked and not past_ok:
         return text
     limit = len(text) if keep is None else keep
     kept = tuple((start, min(end, limit), token) for start, end, token in spans if start < limit)
     if keep is None and text == source and kept == spans:
         return source
-    return Painted(text, kept, marked)
+    return Painted(text, kept, marked, past_ok=past_ok)
 
 
 def cell(value, width):
@@ -245,7 +247,8 @@ def table_line(values, width, selected, pan=0, *, header=False):
         # The column names are a header, the same gray line as the other tables.
         return Painted(text, ((0, len(text), 'gray'),), False)
     # The selected list row keeps a dark gray bar. The marker stays.
-    return Painted(text, quiet_spans(body, pan, room, marker), selected)
+    return Painted(text, quiet_spans(body, pan, room, marker), selected,
+                   past_ok=values.get('state') in ('stale', 'clock_invalid'))
 
 
 def translate_key(curses, key, mode=None):
@@ -309,18 +312,50 @@ def display_time(moment, zone):
         return moment.astimezone(datetime.now().astimezone().tzinfo)
 
 
+def utc_text(value):
+    """UTC clock for a stored stamp. Unreadable text stays sanitized, never local."""
+    if not isinstance(value, str) or not value.strip():
+        return ''
+    try:
+        moment = parse_stamp(value).astimezone(timezone.utc)
+        return moment.strftime('%Y-%m-%dT%H:%M:%SZ')
+    except (TypeError, ValueError, OverflowError, OSError, AttributeError):
+        return sanitize(value)
+
+
+def source_clock_lines(last, width):
+    """Source time and Core read time. One line when it fits; two on a narrow window."""
+    observed = utc_text((last or {}).get('observed_at'))
+    if not observed:
+        return []
+    collected = (last or {}).get('collected_at')
+    read_label = 'collected_at' if collected else 'last_checked_at'
+    read = utc_text(collected or (last or {}).get('last_checked_at'))
+    one = f'  observed_at {observed}'
+    if read:
+        one += f'  {read_label} {read}'
+    if display_width(one) <= width:
+        return [_gray(one)]
+    lines = [_gray(f'  observed_at {observed}')]
+    if read:
+        lines.append(_gray(f'  {read_label} {read}'))
+    return lines
+
+
 def clock_text(value, now=None, zone=None):
+    if not isinstance(value, str):
+        return ''
     try:
         moment = parse_stamp(value)
-    except (TypeError, ValueError):
+        local = display_time(moment, zone)
+        current = display_time(now or moment, zone)
+        if local.date() == current.date():
+            return local.strftime('%H:%M:%S')
+        if local.year == current.year:
+            return local.strftime('%d.%m %H:%M')
+        return local.strftime('%d.%m.%Y %H:%M')
+    except (TypeError, ValueError, OverflowError):
         return ''
-    local = display_time(moment, zone)
-    current = display_time(now or moment, zone)
-    if local.date() == current.date():
-        return local.strftime('%H:%M:%S')
-    if local.year == current.year:
-        return local.strftime('%d.%m %H:%M')
-    return local.strftime('%d.%m.%Y %H:%M')
 
 
 def pad_width(text, width):
@@ -350,6 +385,37 @@ def history_header(rows):
     time_w, status_w, reason_w = _history_widths(rows)
     head = ' ' * time_w + '  ' + f'{"status":>{status_w}}  {"reason":>{reason_w}}'
     return _gray('  ' + head)
+
+
+def _fit_history(rows, selected, width):
+    """Reserve status and reason. Move a long selected range above the table."""
+    time_w, status_w, reason_w = _history_widths(rows)
+    room = width - status_w - reason_w - 6  # marker and two column gaps
+    if time_w <= room:
+        return rows, ''
+    fitted, focus = [], ''
+    for index, (moment, status, reason) in enumerate(rows):
+        first, _, last = moment.partition('-')
+        # A repeated calendar date can be omitted, but never hide a day change.
+        if last and first.rpartition(' ')[0] == last.rpartition(' ')[0]:
+            moment = first + '-' + last.rpartition(' ')[2]
+        if len(moment) > room:
+            if index == selected:
+                focus = moment
+            end = last or first
+            if last and ' ' in first and ' ' not in last:
+                # The interval began on a different day and ends today. Keep
+                # a range marker without taking space from status or reason.
+                day = first.partition(' ')[0]
+                choices = (f'{day}→{last}', f'{day[:5]}→{last}', f'{day[:5]}→{last[:5]}',
+                           f'→{last}', f'→{last[:5]}')
+                end = next((stamp for stamp in choices if len(stamp) <= room), '')
+            moment = end if len(end) <= room else ''
+        if room < 0:
+            # One long reason must not push shorter ones beyond the right edge.
+            reason = clip(reason, width - status_w - 6)
+        fitted.append((moment, status, reason))
+    return fitted, focus
 
 
 def format_history(rows, selected):
@@ -497,7 +563,11 @@ def fit_tail(left, tail, width):
 
 
 def line_colors(line):
-    return [(match.start(), match.end(), match.group(1)) for match in COLOR_WORD.finditer(line)]
+    # Keep the observation state even when panning hides its column. A check
+    # name or detail containing the word "stale" is not a freshness indicator.
+    historical = getattr(line, 'past_ok', False)
+    return [(m.start(), m.end(), 'gray' if historical and m.group(1) == 'ok' else m.group(1))
+            for m in COLOR_WORD.finditer(line)]
 
 
 def load_colors(curses):
@@ -887,6 +957,14 @@ class Board:
             header[-1] = '  no history'
             items = []
         else:
+            width = content_width(self.screen_cols)
+            pairs, focus = _fit_history(pairs, self.row, width)
+            if focus and len(focus) <= width:
+                title = 'history  ' + focus
+                if len(title) <= width:
+                    header[-2] = _gray(title)
+                else:
+                    header[-3:-1] = [_gray('history'), _gray(focus)]
             header[-1] = history_header(pairs)
             items = format_history(pairs, self.row)
         return paint(header, items, self.scroll, HINT_DETAIL, rows, self.screen_cols)
@@ -898,7 +976,8 @@ class Board:
             lines.append('no history')
             return lines
         last = selected.get('last_result') or {}
-        lines.append(self._summary_line(selected, last, content_width(self.screen_cols)))
+        summary = self._summary_line(selected, last, content_width(self.screen_cols))
+        lines.append(Painted(summary, past_ok=selected.get('observation_state') in ('stale', 'clock_invalid')))
         if last:
             raw = str(last.get('detail') or '').strip()
             detail = human_detail(raw)
@@ -911,8 +990,13 @@ class Board:
                     and visible_slots(self.screen_rows, len(lines) + 1 + len(durations) + 3)):
                 lines.append(_gray(raw))
             lines.extend(durations)
+        clock = source_clock_lines(last, content_width(self.screen_cols))
+        # Reuse the blank above history for the two clocks on a normal terminal.
+        lines.extend(clock)
         if history:
-            lines.extend(['', _gray('history'), ''])
+            if not clock:
+                lines.append('')
+            lines.extend([_gray('history'), ''])
         return lines
 
     def _summary_line(self, selected, last, width):
@@ -942,10 +1026,14 @@ class Board:
 
     def _history_pairs(self):
         when = self._now()
-        return [
-            (clock_text(interval.get('last_checked_at'), when), interval.get('status') or '', interval.get('reason_code') or '')
-            for interval in self.intervals
-        ]
+        pairs = []
+        for interval in self.intervals:
+            last = clock_text(interval.get('last_checked_at'), when)
+            first = clock_text(interval.get('first_checked_at'), when)
+            # A merged hourly interval keeps one row; the first stamp is the start of the event.
+            moment = f'{first}-{last}' if first and last and first != last else (last or first)
+            pairs.append((moment, interval.get('status') or '', interval.get('reason_code') or ''))
+        return pairs
 
     def _fill_history(self, visible):
         self._restore()
@@ -1113,9 +1201,11 @@ class Board:
 
     def _now(self):
         generated = (self.snapshot or {}).get('generated_at')
+        if not isinstance(generated, str):
+            return utc_now()
         try:
             return parse_stamp(generated)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return utc_now()
 
     def _age(self, item):
@@ -1126,7 +1216,7 @@ class Board:
             return '-'
         try:
             return age_text((parse_stamp(generated) - parse_stamp(stamp)).total_seconds())
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return '-'
 
     def _closed(self, state, moment=None):
@@ -1250,7 +1340,8 @@ class CursesScreen:
             if getattr(shown, 'marked', False) and self.bar:
                 gap = width - display_width(shown)
                 if gap > 0:
-                    shown = Painted(shown + ' ' * gap, getattr(shown, 'spans', ()), True)
+                    shown = Painted(shown + ' ' * gap, getattr(shown, 'spans', ()), True,
+                                    past_ok=getattr(shown, 'past_ok', False))
             self._draw_line(index, shown)
         try:
             self._place_cursor(caret, rows, cols)
