@@ -17,7 +17,7 @@ from ..processes.config import (
     DEFAULT_SAMPLE_RETENTION, DEFAULT_SNAPSHOT_RETENTION, DEFAULT_TRACKED_SECONDS,
     DEFAULT_TRACKED_TIMEOUT, ProcessesConfigError, processes_from_mapping,
 )
-from .io import ReplaceError, replace_bytes
+from .io import ReplaceError, SavedCleanupError, replace_bytes
 
 
 class ConfigEditError(ValueError):
@@ -35,10 +35,8 @@ _CHECK_TEMPLATES = {
     'clickhouse': {'url': 'http://127.0.0.1:8123'},
     'elasticsearch': {'url': 'http://127.0.0.1:9200', 'index': 'site'},
     'disk': {'path': '.', 'min_free_pct': 10},
-    'filesystem': {'path': '/', 'min_free_inodes': 1000, 'require_rw': True, 'ext4_errors': False},
     'file': {'path': '.'},
     'heartbeat': {'path': 'heartbeat.json', 'max_age_seconds': 300},
-    'command': {'argv': ['python', '-c', 'import sys; sys.exit(0)']},
     'datasaver': {
         'path': 'datasaver-health.json', 'project_id': 'project', 'instance_id': 'backup',
     },
@@ -60,6 +58,44 @@ _PROCESS_SECTIONS = {
     },
     'cgroup_io': {'enabled': False},
 }
+
+
+def _command_template():
+    """A local adapter stub that prints Adapter v1 JSON. The editor does not run it.
+
+    The stub reports unknown until the owner replaces argv. A placeholder ok
+    would look like a successful empty check.
+    """
+    payload = (
+        'import json,sys;json.dump({'
+        '"kind":"watch_dog.probe","version":1,"status":"unknown",'
+        '"reason_code":"editor_template","detail":"replace this command"'
+        '},sys.stdout)'
+    )
+    executable = sys.executable
+    template = {'argv': [executable or 'python', '-c', payload]}
+    if not executable:
+        # Without the current interpreter the stub stays off until the owner sets argv.
+        template['enabled'] = False
+    return template
+
+
+def _filesystem_template():
+    """Mount path and conditions that this OS can actually observe."""
+    if sys.platform == 'win32':
+        return {'path': 'C:\\', 'require_rw': True}
+    return {'path': '/', 'min_free_inodes': 1000, 'require_rw': True}
+
+
+def _check_template(kind):
+    if kind == 'command':
+        return _command_template()
+    if kind == 'filesystem':
+        return _filesystem_template()
+    template = _CHECK_TEMPLATES.get(kind)
+    if template is None:
+        return None
+    return {key: _clone(value) for key, value in template.items()}
 
 
 def source_defaults(module, name):
@@ -220,7 +256,7 @@ class EditSession:
         raise ConfigEditError('nothing to delete')
 
     def add_check(self, kind, check_id):
-        template = _CHECK_TEMPLATES.get(kind)
+        template = _check_template(kind)
         if template is None:
             raise ConfigEditError('unknown check kind')
         item = _new_entry(self.doc, 'checks')
@@ -459,7 +495,12 @@ class EditSession:
             return SaveResult('conflict')
         payload = self.rendered_bytes()
         try:
-            replace_bytes(self.path, payload)
+            replace_bytes(self.path, payload, self.original_bytes)
+        except SavedCleanupError as exc:
+            self.original_bytes = payload
+            self.baseline = tomllib.loads(self._original_text())
+            self.changed = False
+            raise ConfigEditError(_brief(exc)) from None
         except ReplaceError as exc:
             raise ConfigEditError(_brief(exc)) from None
         self.original_bytes = payload

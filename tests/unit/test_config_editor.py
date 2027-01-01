@@ -917,6 +917,76 @@ class InteractionTests(unittest.TestCase):
                 with self.subTest(keys=keys), patch.object(screen, '_soon', side_effect=list(keys)):
                     self.assertEqual(screen._event('\x1b', model.mode), expected)
 
+    def test_rule_id_hint_explains_why_processes_rejects_cyrillic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'processes.toml'
+            path.write_text('project_id = "demo"\n', encoding='utf-8')
+            model = EditorModel(EditSession.open('processes', path))
+            for language in ('en', 'ru'):
+                if language == 'ru':
+                    model.handle('lang')
+                model.handle('add')
+                model.handle('enter')
+                model.handle(('text', 'проверка'))
+                model.handle('enter')
+                self.assertEqual(model.mode, 'add_text')
+                hint = model.lines(20, 80)[-3]
+                for part in ('a-z', '0-9', '63', 'docker-engine'):
+                    self.assertIn(part, hint)
+                model.handle('back')
+                model.handle('back')
+
+    def test_short_editor_keeps_selection_visible_when_switching_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'watch-dog.toml'
+            path.write_bytes(example('watch-dog.toml'))
+            model = EditorModel(EditSession.open('core', path))
+            self._select(model, '[disk]  disk')
+            model.handle('enter')
+            self._select(model, 'enabled')
+            model.handle('enter')
+            for key in ('left', 'right'):
+                model.handle(key)
+                lines = model.lines(6, 20)
+                self.assertIn('> yes' if model.toggle_value else '> no', '\n'.join(lines))
+                self.assertIn('now ', '\n'.join(lines))
+            model.handle('back')
+            self._select(model, 'interval_seconds')
+            model.handle('enter')
+            self.assertEqual(model.mode, 'choice')
+            for key in ['down'] * 8 + ['up'] * 8:
+                model.handle(key)
+                selected = f'> {model._choices()[model.choice_index]}'
+                for rows in (6, 7, 9, 12, 14, 24):
+                    with self.subTest(key=key, selected=selected, rows=rows):
+                        lines = model.lines(rows, 20)
+                        self.assertIn(selected, lines)
+                        self.assertIn('Esc', lines[-1])
+
+    def test_short_editor_shows_delete_target_and_scrollable_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'watch-dog.toml'
+            path.write_bytes(example('watch-dog.toml'))
+            model = EditorModel(EditSession.open('core', path))
+            self._select(model, '[disk]  disk')
+            model.handle('delete')
+            self.assertIn('disk', '\n'.join(model.lines(6, 20)))
+            model.handle('no')
+            model.session.set_value(('field', 'project_id'), 'edited')
+            model.handle('save')
+            shown = []
+            for _ in model.session.diff_lines():
+                lines = model.lines(6, 20)
+                self.assertIn('y write', lines[-1])
+                shown.extend(lines)
+                model.handle('down')
+            self.assertTrue(any(line.startswith('+project_id') for line in shown))
+            model.handle('no')
+            model.handle('quit')
+            self.assertIn('discard', model.lines(6, 20)[-1])
+            self.assertIn('q quit and discard', model.lines(24, 80)[-1])
+            self.assertEqual(path.read_bytes(), example('watch-dog.toml'))
+
     def test_short_terminal_keeps_the_input_and_caret_visible(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'watch-dog.toml'
