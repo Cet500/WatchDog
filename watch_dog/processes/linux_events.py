@@ -4,7 +4,8 @@ Reconciliation never imports this module. The collector probes the sched
 tracepoints, then listens on the kernel process connector. A denied socket
 stays unavailable: nothing here starts a periodic scanner. Threads are marked
 and ignored by the reconciler. The userspace queue is bounded; when it fills,
-the next read is a loss, not a silent drop.
+the next read is a loss, not a silent drop. A datagram whose last netlink
+fragment is cut short is the same loss: a parsed prefix is not a complete read.
 """
 from dataclasses import replace
 import os
@@ -72,6 +73,8 @@ class LinuxEventSource:
                 self.close()
                 return [KernelEvent('lost', at=_now())]
             reads += 1
+            if not _netlink_datagram_complete(blob):
+                return [KernelEvent('lost', at=_now())]
             events.extend(parse_connector_datagram(blob, self._identify, self._boot))
         if reads >= _QUEUE_LIMIT or len(events) >= _QUEUE_LIMIT:
             return [KernelEvent('lost', at=_now())]
@@ -133,40 +136,58 @@ def bind_process_runs(events, runs):
     `runs` remembers a pid until its exit, including across reads. An exit that
     still has no start time is left unidentified; reconciliation must not guess.
     An event older than the remembered start belongs to the previous instance.
-    It stays unidentified, and the remembered run stays in the map. A start time
-    taken from a reused PID is the same contradiction when the event itself is
-    older than that start: the live run and its completion history stay.
+    It stays unidentified, and the remembered run stays in the map. That holds
+    for a late start or exec even when `/proc` already filled a start time.
+    A start time taken from a reused PID is the same contradiction when the
+    event itself is older than that start: the live run and its completion
+    history stay.
+    `event_us` is a kernel mark only as a positive `int`. `None`, `0`, `bool`
+    and other types are missing marks: they neither fill a start nor attach a
+    remembered run.
     """
     bound = []
     for event in events:
-        if event.thread or event.kind == 'lost' or not isinstance(event.pid, int):
+        if event.thread or event.kind == 'lost' or not isinstance(event.pid, int) or isinstance(event.pid, bool):
             bound.append(event)
             continue
         if event.started_us is not None:
-            if _older_than_its_start(event):
+            if type(event.started_us) is not int or _older_than_its_start(event) or (
+                event.kind in ('start', 'exec') and _previous_remembered_run(event, runs)
+            ):
                 bound.append(replace(event, started_us=None, name=None, executable=None))
                 continue
-            if event.kind == 'exit' and runs.get(event.pid) == event.started_us:
+            if event.kind == 'exit' and same_start(runs.get(event.pid), event.started_us):
                 runs.pop(event.pid, None)
             elif event.kind in ('start', 'exec'):
                 runs[event.pid] = event.started_us
             bound.append(event)
             continue
         remembered = runs.get(event.pid)
-        if isinstance(event.event_us, int) and isinstance(remembered, int) and event.event_us < remembered:
+        if _previous_remembered_run(event, runs):
             bound.append(event)
             continue
-        if event.kind == 'start' and isinstance(event.event_us, int):
+        if event.kind == 'start' and _usable_event_us(event.event_us):
             runs[event.pid] = event.event_us
             bound.append(replace(event, started_us=event.event_us))
             continue
         if remembered is None or event.kind not in ('exec', 'exit'):
             bound.append(event)
             continue
+        # A zero, boolean, missing or non-integer mark cannot prove this exit
+        # belongs to the remembered run. After reuse that guess would close
+        # the new PID.
+        if not _usable_event_us(event.event_us):
+            bound.append(event)
+            continue
         if event.kind == 'exit':
             runs.pop(event.pid, None)
         bound.append(replace(event, started_us=remembered))
     return bound
+
+
+def _usable_event_us(value):
+    """True only for a positive kernel microsecond mark."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _older_than_its_start(event):
@@ -176,8 +197,51 @@ def _older_than_its_start(event):
     whose `/proc` start is later than the kernel event is not.
     """
     return (
-        isinstance(event.event_us, int) and isinstance(event.started_us, int)
+        _usable_event_us(event.event_us) and isinstance(event.started_us, int)
+        and not isinstance(event.started_us, bool)
         and event.event_us < event.started_us and not same_start(event.event_us, event.started_us))
+
+
+def _previous_remembered_run(event, runs):
+    """True when this event is older than the live run remembered for the PID.
+
+    A usable kernel mark is compared first: `/proc` start ticks can sit a few
+    milliseconds away from that mark and still be the same instance. Clock
+    rounding of a few microseconds is also the same instance. Without a kernel
+    mark, an attached start time older than the remembered run is the previous
+    instance.
+    """
+    remembered = runs.get(event.pid)
+    if not isinstance(remembered, int) or isinstance(remembered, bool):
+        return False
+    if _usable_event_us(event.event_us):
+        return event.event_us < remembered and not same_start(event.event_us, remembered)
+    started = event.started_us
+    return (
+        isinstance(started, int) and not isinstance(started, bool)
+        and started < remembered and not same_start(started, remembered)
+    )
+
+
+def _netlink_datagram_complete(blob):
+    """True when the datagram is empty or every netlink fragment is whole.
+
+    Alignment padding after a finished fragment is normal. A missing header,
+    a length below the header, or a claimed length past the datagram means the
+    tail was cut: earlier events from that read cannot stand as a full batch.
+    """
+    if not blob:
+        return True
+    offset = 0
+    size = len(blob)
+    while offset < size:
+        if size - offset < 16:
+            return False
+        length = struct.unpack_from('=I', blob, offset)[0]
+        if length < 16 or offset + length > size:
+            return False
+        offset += (length + 3) & ~3
+    return True
 
 
 def parse_connector_datagram(blob, identity, boot=None):

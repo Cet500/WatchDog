@@ -57,6 +57,8 @@ class ProcessesScreen:
         self.tracked_from = None
         self.detail_error = ''
         self.clipped = False
+        self.cgroup_overflow = False
+        self._devices = []
         self._single_section = False
         self.query = ''
         self.draft = ''
@@ -356,18 +358,22 @@ class ProcessesScreen:
         return prompt + visible
 
     def _detail_header(self, project_id, width, rows):
+        from ..visual import content_room
+        # A pinned section needs its title, column labels and the focused row.
+        budget = max(0, content_room(rows) - (3 if self.focus != 'metrics' else 0))
         row = self.rows[self.selected] if 0 <= self.selected < len(self.rows) else {}
         lines = [f'WatchDog  {project_id}    processes (local)', '']
         if row.get('kind') not in _CHARTED:
             lines.append(_paint(row.get('line', '')))
         else:
-            lines.append(_paint(_identity_line(row, _tracked_label(self.tracked_from, self.now))))
+            identity = _paint(_identity_line(row, _tracked_label(self.tracked_from, self.now)))
+            lines.append(identity)
             series = self._charts
             if not series:
                 lines.append('no history')
             else:
                 chosen = next((item for item in series if item['label'] == self.metric), series[0])
-                if chosen['label'].startswith('cgroup '):
+                if chosen.get('device'):
                     lines[1] = f"{chosen['label']}    bytes per interval"
                 start, end, column = self._viewport(chosen)
                 chart, caption = _one_chart(chosen, width, end, column, self.now)
@@ -379,7 +385,7 @@ class ProcessesScreen:
                 if caption:
                     lines.append(_gray(caption))
                 lines.append('')
-                has_devices = series[-1]['label'].startswith('cgroup ')
+                has_devices = any(item.get('device') for item in series)
                 if has_devices:
                     # Keep the selected device visible without pushing history off screen.
                     pos = series.index(chosen)
@@ -388,13 +394,25 @@ class ProcessesScreen:
                     if room < len(series):
                         lines[0] += f"  {pos + 1}/{len(series)}"
                         series = series[first:first + room]
-                lines.extend(_metric_table(
+                latest = self.samples[0] if self.follow and self.samples else None
+                table = _metric_table(
                     series, chosen['label'], start, end, mark=self.focus == 'metrics',
-                    current_label='last' if has_devices else 'now'))
+                    current_label='last' if has_devices else 'now',
+                    latest=latest, devices=self._devices if self.follow else ())
+                if len(lines) + 2 > budget:
+                    lines = [lines[0], identity]
+                    if budget >= 5:
+                        lines.append(_gray('Resize for chart'))
+                if len(lines) + len(table) > budget:
+                    chosen_at = series.index(chosen) if chosen in series else 0
+                    table = [table[0], table[1 + chosen_at]] if len(table) > 1 + chosen_at else table[:1]
+                lines.extend(table)
         if self.clipped:
             lines.append('older history clipped')
+        if self.cgroup_overflow:
+            lines.append('cgroup slot wider than history limit')
         lines.append('')
-        return lines
+        return lines[:budget]
 
     def _viewport(self, series):
         from ..metrics.screen import LABEL_WIDTH, SPAN_LIMIT
@@ -459,16 +477,23 @@ class ProcessesScreen:
             samples = _bounded(
                 self.path, 'processes_samples_v1', 'slot_start DESC',
                 row['kind'], row['subject_id'], limit)
-            devices = _cgroup_history(self.path, row['kind'], row['subject_id'], limit)
+            raw_devices = _cgroup_history(self.path, row['kind'], row['subject_id'], limit)
+            devices, cgroup_clipped, cgroup_overflow = _aligned_cgroup_rows(raw_devices, limit)
             # Build once per refresh. Arrow keys and redraws reuse the same snapshot.
-            self._charts = _measured(samples[:limit]) + _device_charts(devices[:limit])
+            charts = _measured(samples[:limit])
+            if not cgroup_overflow:
+                charts.extend(_device_charts(devices))
+            self._charts = charts
+            self._devices = devices
         except (ProcessesStorageError, OSError, sqlite3.Error, ValueError) as exc:
             self.events = []
             self.samples = []
             self._charts = []
+            self._devices = []
             self.tracked_from = None
             self.detail_error = str(exc)
             self.clipped = False
+            self.cgroup_overflow = False
             return
         self.events = events
         self.samples = samples
@@ -476,7 +501,8 @@ class ProcessesScreen:
         if self.metric not in labels:
             self.metric = labels[0] if labels else None
         self.tracked_from = _tracked_origin(self.path, row['kind'], row['subject_id'], row)
-        self.clipped = max(len(events), len(samples), len(devices)) > limit
+        self.clipped = max(len(events), len(samples), len(raw_devices)) > limit or cgroup_clipped
+        self.cgroup_overflow = cgroup_overflow
         self.detail_error = ''
 
     def _detail_items(self):
@@ -955,7 +981,7 @@ def _cgroup_history(path, kind, subject_id, limit):
         if not found:
             return []
         return [dict(row) for row in conn.execute(
-            '''SELECT device, rbytes, rbytes_state, rbytes_from, rbytes_to,
+            '''SELECT slot_start, device, rbytes, rbytes_state, rbytes_from, rbytes_to,
                       wbytes, wbytes_state, wbytes_from, wbytes_to
                FROM processes_cgroup_io_v1
                WHERE subject_kind=? AND subject_id=?
@@ -974,16 +1000,44 @@ def _query(path, sql, args=()):
         conn.close()
 
 
+def _aligned_cgroup_rows(rows, limit):
+    """Drop a split oldest slot. One slot wider than the row cap cannot be drawn."""
+    clipped = len(rows) > limit
+    kept = rows[:limit]
+    overflow = False
+    if clipped and kept:
+        oldest = kept[-1]['slot_start']
+        if rows[limit]['slot_start'] == oldest:
+            kept = [row for row in kept if row['slot_start'] != oldest]
+            overflow = not kept
+    return kept, clipped, overflow
+
+
+def _device_id(value):
+    """Canonical major:minor. Display labels stay separate from this key."""
+    text = '' if value is None else str(value)
+    major, sep, minor = text.partition(':')
+    if sep and major.isdecimal() and minor.isdecimal():
+        return f'{int(major)}:{int(minor)}'
+    return None
+
+
 def _device_charts(rows):
     by_device = {}
     for row in rows:
-        major, sep, minor = row['device'].partition(':')
-        if sep and major.isdecimal() and minor.isdecimal():
-            by_device.setdefault((int(major), int(minor)), []).append(row)
+        device = _device_id(row.get('device'))
+        if device is None:
+            continue
+        major, minor = device.split(':')
+        by_device.setdefault((int(major), int(minor)), []).append(row)
     charts = []
     for (major, minor), samples in sorted(by_device.items()):
+        device = f'{major}:{minor}'
         for chart in _measured(samples, _CGROUP_SERIES, ('ok',)):
-            chart['label'] = f"cgroup {major}:{minor} {chart['label']}"
+            direction = chart['label']
+            chart['label'] = f'cgroup {device} {direction}'
+            chart['device'] = device
+            chart['direction'] = direction
             charts.append(chart)
     return charts
 
@@ -1009,7 +1063,10 @@ def _measured(samples, fields=_SERIES, states=('ok', 'partial')):
                 'max': float(value), 'min': float(value),
             })
         if windows:
-            found.append({'label': label, 'unit': unit, 'windows': windows})
+            found.append({
+                'label': label, 'unit': unit, 'windows': windows,
+                'value_key': value_key, 'state_key': state_key,
+            })
     return found
 
 
@@ -1054,17 +1111,54 @@ def _period_stats(windows, start, end):
     return latest['max'], min(values), max(values)
 
 
-def _metric_table(series, chosen, start, end, *, mark=True, current_label='now'):
+def _live_current(item, current, latest, devices):
+    """Live 'now' follows the newest sample. A gap is not the previous number."""
+    from ..metrics.screen import value_text
+    device = item.get('device')
+    if device:
+        direction = item.get('direction')
+        rows = [
+            row for row in devices
+            if _device_id(row.get('device')) == device and row.get('slot_start') is not None
+        ]
+        if not rows:
+            return value_text(current, item['unit'])
+        newest = max(rows, key=lambda row: int(row['slot_start']))
+        state_key = item.get('state_key')
+        if not state_key:
+            state_key = 'rbytes_state' if direction == 'read' else 'wbytes_state'
+        state = newest.get(state_key)
+        if state in {'gap', 'unavailable'}:
+            return state
+        return value_text(current, item['unit'])
+    if latest is None:
+        return value_text(current, item['unit'])
+    value_key = item.get('value_key')
+    state_key = item.get('state_key')
+    if not value_key or not state_key:
+        return value_text(current, item['unit'])
+    state = latest.get(state_key)
+    if state in {'gap', 'unavailable'}:
+        return state
+    if state == 'partial' and latest.get(value_key) is None:
+        return 'partial'
+    return value_text(current, item['unit'])
+
+
+def _metric_table(series, chosen, start, end, *, mark=True, current_label='now',
+                  latest=None, devices=()):
     from ..metrics.screen import value_text
     body = []
     for item in series:
         current, low, high = _period_stats(item['windows'], start, end)
         body.append((
             item['label'],
-            value_text(current, item['unit']),
+            _live_current(item, current, latest, devices),
             value_text(low, item['unit']),
             value_text(high, item['unit']),
         ))
+    if not body:
+        return [_gray(f"{'':3}{current_label:>{len(current_label)}}  {'min':>3}  {'max':>3}")]
     name_w = max(len(label) for label, _current, _low, _high in body)
     now_w = max(len(current_label), *(len(row[1]) for row in body))
     min_w = max(len('min'), *(len(row[2]) for row in body))

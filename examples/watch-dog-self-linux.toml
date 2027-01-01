@@ -1,0 +1,43 @@
+# Portable Linux example: three WatchDog services in Processes.
+# Copy this file yourself. Nothing here starts collection.
+# Paths are relative to this file. The shipped watch-dog-processes.toml
+# does not track these units and does not enable cgroup io.
+
+project_id = "example"
+host_id = "localhost"
+
+[storage]
+path = "../data/watch-dog-self-linux.sqlite3"
+snapshot_retention_seconds = 2592000
+event_retention_seconds = 7776000
+sample_retention_seconds = 7776000
+
+[tracked]
+enabled = true
+interval_seconds = 60
+timeout_seconds = 20
+
+[census]
+enabled = true
+mode = "scanner"
+interval_seconds = 600
+timeout_seconds = 30
+
+[docker]
+enabled = false
+
+# Explicit. Off unless this section is present and enabled is true.
+[cgroup_io]
+enabled = true
+
+[[rules]]
+id = "watch-dog"
+systemd_unit = "watch-dog.service"
+
+[[rules]]
+id = "watch-dog-metrics"
+systemd_unit = "watch-dog-metrics.service"
+
+[[rules]]
+id = "watch-dog-processes"
+systemd_unit = "watch-dog-processes.service"

@@ -338,6 +338,33 @@ class ProcessesScreenTests(unittest.TestCase):
         self.assertIn('> mem', switched)
         self.assertNotIn('> cpu', switched)
 
+    def test_short_terminal_does_not_hide_the_active_metric_or_history_row(self):
+        from watch_dog.visual import paint
+        screen = ProcessesScreen(self.fill())
+        screen.refresh(datetime.fromtimestamp(180, timezone.utc))
+        for _ in screen.rows:
+            if screen.rows[screen.selected]['kind'] == 'group':
+                break
+            screen.handle('down')
+        screen.handle('enter')
+        screen.handle('down')
+        chosen = screen.metric
+        self.assertTrue(screen.events and screen.samples)
+        for focus in ('metrics', 'events', 'samples'):
+            self.assertEqual(screen.focus, focus)
+            for rows in (6, 10, 12, 16, 18, 19, 24, 40):
+                with self.subTest(focus=focus, rows=rows):
+                    view = screen.view(rows, 40, 'demo')
+                    frame = paint(*view, rows, 40)
+                    selected = [str(line) for line in frame if str(line).startswith('> ')]
+                    self.assertEqual(len(selected), 1, '\n'.join(frame))
+                    if focus == 'metrics':
+                        self.assertTrue(selected[0].startswith(f'> {chosen}'))
+                    else:
+                        self.assertIn(focus, '\n'.join(frame))
+                    self.assertEqual(screen.metric, chosen)
+            screen.handle('tab')
+
     def test_scale_pan_tab_and_the_period_table(self):
         path = self.fill()
         store = ProcessesStore(_config(self.root))

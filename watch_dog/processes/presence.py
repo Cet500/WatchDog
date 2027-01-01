@@ -137,7 +137,7 @@ def _start(current, previous, event, changes, observed_at):
     fact = ProcessFact(
         event.pid, key[1], event.name or (parent.name if parent else ''),
         event.executable or (parent.executable if parent else None),
-        event.ppid if event.ppid is not None else (parent.pid if parent else None),
+        event.ppid if _clock_int(event.ppid) else None,
         cgroup=membership[0], unit=membership[1],
     )
     current[key] = fact
@@ -163,14 +163,14 @@ def _exit(current, previous, event, changes, observed_at):
     """Close one confirmed instance. An exit without a start time never picks a PID."""
     key = _known_key(event, current, previous)
     if key is None:
-        if isinstance(event.pid, int) and any(pid == event.pid for pid, _started in current):
+        if _clock_int(event.pid) and any(pid == event.pid for pid, _started in current):
             return True
         return False
     if _has(changes, 'absent', key):
         return False
     fact = current.get(key) or previous.get(key)
     if fact is None:
-        if isinstance(event.pid, int) and any(pid == event.pid for pid, _started in current):
+        if _clock_int(event.pid) and any(pid == event.pid for pid, _started in current):
             return True
         return False
     if key not in previous and not _has(changes, 'discovered', key):
@@ -242,7 +242,7 @@ def _resolve_key(key, current, previous):
 
 
 def _event_key(event):
-    if not isinstance(event.pid, int) or not isinstance(event.started_us, int):
+    if not _clock_int(event.pid) or not _clock_int(event.started_us):
         return None
     return (event.pid, event.started_us)
 
@@ -255,23 +255,30 @@ def _has(changes, action, key):
     return any(item.action == action and _key(item.fact) == key for item in changes)
 
 
+def _clock_int(value):
+    """True only for a real integer clock or identity field. `bool` is not a time."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _when(event, observed_at):
     """Kernel time stays distinct from the moment the collector received the event."""
-    if isinstance(event.event_us, int):
+    if _clock_int(event.event_us) and event.event_us > 0:
         return event.event_us // 1_000_000
-    return event.at if isinstance(event.at, int) else observed_at
+    if _clock_int(event.at):
+        return event.at
+    return observed_at
 
 
 def _is_thread(event):
     if event.thread:
         return True
     return (
-        isinstance(event.pid, int) and isinstance(event.tgid, int)
+        _clock_int(event.pid) and _clock_int(event.tgid)
         and event.pid != event.tgid and event.kind in ('start', 'exit', 'exec'))
 
 
 def _parent(current, ppid, child_started):
-    if not isinstance(ppid, int) or not isinstance(child_started, int):
+    if not _clock_int(ppid) or not _clock_int(child_started):
         return None
     matches = [
         fact for (pid, started), fact in current.items()
