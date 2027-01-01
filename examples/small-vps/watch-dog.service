@@ -1,0 +1,24 @@
+# User unit example for Core on a small VPS. Not installed by this repository.
+# Copy to ~/.config/systemd/user/ after editing paths. No root is required
+# for a user unit. Do not copy this file to /etc/systemd/system.
+# Do not add User=, CPUQuota or CPULimit. Do not point this unit at Metrics.
+# TimeoutStopSec is the stop deadline. Check timeout stays in the TOML.
+
+[Unit]
+Description=WatchDog Core observer for a small VPS
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/WatchDog
+EnvironmentFile=-%h/.config/watch-dog/secrets.env
+ExecStart=%h/WatchDog/.venv/bin/python -m watch_dog run --config %h/WatchDog/examples/small-vps/core.toml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+KillMode=control-group
+Nice=0
+CPUWeight=100
+
+[Install]
+WantedBy=default.target

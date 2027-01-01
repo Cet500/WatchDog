@@ -22,31 +22,32 @@ DataSaver нужно передать полный путь этого ката�
 
 ## Как опубликовать основную историю
 
-Из каталога с конфигурацией, где заполнены `[export].instance_id` и `[export].root`:
+В чистом клоне нет корневого `watch-dog.toml` и нет журнала. Пример [watch-dog.toml](../../examples/watch-dog.toml) уже содержит `[export].instance_id` и `[export].root`. Относительные пути считаются от файла конфигурации: журнал будет `data/watch-dog.sqlite3`, поколение появится в `examples/exports/`. Сначала запишите журнал, затем опубликуйте поколение. Команды выполняйте из корня клона.
 
-```powershell
-python -m watch_dog export --config PATH --generation 20261126T031500Z
+```bash
+uv run --locked --no-dev -m watch_dog once --config examples/watch-dog.toml
+uv run --locked --no-dev -m watch_dog export --config examples/watch-dog.toml --generation 20261126T031500Z
 ```
 
-`--output` и `--instance` перекрывают конфигурацию на один запуск. Успех печатает JSON попытки с `outcome=complete` и путём каталога. `freshness` в этом ответе всегда `unchecked`: команда не оценивает свежесть наблюдений и не считает копию резервной. `period_seconds` только повторяет ритм, который владелец выполняет сам; демон экспорта не запускается.
+Без журнала `export` завершается ошибкой чтения исходной базы. `--output` и `--instance` перекрывают конфигурацию на один запуск. Успех печатает JSON попытки с `outcome=complete` и путём каталога. `freshness` в этом ответе всегда `unchecked`: команда не оценивает свежесть наблюдений и не считает копию резервной. `period_seconds` только повторяет ритм, который владелец выполняет сам; демон экспорта не запускается.
 
 Повтор того же имени не перезаписывает готовый каталог. Ошибка до переименования не удаляет и не изменяет уже готовое поколение. Неопубликованный строительный каталог `.building-<имя>` к чтению DataSaver не предназначен.
 
-Отдельные базы:
+Отдельные базы экспортируются только после того, как сборщик уже записал свой SQLite. В чистом клоне этих файлов нет. Пути ниже соответствуют примерам в `examples/`: `[storage].path` считается от каталога TOML.
 
-```powershell
-python -m watch_dog.metrics export --database METRICS.sqlite3 --output EXPORT_ROOT --generation 20261126T031500Z --project PROJECT --instance metrics
-python -m watch_dog.processes export --database PROCESSES.sqlite3 --output EXPORT_ROOT --generation 20261126T031500Z --project PROJECT --instance processes
+```bash
+uv run --locked --no-dev -m watch_dog.metrics export --database examples/data/watch-dog-metrics.sqlite3 --output exports/metrics --generation 20261126T031500Z --project example --instance metrics
+uv run --locked --no-dev -m watch_dog.processes export --database examples/data/watch-dog-processes.sqlite3 --output exports/processes --generation 20261126T031500Z --project example --instance processes
 ```
 
 Их каталоги должны быть разными. Общий `latest` не создаётся.
 
 ## Как убрать одно поколение
 
-Перед удалением убедитесь, что DataSaver завершил чтение поколения.
+Перед удалением убедитесь, что DataSaver завершил чтение поколения. После публикации примера выше каталог поколения лежит в `examples/exports`.
 
-```powershell
-python -m watch_dog export-remove --output EXPORT_ROOT --generation 20261126T031500Z
+```bash
+uv run --locked --no-dev -m watch_dog export-remove --output examples/exports --generation 20261126T031500Z
 ```
 
 Команда удаляет один каталог, чьё имя совпадает с `export_id` и в котором нет посторонних файлов и ссылок. Срок хранения ничего не удаляет сам.

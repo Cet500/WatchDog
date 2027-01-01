@@ -1,0 +1,68 @@
+# Small Ubuntu VPS profile: Metrics every 60 seconds.
+# Paths are relative to this file. One collector writes this database.
+# CPU, memory and swap every 60 seconds. Root volume every 300 seconds.
+# Keep 30 days. Expensive groups stay explicitly off.
+# If a section is removed, most groups turn on at their default interval.
+# pressure stays off unless the file sets enabled = true.
+# Keep psutil installed: uv run without --extra metrics can remove it.
+
+[storage]
+path = "../../data/small-vps/metrics.sqlite3"
+retention_seconds = 2592000
+
+[[storage.stages]]
+start_age_seconds = 0
+bucket_seconds = 60
+
+[[storage.stages]]
+start_age_seconds = 86400
+bucket_seconds = 300
+
+[[storage.stages]]
+start_age_seconds = 604800
+bucket_seconds = 1800
+
+[cpu]
+enabled = true
+interval_seconds = 60
+
+[memory]
+enabled = true
+interval_seconds = 60
+
+[swap]
+enabled = true
+interval_seconds = 60
+
+[volumes]
+enabled = true
+interval_seconds = 300
+include = ['/']
+
+[disk]
+enabled = false
+interval_seconds = 60
+
+[swap_activity]
+enabled = false
+interval_seconds = 60
+
+[network]
+enabled = false
+interval_seconds = 60
+
+[cores]
+enabled = false
+interval_seconds = 60
+
+[temperature]
+enabled = false
+interval_seconds = 60
+
+[smart]
+enabled = false
+interval_seconds = 3600
+
+[pressure]
+enabled = false
+interval_seconds = 60

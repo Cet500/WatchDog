@@ -1,0 +1,29 @@
+# Optional Core profile with the existing MySQL SELECT 1 check.
+# Keep this file separate from core.toml. The mysql check stays off until
+# you set host, user, database and the password environment variable.
+# The password itself does not belong in this file.
+# Put the secret in ~/.config/watch-dog/secrets.env, outside the clone.
+# timeout_seconds is the check deadline. There is no matching CLI flag.
+
+project_id = "small-vps-mysql"
+journal_path = "../../data/small-vps-mysql/checks.sqlite3"
+interval_seconds = 300
+gap_seconds = 600
+timeout_seconds = 5
+
+[[checks]]
+id = "disk"
+kind = "disk"
+path = "/"
+min_free_pct = 10
+min_free_bytes = 1073741824
+
+[[checks]]
+id = "mysql"
+kind = "mysql"
+enabled = false
+host = "127.0.0.1"
+port = 3306
+user = "watchdog_reader"
+database = "site"
+password_env = "WATCHDOG_MYSQL_PASSWORD"

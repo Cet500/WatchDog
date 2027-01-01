@@ -14,7 +14,7 @@ uv run --locked --no-dev -m watch_dog once --config examples/watch-dog.toml
 uv run --locked --no-dev -m watch_dog status --config examples/watch-dog.toml
 ```
 
-`config-check` проверяет настройки. `once` измеряет свободное место на разделе с проектом и создаёт `data/watch-dog.sqlite3`. Сайт, Docker и доступ к серверу для этого не нужны. В `status` ищите `journal=ready` и строку `disk`. При достаточном свободном месте она выглядит так, числа зависят от компьютера.
+В чистом клоне укажите `--config examples/watch-dog.toml`. После `config-check` может появиться каталог `data/`. Первую запись в `data/watch-dog.sqlite3` делает `once`, когда проверяет свободное место на разделе с проектом. Для этой проверки достаточно локального компьютера. В выводе `status` найдите `journal=ready` и строку `disk`. При достаточном свободном месте результат выглядит примерно так.
 
 ```text
 example: journal=ready
@@ -44,11 +44,14 @@ uv run --locked --no-dev --extra visual -m tools.make_metrics_visual_demo --view
 | Что наблюдать | Компонент | Примеры |
 |---|---|---|
 | Сайт, базы данных, место на диске, файлы | Core | [Основные проверки](examples/watch-dog.toml) · [Файл готовности](examples/watch-dog-file.toml) |
-| Нагрузку CPU, память, диск и сеть | Metrics | [Короткий запуск](examples/metrics-live.toml) · [Настройки хранения](examples/watch-dog-metrics.toml) |
-| Программы, службы и контейнеры | Processes | [Без Docker](examples/processes-live.toml) · [Правила и Docker](examples/watch-dog-processes.toml) |
+| Нагрузку CPU, память, диск и сеть | Metrics | [Короткий запуск](examples/metrics-live.toml) · [Настройки хранения](examples/watch-dog-metrics.toml) · [Windows](examples/metrics-minimal.toml) · [Linux](examples/metrics-minimal-linux.toml) |
+| Программы, службы и контейнеры | Processes | [Без Docker](examples/processes-live.toml) · [Правила и Docker](examples/watch-dog-processes.toml) · [Три службы WatchDog на Linux](examples/watch-dog-self-linux.md) |
 
 В [практикуме](docs/first-run.md) можно воспроизвести отказ и восстановление, настроить свою проверку через редактор и открыть все три базы в одном Visual. Там же есть пример чтения JSON для внешнего агента.
 
+- [Небольшой VPS](docs/small-vps.md) с Core и Metrics или [рабочая станция Windows](tools/workstation/README.md)
+- [Компактный JSON для админки](docs/integrations/admin-panel.md) и [возраст результата внешней проверки](docs/first-run.md#возраст-внешнего-результата)
+- [Обновление на выбранную версию и откат](docs/releases.md)
 - [Справочник настроек](docs/configuration.md) и [развёртывание под systemd](docs/deployment.md)
 - [Чтение SQLite из своего приложения](docs/contracts/reader-v1.md) и [импорт старой истории](docs/configuration.md#импорт-старой-истории)
 - [Экспорт истории для DataSaver](docs/integrations/export-selection.md)

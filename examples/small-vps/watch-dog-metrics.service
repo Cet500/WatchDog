@@ -1,0 +1,23 @@
+# User unit example for Metrics on a small VPS. Not installed by this repository.
+# Copy to ~/.config/systemd/user/ after editing paths. No root is required
+# for a user unit. Do not copy this file to /etc/systemd/system.
+# Lower CPU priority than Core. Do not add User=, CPUQuota or CPULimit.
+# Do not start Processes from this profile. Keep psutil in .venv.
+
+[Unit]
+Description=WatchDog Metrics collector for a small VPS
+After=local-fs.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/WatchDog
+ExecStart=%h/WatchDog/.venv/bin/python -m watch_dog.metrics run --config %h/WatchDog/examples/small-vps/metrics.toml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+KillMode=control-group
+Nice=10
+CPUWeight=20
+
+[Install]
+WantedBy=default.target
