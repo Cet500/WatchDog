@@ -353,6 +353,7 @@ class ScreenTests(unittest.TestCase):
         self.assertIn('source_error', shown)
         self.assertNotIn('0%', shown)
         self.assertIn('no history', shown)
+        self.assertIn('no history', screen.view(16, 56, 'demo')[0])
         empty_header = screen.view(24, 80, 'demo')[0]
         filled = MetricsScreen(self.database())
         filled.refresh(NOW)
@@ -424,6 +425,17 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(path.stat().st_size, before)
         self.assertEqual(Path(journal.journal_path).stat().st_size, journal_size)
 
+    def test_short_chart_keeps_resize_hint_when_narrowing_excludes_history(self):
+        screen = MetricsScreen(self.database())
+        screen.refresh(datetime.fromtimestamp(BASE + 350, timezone.utc))
+        # The sample is visible at 98 columns, but outside a 56-column viewport.
+        self.assertIn('█', '\n'.join(screen.view(27, 98, 'demo')[0]))
+        self.assertIn('Chart needs 19 rows', screen.view(16, 56, 'demo')[0])
+        tall = '\n'.join(screen.view(19, 56, 'demo')[0])
+        self.assertIn('nothing in this range', tall)
+        self.assertNotIn('█', tall)
+        self.assertIn('█', '\n'.join(screen.view(28, 112, 'demo')[0]))
+
     def test_narrow_terminal_and_resize_redraw_the_same_series(self):
         path = self.database()
         journal = write_rows(self.root / 'journal.sqlite3', [('ok', 'ready', 'up')], (spec(),))
@@ -490,6 +502,61 @@ class ScreenTests(unittest.TestCase):
         returned = screen.view(24, 80, 'demo')[0]
         self.assertTrue(any(str(line).rstrip().endswith(clock) for line in returned))
         self.assertNotIn('held', '\n'.join(str(line) for line in returned))
+
+    def test_live_clock_between_poll_boundaries_keeps_a_peak_zero_and_gap(self):
+        path = self.database(points=False)
+        store = self.reopen()
+        try:
+            for offset, value in ((0, 10), (5, 0), (10, 98), (20, 42), (25, 30)):
+                store.commit_poll('cpu', BASE + offset, 5, BASE + offset + 1,
+                                  (Observation('cpu.utilization', value, None),))
+        finally:
+            store.close()
+        screen = MetricsScreen(path)
+        for elapsed in range(30, 35):
+            with self.subTest(elapsed=elapsed):
+                screen.refresh(datetime.fromtimestamp(BASE + elapsed, timezone.utc))
+                header = screen.view(24, 80, 'demo')[0]
+                self.assertIn('gap 5s', '\n'.join(header))
+                self.assertEqual([row['max'] for row in screen.history], [10, 0, 98, 42, 30])
+                bars = [str(line).split('|', 1)[1] for line in header if '|' in str(line)]
+                self.assertEqual(bars[0].count('█'), 1)
+                self.assertIn('█_█ ██', bars[-1])
+
+    def test_metric_grid_keeps_the_live_clock_and_excludes_expired_peaks(self):
+        path = self.database(points=False)
+        store = self.reopen()
+        try:
+            for offset, value in ((0, 99), (5, 98), (10, 17), (155, 77), (160, 88), (165, 99)):
+                store.commit_poll('cpu', BASE + offset, 5, BASE + offset,
+                                  (Observation('cpu.utilization', value, None),))
+        finally:
+            store.close()
+        for elapsed in range(160, 166):
+            with self.subTest(elapsed=elapsed):
+                screen = MetricsScreen(path)
+                screen.cols = 40  # 31 columns after the y axis.
+                moment = datetime.fromtimestamp(BASE + elapsed, timezone.utc)
+                screen.refresh(moment)
+                header = screen.view(24, 41, 'demo')[0]
+                expected = [(5, 98), (10, 17), (155, 77)] if elapsed == 160 else [
+                    (10, 17), (155, 77), (160, 88)]
+                self.assertEqual([(r['bucket_start'] - BASE, r['max']) for r in screen.history], expected)
+                text = '\n'.join(header)
+                self.assertIn(moment.strftime('%H:%M:%S'), text)
+                self.assertIn('1 column = 5s', text)
+                screen.handle('left')
+                self.assertFalse(screen.follow)
+                screen.handle('right')
+                self.assertTrue(screen.follow)
+
+    def test_process_intervals_keep_their_own_left_edge(self):
+        # A Processes series can start at any second, independently of the
+        # regular Metrics polling grid. Its first visible bar overlaps by 4s.
+        lines, caption = column_chart([window(BASE - 155, 5, 77)], 40, 6, 'bytes',
+                                      now=BASE + 1, column_seconds=5)
+        self.assertIn('77 B', caption)
+        self.assertIn('█', '\n'.join(lines))
 
     def test_wide_scale_keeps_a_peak_past_the_newest_page(self):
         path = self.database(points=False)

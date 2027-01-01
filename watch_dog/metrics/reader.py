@@ -2,10 +2,67 @@
 import json
 import sqlite3
 
+from ..model import parse_stamp, utc_now
 from ..storage import connect_database
 from .compact import _page_series_join, _slot_case, _slot_numbers_sql
 from .config import PRODUCT_ID, SCHEMA_VERSION
 from .storage import MetricsStorageError, _kind
+
+# Same future slack as the Core reader. Age comes from the observation clock.
+CLOCK_SKEW_SECONDS = 300
+# Two missed polls still count as current; the third period is already late.
+FRESHNESS_INTERVALS = 3
+
+
+def freshness_limit_seconds(interval_seconds):
+    interval = interval_seconds if type(interval_seconds) is int and interval_seconds > 0 else 1
+    return max(interval, FRESHNESS_INTERVALS * interval)
+
+
+def _known_interval(interval_seconds):
+    return type(interval_seconds) is int and interval_seconds > 0
+
+
+def present_latest(row, interval_seconds, now):
+    """Judge whether a stored latest row is still a current observation.
+
+    The stored ``state`` stays the collector verdict. ``observation_state`` is
+    the reader's clock check: a historical ``ok`` is not current after the
+    series interval has gone stale. An unknown period is not treated as a
+    one-second series and does not become ``fresh``.
+    """
+    item = dict(row)
+    known = _known_interval(interval_seconds)
+    limit = freshness_limit_seconds(interval_seconds) if known else None
+    item['interval_seconds'] = interval_seconds if known else None
+    item['freshness_limit_seconds'] = limit
+    stamp = item.get('observed_at')
+    if not stamp:
+        item['age_seconds'] = None
+        item['observation_state'] = 'missing'
+        return item
+    try:
+        if now.tzinfo is None:
+            raise ValueError('now must be timezone-aware')
+        age = (now - parse_stamp(stamp)).total_seconds()
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        item['age_seconds'] = None
+        item['observation_state'] = 'clock_invalid'
+        return item
+    item['age_seconds'] = age
+    if age < -CLOCK_SKEW_SECONDS:
+        state = 'clock_invalid'
+    elif limit is None:
+        # Age is known, but freshness cannot be certified without the period.
+        state = 'stale'
+    elif age <= limit:
+        state = 'fresh'
+    else:
+        state = 'stale'
+    if item.get('reason') == 'excluded' and state == 'fresh':
+        state = 'disabled'
+    item['observation_state'] = state
+    return item
 
 
 def read_series(path):
@@ -14,6 +71,50 @@ def read_series(path):
 
 def read_latest(path):
     return _rows(path, 'SELECT * FROM metrics_latest_v1 ORDER BY metric, target_id')
+
+
+def read_latest_snapshot(path, now=None):
+    """Latest rows with observation_state from each series clock.
+
+    ``read_latest`` still returns the stored collector verdict. This snapshot
+    adds age from ``observed_at`` and marks a silent stream stale even when
+    another group in the same process is still writing. Series periods and
+    latest rows are read in one deferred transaction.
+    """
+    now = now or utc_now()
+    conn = _open(path)
+    try:
+        # One deferred read: interval and latest value share a WAL snapshot.
+        conn.isolation_level = None
+        conn.execute('BEGIN')
+        series_rows = [
+            dict(row) for row in conn.execute(
+                'SELECT * FROM metrics_series_v1 ORDER BY metric, target_id')]
+        latest_rows = _latest_detail_rows(conn)
+        conn.execute('COMMIT')
+    except Exception:
+        try:
+            conn.execute('ROLLBACK')
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+    intervals = {}
+    by_metric = {}
+    for row in series_rows:
+        interval = row.get('interval_seconds')
+        target = row.get('target_id')
+        if target:
+            intervals[(row['metric'], target)] = interval
+        by_metric.setdefault(row['metric'], interval)
+    return [
+        present_latest(
+            row,
+            intervals.get((row['metric'], row['target_id']), by_metric.get(row['metric'])),
+            now)
+        for row in latest_rows
+    ]
 
 
 def read_device_links(path):
@@ -61,20 +162,24 @@ def read_smart_baselines(path):
         conn.close()
 
 
-def read_latest_details(path):
-    """Latest values with optional metadata. Old readers and databases still work."""
-    conn = _open(path)
-    try:
-        view = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='view' AND name='metrics_latest_details_v1'").fetchone()
-        source = 'metrics_latest_details_v1' if view else 'metrics_latest_v1'
-        rows = [dict(row) for row in conn.execute(f'SELECT * FROM {source} ORDER BY metric, target_id')]
-    finally:
-        conn.close()
+def _latest_detail_rows(conn):
+    view = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='view' AND name='metrics_latest_details_v1'").fetchone()
+    source = 'metrics_latest_details_v1' if view else 'metrics_latest_v1'
+    rows = [dict(row) for row in conn.execute(f'SELECT * FROM {source} ORDER BY metric, target_id')]
     for row in rows:
         encoded = row.get('metadata')
         row['metadata'] = json.loads(encoded) if encoded is not None else None
     return rows
+
+
+def read_latest_details(path):
+    """Latest values with optional metadata. Old readers and databases still work."""
+    conn = _open(path)
+    try:
+        return _latest_detail_rows(conn)
+    finally:
+        conn.close()
 
 
 # Same predicate as the SQL example in the reader contract. An empty or reversed

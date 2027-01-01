@@ -1,0 +1,54 @@
+# Light Metrics profile for a regular Linux workstation without administrator rights.
+# Paths are relative to this file. One collector writes this database.
+# CPU and memory every 30 seconds. Only / every 300 seconds. Keep 30 days.
+# Other groups stay off. Replace volumes.include to watch another local mount.
+# This file is for a manual training run. It is not a systemd service config.
+
+[storage]
+path = "../data/metrics-minimal-linux/metrics.sqlite3"
+retention_seconds = 2592000
+
+[cpu]
+enabled = true
+interval_seconds = 30
+
+[memory]
+enabled = true
+interval_seconds = 30
+
+[volumes]
+enabled = true
+interval_seconds = 300
+include = ['/']
+
+[swap]
+enabled = false
+interval_seconds = 5
+
+[disk]
+enabled = false
+interval_seconds = 5
+
+[swap_activity]
+enabled = false
+interval_seconds = 5
+
+[network]
+enabled = false
+interval_seconds = 5
+
+[cores]
+enabled = false
+interval_seconds = 5
+
+[temperature]
+enabled = false
+interval_seconds = 30
+
+[smart]
+enabled = false
+interval_seconds = 3600
+
+[pressure]
+enabled = false
+interval_seconds = 5

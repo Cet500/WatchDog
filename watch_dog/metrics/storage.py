@@ -270,14 +270,20 @@ class MetricsStore:
             raise MetricsStorageError('cannot open metrics database') from exc
 
     def close(self):
-        if self.conn is not None:
-            _forget_ord(self.conn)
-            _forget_cache(self.conn)
-            self.conn.close()
-            self.conn = None
-        if self._lock is not None:
-            self._lock.__exit__(None, None, None)
+        with self._write:
+            if self.conn is not None:
+                _forget_ord(self.conn)
+                _forget_cache(self.conn)
+                self.conn.close()
+                self.conn = None
+            lock = self._lock
             self._lock = None
+        if lock is not None:
+            lock.__exit__(None, None, None)
+
+    def _ensure_open(self):
+        if self.conn is None:
+            raise MetricsStorageError('metrics database is closed')
 
     def __enter__(self):
         return self
@@ -300,6 +306,7 @@ class MetricsStore:
     def commit_polls(self, polls):
         """Store several group polls of the same tick in one bounded transaction."""
         def work():
+            self._ensure_open()
             for poll in polls:
                 group, slot, interval, observed_at, observations = poll[:5]
                 options = poll[5] if len(poll) > 5 else {}
@@ -342,6 +349,7 @@ class MetricsStore:
 
     def insert_windows(self, rows):
         def work():
+            self._ensure_open()
             for row in rows:
                 self._insert_window(*row)
         self._tx(work)
@@ -351,16 +359,19 @@ class MetricsStore:
             raise MetricsStorageError('window count must be positive')
 
         def work():
+            self._ensure_open()
             self._insert_window(
                 metric, target_id, bucket_start, bucket_seconds, value_min, value_max, value_sum, count)
         self._tx(work)
 
     def cursor(self, group):
         with self._write:
+            self._ensure_open()
             return self._cursor(group)
 
     def volume_memory(self):
         with self._write:
+            self._ensure_open()
             rows = self.conn.execute(
                 '''SELECT target_id, display_path, value, reason FROM latest
                    WHERE metric='volume.available' ORDER BY target_id''')
@@ -384,6 +395,7 @@ class MetricsStore:
 
     def mount_memory(self):
         with self._write:
+            self._ensure_open()
             rows = self.conn.execute(
                 '''SELECT target_id, display_path, value, reason, details FROM latest
                    WHERE metric='volume.mount_rw' ORDER BY target_id''')
@@ -403,6 +415,7 @@ class MetricsStore:
 
     def windows(self):
         with self._write:
+            self._ensure_open()
             rows = self.conn.execute(
                 '''SELECT metric, target_id, bucket_start, bucket_seconds,
                           value_min, value_max, value_sum, sample_count
@@ -411,6 +424,7 @@ class MetricsStore:
 
     def retention_seconds(self):
         with self._write:
+            self._ensure_open()
             return int(self._meta('retention_seconds'))
 
     def rollup(self, now, *, batch_limit=BATCH_PARENTS):
@@ -418,6 +432,7 @@ class MetricsStore:
 
         def work():
             nonlocal published
+            self._ensure_open()
             retention = int(self._meta('retention_seconds'))
             series = list(self.conn.execute('SELECT metric, profile FROM series ORDER BY metric'))
             for row in series:
@@ -1591,6 +1606,7 @@ class MetricsStore:
             if self._tx_depth:
                 work()
                 return
+            self._ensure_open()
             previous = self.conn.isolation_level
             try:
                 self.conn.commit()

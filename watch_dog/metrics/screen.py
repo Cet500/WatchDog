@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 import re
 
-from ..model import parse_stamp
+from ..model import parse_stamp, utc_now
 from .storage import MetricsStorageError
 
 
@@ -76,7 +76,7 @@ REASON_COLOR = {
 
 def _empty_chart(width, height, message):
     """The usual chart frame, with the reason in the middle instead of bars."""
-    from ..visual import Painted
+    from ..visual import Painted, clip, display_width
     width, height = int(width), int(height)
     if height < 2:
         return []
@@ -84,14 +84,12 @@ def _empty_chart(width, height, message):
     plot_width = width - gutter - 1
     if plot_width < 4:
         return []
-    note = (message or 'no history').strip() or 'no history'
-    if len(note) > plot_width:
-        note = note[:max(0, plot_width - 1)] + '…'
+    note = clip((message or 'no history').strip() or 'no history', plot_width)
     mid = height // 2
     lines = []
     for index in range(height):
         if index == mid:
-            spare = plot_width - len(note)
+            spare = max(0, plot_width - display_width(note))
             left = spare // 2
             body = f'{" " * left}{note}{" " * (spare - left)}'
             text = f'{" " * gutter}|{body}'
@@ -105,7 +103,7 @@ def _empty_chart(width, height, message):
 
 def column_chart(
         windows, width, height, unit='percent', scale=None, now=None, column_seconds=None,
-        *, zone=timezone.utc, today=None):
+        *, zone=timezone.utc, today=None, aligned=False, latest_available=True):
     """Vertical bars for the newest windows that fit.
 
     The scale is the whole quantity, not the spread of the samples. Host
@@ -119,6 +117,8 @@ def column_chart(
     since the last one stays empty. `column_seconds` is the width of one column.
     Axis clocks use `zone` (UTC by default, None for local time). When the
     range is outside `today`, the labels keep the date.
+    For regular Metrics polls, use the same epoch grid as the history reader.
+    Processes records actual intervals, so its viewport stays relative to now.
     """
     width, height = int(width), int(height)
     if height < 2:
@@ -136,10 +136,8 @@ def column_chart(
         if now is None:
             placed, hidden = _place_bars(windows, plot_width)
         else:
-            placed, hidden, edge, origin = _place_until(
-                windows, plot_width, int(now), column_seconds)
-            if edge is not None and origin is not None:
-                column = max(1, (int(edge) - int(origin)) // plot_width)
+            placed, hidden, edge, origin, column = _place_until(
+                windows, plot_width, int(now), column_seconds, aligned=aligned)
         if not placed and now is None:
             return [], 'no history'
         top = _scale_top(placed, unit, scale)
@@ -152,7 +150,7 @@ def column_chart(
         _chart_row(index, height, placed, top, unit, plot_width, heat, gutter)
         for index in range(height)]
     lines.append(_time_axis(placed, plot_width, edge, origin, gutter, zone, today))
-    return lines, _caption(placed, hidden, unit, edge, column)
+    return lines, _caption(placed, hidden, unit, edge, column, latest_available)
 
 
 def history_gaps(windows):
@@ -310,19 +308,17 @@ class MetricsScreen:
         previous = self.rows[self.selected] if 0 <= self.selected < len(self.rows) else {}
         selected_key = (previous.get('metric'), previous.get('target_id'))
         try:
-            from .reader import read_latest_details, read_series
-            series = read_series(self.path)
-            latest = {(row['metric'], row['target_id']): row for row in read_latest_details(self.path)}
+            from .reader import read_latest_snapshot
+            moment = self.now if self.now is not None else utc_now()
+            latest_rows = read_latest_snapshot(self.path, moment)
         except (MetricsStorageError, OSError) as exc:
             self.state = 'unavailable'
             self.message = str(exc)
             self.rows = []
             self.history = []
             return
-        items = [
-            _item(row, latest.get((row['metric'], row['target_id'])))
-            for row in series if row.get('target_id')]
-        self.rows = group_rows(items)
+        items = [_item(row, row) for row in latest_rows if row.get('target_id')]
+        self.rows = [_present_row(row) for row in group_rows(items)]
         selectable = [index for index, row in enumerate(self.rows) if not row['header']]
         if not selectable:
             self.state = 'empty'
@@ -382,7 +378,7 @@ class MetricsScreen:
         summary = _colored(self._summary(row), row['value_text'], row['value_color'], '', False)
         height = _chart_height(term_rows)
         chart, caption = self._chart(row, height)
-        if not height and self.history:
+        if not height and (self.history or self.elsewhere):
             caption = f'Chart needs {MIN_CHART_ROWS} rows'
         header = [title, '', summary, self._when(row)]
         if caption:
@@ -402,7 +398,14 @@ class MetricsScreen:
         return f"{row['name']}  {row['value_text']}  {unit}".rstrip()
 
     def _when(self, row):
-        return f"last {utc_stamp_text(row['observed_at'], self.now)}"
+        stamp = utc_stamp_text(row['observed_at'], self.now)
+        state = row.get('observation_state')
+        if state and state not in ('fresh', 'disabled'):
+            age = _age_text(row.get('age_seconds'))
+            if age:
+                return f'{state}    {age}    last {stamp}'
+            return f'{state}    last {stamp}'
+        return f'last {stamp}'
 
     def _chart(self, row, height):
         if self.now is None or (not self.history and not self.elsewhere):
@@ -413,7 +416,7 @@ class MetricsScreen:
         _start, end, column = self._viewport(row)
         chart, caption = column_chart(
             self.history, self.cols, height, row['unit'] or '', row.get('scale'), end, column,
-            today=self.now)
+            today=self.now, aligned=True, latest_available=row.get('latest_available', True))
         if caption and not self.follow and caption != 'no history':
             caption = f'{caption}    held'
         if caption and self.clipped:
@@ -436,14 +439,15 @@ class MetricsScreen:
         earliest = now - SPAN_LIMIT
         if end - span < earliest:
             end = min(now, earliest + span)
-        return end - span, end, column
+        return _grid_origin(end, column, width), end, column
 
     def _pan(self, direction):
         row = self.rows[self.selected]
         if self.now is None:
             return
         _start, end, column = self._viewport(row)
-        shift = max(column, (end - _start) // 2)
+        # A partial last column must not change the return step.
+        shift = max(4, self._plot_width()) // 2 * column
         now = int(self.now.timestamp())
         if direction > 0 and self.follow:
             return
@@ -538,6 +542,9 @@ def _series_row(name, item):
         'header': False, 'name': name, 'metric': item['metric'], 'target_id': item['target_id'],
         'unit': item['unit'], 'interval_seconds': item['interval_seconds'],
         'observed_at': item['observed_at'], 'value_text': text, 'value_color': color,
+        'latest_available': item['value'] is not None and not reason,
+        'observation_state': item.get('observation_state'),
+        'age_seconds': item.get('age_seconds'),
         'scale': None,
     }
 
@@ -555,6 +562,9 @@ def _volume_row(target_id, free, available):
         'unit': 'bytes' if free is not None else 'count',
         'interval_seconds': chart.get('interval_seconds') or 60,
         'observed_at': observed,
+        'latest_available': chart['value'] is not None and not chart['reason'],
+        'observation_state': _combined_state(free, available),
+        'age_seconds': _combined_age(free, available),
         'value_text': text,
         'value_color': color,
         'scale': None,
@@ -587,6 +597,9 @@ def _memory_row(used, available):
         'header': False, 'name': 'memory', 'metric': chart['metric'], 'target_id': 'host',
         'unit': 'bytes', 'interval_seconds': chart.get('interval_seconds') or 5,
         'observed_at': _later(used, available), 'value_text': '  '.join(parts) or '-',
+        'latest_available': chart['value'] is not None and not chart['reason'],
+        'observation_state': _combined_state(used, available),
+        'age_seconds': _combined_age(used, available),
         'value_color': color, 'scale': total if total and total > 0 else None,
     }
 
@@ -655,11 +668,12 @@ def _name_column(rows, width):
     when the value still fits. Otherwise the name stops at the room that is left
     and the overflow scrolls.
     """
+    from ..visual import display_width
     data = [row for row in rows if not row['header']]
     if not data or width <= 0:
         return NAME_WIDTH
-    longest = max(len(row['name']) for row in data)
-    value_room = max(len(row['value_text']) for row in data)
+    longest = max(display_width(row['name']) for row in data)
+    value_room = max(display_width(row['value_text']) for row in data)
     mark, gap = 2, 1
     limit = width - mark - gap - value_room
     if limit < 4:
@@ -673,13 +687,16 @@ def _name_column(rows, width):
 
 def _fit_name(name, width, tick):
     """Show `name` in `width` cells. A name that does not fit scrolls like a ticker."""
+    from ..visual import display_width, slice_width
     if width <= 0:
         return ''
-    if len(name) <= width:
-        return f'{name:<{width}}'
+    if display_width(name) <= width:
+        return name + ' ' * (width - display_width(name))
     band = f'{name}  '
-    start = tick % len(band)
-    return (band + band)[start:start + width]
+    span = display_width(band)
+    start = 0 if span <= 0 else tick % span
+    shown = slice_width(band + band, start, width)
+    return shown + ' ' * max(0, width - display_width(shown))
 
 
 def _list_line(selected, row, name_width=NAME_WIDTH, tick=0):
@@ -771,21 +788,24 @@ def _place_bars(windows, plot_width):
     return placed, hidden
 
 
-def _place_until(windows, plot_width, now, column_seconds=None):
+def _grid_origin(now, column, plot_width):
+    """Include the current partial column without splitting regular polls."""
+    boundary = ((now + column - 1) // column) * column
+    return boundary - plot_width * column
+
+
+def _place_until(windows, plot_width, now, column_seconds=None, *, aligned=False):
     """Lay windows on a scale that ends at `now`. One column is `column_seconds`."""
     usable = sorted(
         (window for window in windows if _usable(window)),
         key=lambda window: (window['bucket_start'], window['bucket_seconds']))
-    if not usable:
-        column = max(1, int(column_seconds or 1))
-        edge = int(now)
-        return [], 0, edge, edge - plot_width * column
     if column_seconds:
         smallest = max(1, int(column_seconds))
     else:
-        smallest = min(int(window['bucket_seconds']) for window in usable) or 1
+        smallest = min((int(window['bucket_seconds']) for window in usable), default=1) or 1
     right_edge = int(now)
-    origin = right_edge - plot_width * smallest
+    origin = (_grid_origin(right_edge, smallest, plot_width) if aligned
+              else right_edge - plot_width * smallest)
     placed = []
     hidden = 0
     for window in usable:
@@ -795,10 +815,14 @@ def _place_until(windows, plot_width, now, column_seconds=None):
             continue
         if start >= right_edge:
             continue
+        # Windows are half-open [start, end). The last covered second is end-1,
+        # so a 1s tail past a column edge still occupies the next column.
+        # min/max belong to the whole window and do not locate the peak inside
+        # it; every overlapped column therefore keeps that max. A boundary
+        # touch with no shared second is not overlap and paints nothing extra.
+        clip_end = min(end, right_edge)
         left = (max(start, origin) - origin) // smallest
-        right = (min(end, right_edge) - origin) // smallest
-        if right <= left:
-            right = min(plot_width, left + 1)
+        right = (clip_end - 1 - origin) // smallest + 1
         if left >= plot_width or right <= left:
             continue
         placed.append({
@@ -807,7 +831,7 @@ def _place_until(windows, plot_width, now, column_seconds=None):
             'bucket_start': start, 'bucket_end': end,
             'bucket_seconds': int(window['bucket_seconds']),
         })
-    return placed, hidden, right_edge, origin
+    return placed, hidden, right_edge, origin, smallest
 
 
 def _scale_top(placed, unit, scale):
@@ -1015,7 +1039,7 @@ def _time_axis(placed, plot_width, edge=None, origin=None, gutter=LABEL_WIDTH, z
     return f'{" " * (gutter + 1)}{body}'
 
 
-def _caption(placed, hidden, unit, edge=None, column=None):
+def _caption(placed, hidden, unit, edge=None, column=None, latest_available=True):
     bars = [bar for bar in placed if bar['kind'] == 'bar']
     if not bars:
         if edge is None:
@@ -1042,7 +1066,8 @@ def _caption(placed, hidden, unit, edge=None, column=None):
     if unit == 'percent':
         parts.append(f"min {value_text(low, 'percent')}  max {value_text(high, 'percent')}")
     elif high > 0 and (high - low) / high < 0.02:
-        parts.append(f"flat {value_text(high, unit)}")
+        label = 'flat' if latest_available else 'past'
+        parts.append(f"{label} {value_text(high, unit)}")
     else:
         parts.append(f"min {value_text(low, unit)}  max {value_text(high, unit)}")
     holes = []
@@ -1065,13 +1090,69 @@ def _item(series, latest):
         'target_id': series.get('target_id'),
         'display_path': latest.get('display_path') or series.get('display_path'),
         'unit': series.get('unit') or latest.get('unit'),
-        'interval_seconds': series.get('interval_seconds') or 5,
+        'interval_seconds': series.get('interval_seconds') or latest.get('interval_seconds') or 5,
         'value': latest.get('value'),
         'reason': latest.get('reason'),
         'metadata': latest.get('metadata'),
         'state': latest.get('state'),
         'observed_at': latest.get('observed_at'),
+        'observation_state': latest.get('observation_state'),
+        'age_seconds': latest.get('age_seconds'),
     }
+
+
+_FRESHNESS_RANK = {
+    'clock_invalid': 4,
+    'stale': 3,
+    'missing': 2,
+    'disabled': 1,
+    'fresh': 0,
+}
+
+
+def _combined_state(*items):
+    states = [
+        item.get('observation_state')
+        for item in items if item and item.get('observation_state')]
+    if not states:
+        return None
+    return max(states, key=lambda state: _FRESHNESS_RANK.get(state, -1))
+
+
+def _combined_age(*items):
+    ages = [item.get('age_seconds') for item in items if item and item.get('age_seconds') is not None]
+    return max(ages) if ages else None
+
+
+def _age_text(age):
+    if age is None:
+        return ''
+    try:
+        seconds = float(age)
+    except (TypeError, ValueError):
+        return ''
+    if seconds < 0:
+        return 'future'
+    return _duration_text(seconds)
+
+
+def _present_row(row):
+    """Keep the last stored value visible, but do not present a stale OK as current."""
+    if row.get('header'):
+        return row
+    state = row.get('observation_state')
+    if state in (None, 'fresh', 'disabled'):
+        return row
+    marked = dict(row)
+    # Keep a missing source's reason intact. Its age goes on the time line.
+    if not row.get('latest_available'):
+        return marked
+    text = marked.get('value_text') or '-'
+    if state not in str(text):
+        marked['value_text'] = state if text in ('', '-') else f'{text}  {state}'
+    marked['value_color'] = 'yellow' if state in ('stale', 'missing') else 'magenta'
+    marked['latest_available'] = False
+    return marked
 
 
 def _usable(window):

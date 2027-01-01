@@ -22,6 +22,8 @@ _NET_METRICS = {
     'tx_errors': 'net.tx_errors_per_second',
 }
 _NON_BUSY_FIELDS = frozenset({'guest', 'guest_nice', 'idle', 'iowait'})
+# Windows cpu_times names both fields; they are already included in system.
+_WINDOWS_OVERLAP_FIELDS = frozenset({'interrupt', 'dpc'})
 
 
 class RateBook:
@@ -107,17 +109,29 @@ class CoreBook:
     def __init__(self):
         self._previous = None
 
+    def hold(self):
+        """Remember the last accepted sample. The stored tuple is replaced, not mutated."""
+        return self._previous
+
+    def restore(self, held):
+        """Rewind only an unpublished comparable pair.
+
+        The first sample, a topology change and a counter reset stay as the new
+        warmup point even when that poll was not stored.
+        """
+        if core_percents(held, self._previous) is not None:
+            self._previous = held
+
     def advance(self, samples):
+        """Keep ``samples`` as the baseline. Return percents only for a comparable pair."""
         current = tuple((float(busy), float(total)) for busy, total in samples)
-        previous = self._previous
+        percents = core_percents(self._previous, current)
         self._previous = current
-        if previous is None:
-            return None
-        return core_percents(previous, current)
+        return percents
 
 
 def core_percents(previous, current):
-    if len(previous) != len(current) or not current:
+    if not previous or not current or len(previous) != len(current):
         return None
     percents = []
     for (busy_before, total_before), (busy_after, total_after) in zip(previous, current):
@@ -134,11 +148,17 @@ def split_cpu_time(times):
 
     Guest time is already inside user or nice, so it is not added again.
     ``iowait`` is not busy: ``psutil.cpu_percent`` subtracts it as well as idle.
+    Windows objects name both ``interrupt`` and ``dpc``; those times already
+    sit inside ``system`` and are not added again. Linux ``irq``/``softirq``
+    and a lone ``interrupt`` without ``dpc`` stay busy.
     """
     if isinstance(times, (tuple, list)) and not hasattr(times, '_fields'):
         return float(times[0]), float(times[1])
     fields = times._asdict() if hasattr(times, '_asdict') else dict(times)
-    busy = sum(float(value or 0) for key, value in fields.items() if key not in _NON_BUSY_FIELDS)
+    ignored = _NON_BUSY_FIELDS
+    if 'interrupt' in fields and 'dpc' in fields:
+        ignored = ignored | _WINDOWS_OVERLAP_FIELDS
+    busy = sum(float(value or 0) for key, value in fields.items() if key not in ignored)
     idle = float(fields.get('idle') or 0) + float(fields.get('iowait') or 0)
     return busy, busy + idle
 

@@ -74,6 +74,14 @@ class ExtendedSources:
         """Use the collector clock for disk sample stamps. Other groups keep ``at``."""
         self._clock = clock
 
+    def hold_cores_window(self):
+        """Remember the cores baseline before a sample that may fail to store."""
+        return self._cores.hold()
+
+    def rewind_cores_window(self, held):
+        """Restore the cores baseline when that sample was not stored."""
+        self._cores.restore(held)
+
     def read(self, group, config, at):
         if group in _COUNTER_PREFIX:
             return self.read_counters(group, config, at).observations

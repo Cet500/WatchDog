@@ -36,13 +36,27 @@ class HostSourceTests(unittest.TestCase):
         import sys
         from watch_dog.metrics.sources import PsutilHost
 
+        class FakeTimes:
+            def __init__(self, user, idle):
+                self.user = user
+                self.idle = idle
+
+            def _asdict(self):
+                return {
+                    'user': self.user, 'nice': 0, 'system': 0, 'idle': self.idle,
+                    'iowait': 0, 'irq': 0, 'softirq': 0, 'steal': 0,
+                    'guest': 0, 'guest_nice': 0,
+                }
+
         class FakePsutil:
             def __init__(self):
                 self.calls = 0
 
-            def cpu_percent(self, interval=None):
+            def cpu_times(self):
                 self.calls += 1
-                return 0.0 if self.calls == 1 else 15
+                if self.calls == 1:
+                    return FakeTimes(0, 100)
+                return FakeTimes(15, 185)
 
             def virtual_memory(self):
                 return type('M', (), {'total': 50, 'available': 20})()

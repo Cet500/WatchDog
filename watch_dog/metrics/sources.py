@@ -84,38 +84,72 @@ class KnownMount:
 
 
 class PsutilHost:
-    """Second CPU sample is the first one stored. The priming read is not a measurement."""
+    """Second CPU sample is the first one stored. The priming read is not a measurement.
+
+    The CPU window lives on this instance and moves only when CPU is actually
+    sampled. Memory and swap are read only when those groups are requested.
+    A sample that the collector could not store is rewound to the last kept
+    window, without another CPU read.
+    """
 
     def __init__(self):
-        self._cpu_primed = False
+        self._cpu_baseline = None
+
+    def hold_cpu_window(self):
+        """Remember the CPU baseline before a sample that may fail to store."""
+        return self._cpu_baseline
+
+    def rewind_cpu_window(self, held):
+        """Restore the CPU baseline when that sample was not stored."""
+        self._cpu_baseline = held
 
     def read(self):
+        """Full host sample for callers that still expect CPU, memory and swap together."""
+        return self.read_due(('cpu', 'memory', 'swap'))
+
+    def read_due(self, groups):
+        """Sample only the named host groups. CPU baseline advances only for ``cpu``."""
+        wanted = {getattr(group, 'name', group) for group in groups}
         import psutil
         cpu_percent, cpu_ready, cpu_error = None, False, None
-        try:
-            cpu_percent = psutil.cpu_percent(interval=None)
-        except Exception:
-            cpu_error = 'source_error'
-        else:
-            if self._cpu_primed:
-                cpu_ready = True
-            else:
-                self._cpu_primed = True
+        if 'cpu' in wanted:
+            cpu_percent, cpu_ready, cpu_error = self._sample_cpu(psutil)
         memory_total = memory_available = swap_total = swap_used = None
         memory_error = swap_error = None
-        try:
-            memory = psutil.virtual_memory()
-            memory_total, memory_available = int(memory.total), int(memory.available)
-        except Exception:
-            memory_error = 'source_error'
-        try:
-            swap = psutil.swap_memory()
-            swap_total, swap_used = int(swap.total), int(swap.used)
-        except Exception:
-            swap_error = 'source_error'
+        if 'memory' in wanted:
+            try:
+                memory = psutil.virtual_memory()
+                memory_total, memory_available = int(memory.total), int(memory.available)
+            except Exception:
+                memory_error = 'source_error'
+        if 'swap' in wanted:
+            try:
+                swap = psutil.swap_memory()
+                swap_total, swap_used = int(swap.total), int(swap.used)
+            except Exception:
+                swap_error = 'source_error'
         return HostReading(
             cpu_percent, cpu_ready, cpu_error, memory_total, memory_available, memory_error,
             swap_total, swap_used, swap_error)
+
+    def _sample_cpu(self, psutil):
+        try:
+            from .rates import split_cpu_time
+            busy, total = split_cpu_time(psutil.cpu_times())
+            if not _finite_cpu_pair(busy, total):
+                raise ValueError('cpu times')
+        except Exception:
+            return None, False, 'source_error'
+        previous = self._cpu_baseline
+        self._cpu_baseline = (busy, total)
+        if previous is None:
+            return None, False, None
+        busy_before, total_before = previous
+        busy_delta = busy - busy_before
+        total_delta = total - total_before
+        if busy_delta < 0 or total_delta <= 0 or busy_delta > total_delta:
+            return None, True, None
+        return 100.0 * busy_delta / total_delta, True, None
 
 
 def read_volumes(include):
@@ -363,3 +397,12 @@ def _bytes(value):
     if number is None or number < 0 or int(number) != number:
         return None
     return number
+
+
+def _finite_cpu_pair(busy, total):
+    return (
+        isinstance(busy, (int, float)) and isinstance(total, (int, float))
+        and not isinstance(busy, bool) and not isinstance(total, bool)
+        and math.isfinite(busy) and math.isfinite(total)
+        and busy >= 0 and total >= 0
+    )

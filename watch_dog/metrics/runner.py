@@ -1,4 +1,5 @@
 """Collection loop. Volume polls, SMART and rollup never run on the thread that samples CPU."""
+import sqlite3
 import threading
 import time
 
@@ -7,6 +8,8 @@ from .config import GROUPS, SERIES_BY_GROUP, effective_stages
 from .extended import ExtendedSources
 from .sources import HostReading, Observation, host_observations, plan_volume_observations, require_psutil
 from .storage import MetricsStorageError
+
+_STORE_WRITE_ERRORS = (MetricsStorageError, sqlite3.Error)
 
 _HOST_GROUPS = frozenset({'cpu', 'memory', 'swap'})
 _FAST_GROUPS = frozenset({'disk', 'swap_activity', 'network', 'cores', 'temperature', 'pressure'})
@@ -79,7 +82,7 @@ def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_p
             if group.enabled and group.name in _HOST_GROUPS
             and mono + 1e-9 >= next_due.get(group.name, mono + 1)]
         if host_due:
-            _commit_polls(store, _host_polls(store, host_due, host, wall, log), log)
+            _store_host_polls(store, host_due, host, wall, log)
             for group in host_due:
                 next_due[group.name] = mono + group.interval_seconds
         if combine_fast:
@@ -127,21 +130,68 @@ def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_p
 
 
 def _poll_host(store, groups, host, wall, log):
-    _commit_polls(store, _host_polls(store, groups, host, wall, log), log)
+    _store_host_polls(store, groups, host, wall, log)
+
+
+def _store_host_polls(store, groups, host, wall, log):
+    """Sample due host groups and keep the CPU window only after a stored CPU poll.
+
+    The commit result is taken from the write attempt itself. The collector does
+    not read the cursor or sample CPU again to confirm storage.
+    """
+    held, can_rewind = _hold_host_cpu(host)
+    polls = _host_polls(store, groups, host, wall, log)
+    sampled_cpu = any(poll[0] == 'cpu' for poll in polls)
+    stored = set()
+    try:
+        _commit_polls(store, polls, log, stored_out=stored)
+    finally:
+        if sampled_cpu and can_rewind and 'cpu' not in stored:
+            _rewind_host_cpu(host, held)
+
+
+def _hold_host_cpu(host):
+    hold = getattr(host, 'hold_cpu_window', None)
+    if not callable(hold):
+        return None, False
+    return hold(), True
+
+
+def _rewind_host_cpu(host, held):
+    rewind = getattr(host, 'rewind_cpu_window', None)
+    if callable(rewind):
+        rewind(held)
+
+
+def _hold_cores(extended):
+    hold = getattr(extended, 'hold_cores_window', None)
+    if not callable(hold):
+        return None, False
+    return hold(), True
+
+
+def _rewind_cores(extended, held):
+    rewind = getattr(extended, 'rewind_cores_window', None)
+    if callable(rewind):
+        rewind(held)
 
 
 def _host_polls(store, groups, host, wall, log):
+    due = []
+    for group in groups:
+        slot = slot_to_sample(wall, group.interval_seconds, store.cursor(group.name))
+        if slot is not None:
+            due.append((group, slot))
+    if not due:
+        return []
     try:
-        reading = host.read()
+        reading = _sample_host(host, tuple(group for group, _slot in due))
     except Exception:
         reading = None
         log.line('watch-dog-metrics: host sample failed')
     observed = int(wall)
     polls = []
-    for group in groups:
-        slot = slot_to_sample(wall, group.interval_seconds, store.cursor(group.name))
-        if slot is None:
-            continue
+    for group, slot in due:
         if reading is None:
             observations = tuple(
                 Observation(metric, None, 'source_error') for metric in SERIES_BY_GROUP[group.name])
@@ -150,6 +200,17 @@ def _host_polls(store, groups, host, wall, log):
             observations = tuple(item for item in host_observations(reading) if item.metric in wanted)
         polls.append((group.name, slot, group.interval_seconds, observed, observations, {}))
     return polls
+
+
+def _sample_host(host, groups):
+    """Prefer a group-aware reader so CPU is not sampled on a memory-only poll.
+
+    Test doubles that only implement ``read()`` keep the previous call.
+    """
+    read_due = getattr(host, 'read_due', None)
+    if callable(read_due):
+        return read_due(tuple(group.name for group in groups))
+    return host.read()
 
 
 def poll_fast_groups(store, groups, extended, config, wall, log, *, combine=True, clock=None):
@@ -163,12 +224,14 @@ def poll_fast_groups(store, groups, extended, config, wall, log, *, combine=True
     groups = tuple(groups)
     pending = []
     batch = None
+    stored = set()
+    held_cores, can_rewind_cores = None, False
     if combine and sum(1 for group in groups if group.name in _COMBINE_FAST_GROUPS) >= 2:
-        batch = _FastBatch(store, log, _FAST_BATCH_DELAY)
+        batch = _FastBatch(store, log, _FAST_BATCH_DELAY, stored)
 
     def flush():
         if pending:
-            _commit_polls(store, tuple(pending), log)
+            _commit_polls(store, tuple(pending), log, stored_out=stored)
             pending.clear()
 
     try:
@@ -176,6 +239,8 @@ def poll_fast_groups(store, groups, extended, config, wall, log, *, combine=True
             if group.name not in _FAST_GROUPS:
                 continue
             if combine and group.name in _COMBINE_FAST_GROUPS:
+                if group.name == 'cores':
+                    held_cores, can_rewind_cores = _hold_cores(extended)
                 poll = _extended_poll(store, group, extended, config, wall, log, clock=clock)
                 if poll is not None:
                     if batch is not None:
@@ -197,12 +262,15 @@ def poll_fast_groups(store, groups, extended, config, wall, log, *, combine=True
     finally:
         if batch is not None:
             batch.abort()
+            batch = None
+        if can_rewind_cores and 'cores' not in stored:
+            _rewind_cores(extended, held_cores)
 
 
 class _FastBatch:
     """Hold combined fast polls and publish them if a later source stalls."""
 
-    def __init__(self, store, log, delay):
+    def __init__(self, store, log, delay, stored=None):
         self._store = store
         self._log = log
         self._delay = delay
@@ -211,6 +279,7 @@ class _FastBatch:
         self._timer = None
         self._error = None
         self._closed = False
+        self.stored = set() if stored is None else stored
 
     def add(self, poll):
         with self._lock:
@@ -266,7 +335,7 @@ class _FastBatch:
                 return
             polls = tuple(self._pending)
             self._pending.clear()
-        _commit_polls(self._store, polls, self._log)
+        _commit_polls(self._store, polls, self._log, stored_out=self.stored)
 
     def _raise_locked(self):
         if self._error is not None:
@@ -274,9 +343,18 @@ class _FastBatch:
 
 
 def _poll_extended(store, group, extended, config, wall, log, clock=None):
+    held, can_rewind = (None, False)
+    if group.name == 'cores':
+        held, can_rewind = _hold_cores(extended)
     poll = _extended_poll(store, group, extended, config, wall, log, clock=clock)
-    if poll is not None:
-        _commit_polls(store, (poll,), log)
+    if poll is None:
+        return
+    stored = set()
+    try:
+        _commit_polls(store, (poll,), log, stored_out=stored)
+    finally:
+        if can_rewind and 'cores' not in stored:
+            _rewind_cores(extended, held)
 
 
 def _disk_wall(clock, wall):
@@ -404,16 +482,25 @@ def _disk_poll(store, group, extended, config, wall, log, clock=None):
         })
 
 
-def _commit_polls(store, polls, log):
+def _commit_polls(store, polls, log, stored_out=None):
+    """Store polls and return the group names whose write succeeded.
+
+    ``stored_out`` is updated as each group is confirmed, including when a later
+    sqlite3.Error aborts the remaining writes. Combined sqlite3.Error leaves it
+    empty because that transaction rolls back as a whole.
+    """
     global _combined_fallback_noted
     if not polls:
-        return
+        return frozenset()
+    stored = set() if stored_out is None else stored_out
     commit_many = getattr(store, 'commit_polls', None)
     if commit_many is not None and len(polls) > 1:
         try:
             commit_many(polls)
             _combined_fallback_noted = False
-            return
+            names = frozenset(poll[0] for poll in polls)
+            stored.update(names)
+            return names
         except MetricsStorageError:
             _note_combined_fallback(log, polls)
     for group, slot, interval, observed_at, observations, options in polls:
@@ -425,8 +512,10 @@ def _commit_polls(store, polls, log):
                 smart_targets=options.get('smart_targets'),
                 device_sightings=options.get('device_sightings'),
                 volume_placements=options.get('volume_placements'))
+            stored.add(group)
         except MetricsStorageError:
             log.line(f'watch-dog-metrics: {group} sample was not stored')
+    return frozenset(stored)
 
 
 def _note_combined_fallback(log, polls):
@@ -477,7 +566,7 @@ def _start_smart(job, store, config, slot, wall, extended, log):
         try:
             store.commit_poll('smart', slot, interval, int(wall), observations,
                               census_ok=census_ok, smart_targets=targets)
-        except MetricsStorageError:
+        except _STORE_WRITE_ERRORS:
             log.line('watch-dog-metrics: smart sample was not stored')
 
     return job.start(work)
@@ -505,7 +594,7 @@ def _start_volumes(job, store, config, slot, wall, volumes, log):
             store.commit_poll(
                 'volumes', slot, interval, int(wall), observations,
                 census_ok=census.ok, volume_placements=placements)
-        except MetricsStorageError:
+        except _STORE_WRITE_ERRORS:
             log.line('watch-dog-metrics: volume sample was not stored')
 
     return job.start(work)

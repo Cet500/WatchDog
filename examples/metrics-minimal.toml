@@ -1,7 +1,8 @@
-# Light Metrics profile for a regular Windows workstation without administrator rights.
+# Light Metrics profile for a regular workstation without administrator rights.
 # Paths are relative to this file. One collector writes this database.
 # CPU and memory every 30 seconds. Only C:\ every 300 seconds. Keep 30 days.
 # Other groups stay off. Replace volumes.include to watch another local volume.
+# On Linux use examples/metrics-minimal-linux.toml.
 
 [storage]
 path = "../data/metrics-minimal/metrics.sqlite3"
