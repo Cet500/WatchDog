@@ -3,11 +3,11 @@
 # Keep these versions independent of the Python distribution version. The
 # storage schema is the writer's format, not a probe of a particular database.
 COMPONENTS = {
-    'core': {'version': '0.2.0', 'storage_schema': '5', 'reader_contract': 'v1'},
-    'metrics': {'version': '0.2.0', 'storage_schema': '1', 'reader_contract': 'v1'},
-    'processes': {'version': '0.2.0', 'storage_schema': '1', 'reader_contract': 'v1'},
-    'visual': {'version': '0.1.0'},
-    'config_editor': {'version': '0.1.0'},
+    'core': {'version': '1.0.0', 'storage_schema': '5', 'reader_contract': 'v1'},
+    'metrics': {'version': '1.0.0', 'storage_schema': '1', 'reader_contract': 'v1'},
+    'processes': {'version': '1.0.0', 'storage_schema': '1', 'reader_contract': 'v1'},
+    'visual': {'version': '1.0.0'},
+    'config_editor': {'version': '1.0.0'},
 }
 
 

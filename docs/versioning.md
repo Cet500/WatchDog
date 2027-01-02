@@ -16,16 +16,16 @@ uv run --locked --no-dev -m watch_dog.processes version --json
 Команда `version` показывает все компоненты, даже если на этой машине работает только Core. Пример для копии без Git и без метки сборки.
 
 ```text
-WatchDog 0.2.0
+WatchDog 1.0.0
 Build: unknown (package)
 Client: core
 
 Component       Version     Storage   Reader
-Core            0.2.0       5         v1
-Metrics         0.2.0       1         v1
-Processes       0.2.0       1         v1
-Visual          0.1.0       -         -
-Config Editor   0.1.0       -         -
+Core            1.0.0       5         v1
+Metrics         1.0.0       1         v1
+Processes       1.0.0       1         v1
+Visual          1.0.0       -         -
+Config Editor   1.0.0       -         -
 ```
 
 Для одной строки с версией комплекта и доступным SHA используйте `--version`. До 0.2.0 такой же результат давала команда `version`.
@@ -36,18 +36,18 @@ Config Editor   0.1.0       -         -
 
 ```json
 {
-  "version": "0.2.0",
+  "version": "1.0.0",
   "git_commit": null,
   "source": "package",
   "dirty": null,
   "client": "metrics",
-  "component_version": "0.2.0",
+  "component_version": "1.0.0",
   "components": {
-    "core": {"version": "0.2.0", "storage_schema": "5", "reader_contract": "v1"},
-    "metrics": {"version": "0.2.0", "storage_schema": "1", "reader_contract": "v1"},
-    "processes": {"version": "0.2.0", "storage_schema": "1", "reader_contract": "v1"},
-    "visual": {"version": "0.1.0"},
-    "config_editor": {"version": "0.1.0"}
+    "core": {"version": "1.0.0", "storage_schema": "5", "reader_contract": "v1"},
+    "metrics": {"version": "1.0.0", "storage_schema": "1", "reader_contract": "v1"},
+    "processes": {"version": "1.0.0", "storage_schema": "1", "reader_contract": "v1"},
+    "visual": {"version": "1.0.0"},
+    "config_editor": {"version": "1.0.0"}
   }
 }
 ```
@@ -78,11 +78,11 @@ python -m watch_dog.processes diagnostics --database DATA/processes.sqlite3 --js
 
 Номера компонентов задаются вручную в [реестре](../watch_dog/versions.py). Общая версия должна совпасть в `pyproject.toml`, `watch_dog/__init__.py` и `uv.lock`. Для этих номеров проверка принимает три целых числа `X.Y.Z`. Исправление повышает третье число, совместимое расширение — второе, несовместимое изменение публичного интерфейса — первое. Для комплекта учитывайте самое значительное изменение. Изменения документации сами по себе не требуют повышения версий сборщиков.
 
-Из корня исходников выполните первую команду для сверки номеров. В клоне Git добавьте сравнение с предыдущим выпуском. В примере указан последний коммит до появления отдельных версий. Для следующего выпуска замените его нужным локальным тегом или SHA.
+Из корня исходников выполните первую команду для сверки номеров. В клоне Git добавьте сравнение с предыдущим выпуском. В примере указан коммит версии 0.2.0. Для следующего выпуска замените его локальным тегом или SHA. При поверхностном клонировании убедитесь, что ревизия для сравнения есть в локальной истории.
 
 ```bash
 python -m tools.check_versions
-python -m tools.check_versions --base dcba107 --json
+python -m tools.check_versions --base c0d8784 --json
 ```
 
 Проверка с `--base` учитывает изменения в рабочем дереве, включая индекс и новые неигнорируемые файлы пакета. Она сопоставляет файлы с компонентами по статическим импортам, отдельно проверяет форматы данных и изменения зависимостей. Неизвестные и удалённые файлы пакета требуют проверки всех компонентов. Список `affected` показывает возможное влияние. Например, изменение общей диагностики касается трёх сборщиков. У старой базы сравнения без реестра `previous_components` равно `null`, поэтому проверить рост отдельных номеров за этот период невозможно.

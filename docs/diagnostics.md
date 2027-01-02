@@ -41,8 +41,8 @@ uv run --locked --no-dev -m watch_dog status --config examples/watch-dog.toml --
   "collector": "core",
   "state": "fresh",
   "writer": {
-    "version": "0.2.0",
-    "component_version": "0.2.0",
+    "version": "1.0.0",
+    "component_version": "1.0.0",
     "storage_schema": "5",
     "reader_contract": "v1",
     "git_commit": null,

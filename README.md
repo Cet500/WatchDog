@@ -4,11 +4,17 @@ WatchDog проверяет, отвечают ли сайт и базы данн
 
 ## Первое наблюдение
 
-Для Windows и Linux нужны Git и [uv](https://docs.astral.sh/uv/getting-started/installation/). Проект использует Python 3.14 или новее. При первом запуске uv может скачать интерпретатор и зависимости. Выполняйте команды из корня репозитория.
+Скачайте [WatchDog 1.0.0](https://github.com/Cet500/WatchDog/releases/tag/v1.0.0) в формате ZIP или tar.gz, [сверьте SHA-256](docs/release-1.0.0.md) и откройте распакованную папку `WatchDog-1.0.0`. Если предпочитаете Git, получите тот же выпуск этими командами.
 
 ```bash
-git clone https://github.com/Cet500/WatchDog.git
+git clone --branch v1.0.0 --depth 1 https://github.com/Cet500/WatchDog.git
 cd WatchDog
+```
+
+Для Windows и Linux нужны [uv](https://docs.astral.sh/uv/getting-started/installation/) и Python 3.14 или новее. При первом запуске uv может скачать интерпретатор и зависимости. Выполняйте команды из корня распакованного архива или клона.
+
+```bash
+uv run --locked --no-dev -m watch_dog version
 uv run --locked --no-dev -m watch_dog config-check --config examples/watch-dog.toml
 uv run --locked --no-dev -m watch_dog once --config examples/watch-dog.toml
 uv run --locked --no-dev -m watch_dog status --config examples/watch-dog.toml
