@@ -123,6 +123,7 @@ _SCHEMA = (
         reason TEXT,
         display_path TEXT,
         details TEXT,
+        observed_at_us INTEGER,
         PRIMARY KEY(metric, target_id))''',
     '''CREATE TABLE cursors(
         group_name TEXT PRIMARY KEY,
@@ -187,11 +188,77 @@ _VIEWS = (
                value, span_id, device_key, reason
         FROM smart_baselines''',
 )
+# Installed only after latest.observed_at_us exists. Reads v1 columns and does
+# not rewrite stored seconds. A non-integer SQLite value is not a fraction.
+_PRECISE_FRACTION_OK = (
+    "typeof(l.observed_at) = 'integer' "
+    "AND typeof(l.observed_at_us) = 'integer' "
+    "AND (l.observed_at_us - l.observed_at * 1000000) BETWEEN 0 AND 999999"
+)
+LATEST_PRECISE_SELECT = f'''
+SELECT p.metric AS metric, p.target_id AS target_id, p.display_path AS display_path,
+       CASE WHEN p.observed_at IS NULL THEN NULL
+            WHEN {_PRECISE_FRACTION_OK}
+            THEN substr(p.observed_at, 1, 19) || '.' ||
+                 printf('%06d', l.observed_at_us - l.observed_at * 1000000) || 'Z'
+            ELSE p.observed_at END AS observed_at,
+       p.value AS value, p.unit AS unit, p.reason AS reason, p.state AS state,
+       CASE WHEN {_PRECISE_FRACTION_OK} THEN l.observed_at_us ELSE NULL END AS observed_at_us
+FROM metrics_latest_v1 AS p
+JOIN latest AS l USING(metric, target_id)
+'''
 _KIND_MESSAGES = {
     'service': 'refusing the service journal',
     'foreign': 'not a metrics database',
     'unsupported': 'unsupported metrics schema',
 }
+# UPSERT of an old writer lists observed_at in SET and leaves observed_at_us
+# untouched. AFTER UPDATE OF observed_at still fires when the second is unchanged.
+_OBSERVED_AT_US_TRIGGER = '''
+CREATE TRIGGER IF NOT EXISTS latest_observed_at_us_guard
+AFTER UPDATE OF observed_at ON latest
+FOR EACH ROW
+WHEN OLD.observed_at_us IS NOT NULL
+ AND NEW.observed_at_us IS OLD.observed_at_us
+BEGIN
+    UPDATE latest
+       SET observed_at_us = NULL
+     WHERE metric = NEW.metric
+       AND target_id = NEW.target_id
+       AND observed_at_us IS NOT NULL;
+END
+'''
+
+
+def unix_microseconds(wall):
+    """Unix microseconds of a wall sample. None if the stamp cannot be used.
+
+    The fraction stays inside the same truncated second as ``int(wall)``, which
+    remains the stored ``observed_at``. A storage caller that only passes whole
+    seconds leaves precision unknown unless it also supplies ``observed_at_us``.
+    """
+    if isinstance(wall, bool) or wall is None:
+        return None
+    try:
+        value = float(wall)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    seconds = int(value)
+    # Recover the nearest microsecond without carrying into the v1 second.
+    micro = min(999_999, round((value - seconds) * 1_000_000))
+    return _normalize_observed_at_us(seconds * 1_000_000 + micro)
+
+
+def _normalize_observed_at_us(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if type(value) is int and -(2**63) <= value < 2**63:
+        return value
+    return None
+
+
 # Secondary indexes on windows used to be rewritten on every sample. The primary
 # key (metric, target_id, bucket_start, bucket_seconds) answers the same reads
 # when each statement names a metric, a target and a bucket_start bound.
@@ -293,7 +360,7 @@ class MetricsStore:
 
     def commit_poll(self, group, slot, interval, observed_at, observations, *,
                     census_ok=True, counter_targets=None, smart_targets=None,
-                    device_sightings=None, volume_placements=None):
+                    device_sightings=None, volume_placements=None, observed_at_us=None):
         self.commit_polls(((
             group, slot, interval, observed_at, observations, {
                 'census_ok': census_ok,
@@ -301,6 +368,7 @@ class MetricsStore:
                 'smart_targets': smart_targets,
                 'device_sightings': device_sightings,
                 'volume_placements': volume_placements,
+                'observed_at_us': observed_at_us,
             }),))
 
     def commit_polls(self, polls):
@@ -316,14 +384,18 @@ class MetricsStore:
                     counter_targets=options.get('counter_targets'),
                     smart_targets=options.get('smart_targets'),
                     device_sightings=options.get('device_sightings'),
-                    volume_placements=options.get('volume_placements'))
+                    volume_placements=options.get('volume_placements'),
+                    observed_at_us=options.get('observed_at_us'))
         self._tx(work)
 
     def _commit_poll_body(self, group, slot, interval, observed_at, observations, *,
                           census_ok=True, counter_targets=None, smart_targets=None,
-                          device_sightings=None, volume_placements=None):
+                          device_sightings=None, volume_placements=None, observed_at_us=None):
         if interval <= 0 or slot % interval != 0:
             raise MetricsStorageError('slot is not aligned to the collection period')
+        observed_at_us = _normalize_observed_at_us(observed_at_us)
+        if observed_at_us is not None and observed_at_us // 1_000_000 != observed_at:
+            observed_at_us = None
         if group == 'temperature':
             points = self._temperature_poll(observations, census_ok)
         elif group == 'smart':
@@ -332,11 +404,13 @@ class MetricsStore:
         else:
             points = observations
         for observation in points:
-            self._observe(observation, slot, interval, observed_at)
+            self._observe(observation, slot, interval, observed_at, observed_at_us)
         if counter_targets is not None:
-            self._reconcile_counters(group, observations, counter_targets, census_ok, observed_at)
+            self._reconcile_counters(
+                group, observations, counter_targets, census_ok, observed_at, observed_at_us)
         if smart_targets is not None:
-            self._reconcile_smart(observations, smart_targets, census_ok, observed_at)
+            self._reconcile_smart(
+                observations, smart_targets, census_ok, observed_at, observed_at_us)
         failed = (not census_ok) or any(item.reason == 'enumeration_failed' for item in observations)
         if group == 'volumes' and not failed:
             self._remember_mounts(observations)
@@ -510,8 +584,14 @@ class MetricsStore:
     def _install_views(self):
         if self._layout == 'compact':
             install_windows_view(self.conn)
+        # Drop the additive view before metrics_latest_v1 so a later rollback
+        # writer can still recreate the v1 views. CREATE stays read-only SQL.
+        self.conn.execute('DROP VIEW IF EXISTS metrics_latest_precise_v1')
         for statement in _VIEWS:
             self.conn.execute(statement)
+        columns = {row['name'] for row in self.conn.execute('PRAGMA table_info(latest)')}
+        if 'observed_at_us' in columns:
+            self.conn.execute('CREATE VIEW metrics_latest_precise_v1 AS ' + LATEST_PRECISE_SELECT)
 
     def _packed(self, fn, *args):
         try:
@@ -630,7 +710,8 @@ class MetricsStore:
             'temperature.max_celsius', value, reason, 'host', 'Maximum temperature', metadata=metadata)
         return (*published, summary)
 
-    def _reconcile_counters(self, group, observations, targets, census_ok, observed_at):
+    def _reconcile_counters(self, group, observations, targets, census_ok, observed_at,
+                            observed_at_us=None):
         if group == 'disk':
             prefix, include = 'disk:', self.config.disk_include
         else:
@@ -664,7 +745,7 @@ class MetricsStore:
                 reason = 'missing'
             self._upsert_latest(
                 Observation(row['metric'], None, reason, target, row['display_path'], metadata=metadata),
-                observed_at)
+                observed_at, observed_at_us)
 
     def _annotate_smart(self, observations, census_ok, observed_at, slot, interval, targets):
         """Record which device a SMART series belongs to, and where a counter restarts.
@@ -764,7 +845,7 @@ class MetricsStore:
         return float(row['value_min']), span_at(
             ledger, target, smart_block_name(target), int(row['bucket_start']))
 
-    def _reconcile_smart(self, observations, targets, census_ok, observed_at):
+    def _reconcile_smart(self, observations, targets, census_ok, observed_at, observed_at_us=None):
         observed = {(point.metric, point.target_id) for point in observations}
         health = {point.target_id: point.reason for point in observations if point.metric == 'smart.passed'}
         rows = self.conn.execute(
@@ -782,16 +863,17 @@ class MetricsStore:
             else:
                 reason = health.get(target) or 'unavailable'
             self._upsert_latest(
-                Observation(metric, None, reason, target, row['display_path']), observed_at)
+                Observation(metric, None, reason, target, row['display_path']),
+                observed_at, observed_at_us)
 
-    def _observe(self, observation, slot, interval, observed_at):
+    def _observe(self, observation, slot, interval, observed_at, observed_at_us=None):
         series = self._series_info(observation.metric)
         if series is None:
             raise MetricsStorageError(f'{observation.metric}: series is not enabled')
         if int(series['interval_seconds']) != interval:
             raise MetricsStorageError(f'{observation.metric}: interval does not match the series')
         if observation.value is None:
-            self._upsert_latest(observation, observed_at)
+            self._upsert_latest(observation, observed_at, observed_at_us)
             return
         if self._range_closed(observation.metric, observation.target_id, slot, interval):
             return
@@ -800,7 +882,7 @@ class MetricsStore:
         self._insert_window(
             observation.metric, observation.target_id, slot, interval,
             observation.value, observation.value, observation.value, 1)
-        self._upsert_latest(observation, observed_at)
+        self._upsert_latest(observation, observed_at, observed_at_us)
 
     def _series_info(self, metric):
         if self._series_rows is not None and metric in self._series_rows:
@@ -853,13 +935,18 @@ class MetricsStore:
             (metric, target_id, bucket_start, bucket_seconds, value_min, value_max, value_sum, count))
         self._note_inserted_window(metric, bucket_seconds, bucket_start)
 
-    def _upsert_latest(self, observation, observed_at):
+    def _upsert_latest(self, observation, observed_at, observed_at_us=None):
         details = json.dumps(observation.metadata, ensure_ascii=False) if observation.metadata is not None else None
         current = self.conn.execute(
-            '''SELECT observed_at, value, reason, display_path, details
+            '''SELECT observed_at, value, reason, display_path, details, observed_at_us
                FROM latest WHERE metric=? AND target_id=?''',
             (observation.metric, observation.target_id)).fetchone()
         if current is not None and current['observed_at'] is not None and observed_at < current['observed_at']:
+            return
+        current_us = None if current is None else current['observed_at_us']
+        if (observed_at_us is not None and type(current_us) is int
+                and current_us // 1_000_000 == observed_at == current['observed_at']
+                and observed_at_us < current_us):
             return
         if (
             current is not None
@@ -868,21 +955,42 @@ class MetricsStore:
             and current['reason'] == observation.reason
             and current['display_path'] == observation.display_path
             and current['details'] == details
+            and current_us == observed_at_us
         ):
             return
+        payload = (
+            observation.value, observation.reason, observation.display_path, details,
+            observed_at_us, observation.metric, observation.target_id)
+        if current is not None and current['observed_at'] == observed_at:
+            # Same truncated second: leave observed_at out of SET so the old-writer
+            # guard does not treat this rewrite as a rollback UPSERT.
+            self.conn.execute(
+                '''UPDATE latest SET
+                     value=?, reason=?, display_path=?, details=?, observed_at_us=?
+                   WHERE metric=? AND target_id=?''',
+                payload)
+            return
         self.conn.execute(
-            '''INSERT INTO latest(metric, target_id, observed_at, value, reason, display_path, details)
-               VALUES(?, ?, ?, ?, ?, ?, ?)
+            '''INSERT INTO latest(
+                   metric, target_id, observed_at, value, reason, display_path, details, observed_at_us)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(metric, target_id) DO UPDATE SET
                  observed_at=excluded.observed_at, value=excluded.value,
-                 reason=excluded.reason, display_path=excluded.display_path, details=excluded.details''',
+                 reason=excluded.reason, display_path=excluded.display_path, details=excluded.details,
+                 observed_at_us=excluded.observed_at_us''',
             (observation.metric, observation.target_id, observed_at, observation.value,
-             observation.reason, observation.display_path, details))
+             observation.reason, observation.display_path, details, observed_at_us))
 
     def _ensure_extras(self):
         columns = {row['name'] for row in self.conn.execute('PRAGMA table_info(latest)')}
         if 'details' not in columns:
             self.conn.execute('ALTER TABLE latest ADD COLUMN details TEXT')
+        if 'observed_at_us' not in columns:
+            self.conn.execute('ALTER TABLE latest ADD COLUMN observed_at_us INTEGER')
+        # Old writers UPSERT latest without observed_at_us. The trigger lives in
+        # the file so a rollback writer cannot leave a previous fraction behind,
+        # including a same-second rewrite that keeps observed_at unchanged.
+        self.conn.execute(_OBSERVED_AT_US_TRIGGER)
         self.conn.execute(
             '''CREATE TABLE IF NOT EXISTS volume_mounts(
                    target_id TEXT NOT NULL,

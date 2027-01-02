@@ -68,11 +68,13 @@ class ExtendedSources:
         self._disk_rates = RateBook()
         self._cores = CoreBook()
         self._clock = clock
+        self._sample_live_rates = False
         self._disk_hold = None
 
     def bind_clock(self, clock):
-        """Use the collector clock for disk sample stamps. Other groups keep ``at``."""
+        """Use the collector clock for disk, network and swap sample stamps."""
         self._clock = clock
+        self._sample_live_rates = clock is not None
 
     def hold_cores_window(self):
         """Remember the cores baseline before a sample that may fail to store."""
@@ -90,7 +92,8 @@ class ExtendedSources:
             if counters is None:
                 return ()
             sin, sout = counters
-            return swap_observations(self._rates, sin, sout, at)
+            rate_at, _, _ = self._rate_stamps(at)
+            return swap_observations(self._rates, sin, sout, rate_at)
         if group == 'cores':
             return core_observations(self._cores, _core_samples())
         if group == 'temperature':
@@ -110,17 +113,20 @@ class ExtendedSources:
             if group == 'disk':
                 return self.observe_disk(self.capture_disk(config, at))
             devices = _network_devices()
+            rate_at, sample_wall, sample_mono = self._rate_stamps(at)
             links = _linux_links()
             selected = _select(devices, config.network_include, lambda name: (
                 is_loopback(name) or _link_kind(links.get(name, {})) == 'veth'))
             # The census already applied the include rules, including loopback overrides.
-            points = network_observations(self._rates, selected, at, tuple(name for name, _ in selected))
+            points = network_observations(self._rates, selected, rate_at, tuple(name for name, _ in selected))
             points += _network_summaries(points, config, devices, links)
         except Exception:
             (self._disk_rates if group == 'disk' else self._rates).drop_absent(prefix, ())
             raise
         active = {item[0] for item in selected}
-        return CounterPoll(points, {name: name in active for name, _ in devices})
+        return CounterPoll(
+            points, {name: name in active for name, _ in devices}, (),
+            sample_wall, sample_mono)
 
     def capture_disk(self, config, at):
         """Read disk counters and stamp the sample. Do not touch the rate book.
@@ -177,6 +183,11 @@ class ExtendedSources:
             if cursor is None or cursor < previous_slot:
                 self._disk_rates.restore(state)
         self._disk_hold = (slot, self._disk_rates.snapshot())
+
+    def _rate_stamps(self, at):
+        # Direct callers supply their own time axis. The scheduler binds its
+        # clock explicitly for elapsed time between the actual counter reads.
+        return self._disk_stamps(at) if self._sample_live_rates else (at, None, None)
 
     def _disk_stamps(self, at):
         """Monotonic elapsed and wall time at the disk counter read.

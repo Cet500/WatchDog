@@ -27,6 +27,10 @@ class HostReading:
     swap_total: int | None = None
     swap_used: int | None = None
     swap_error: str | None = None
+    sampled_wall: float | None = None
+    cpu_sampled_wall: float | None = None
+    memory_sampled_wall: float | None = None
+    swap_sampled_wall: float | None = None
 
 
 @dataclass(frozen=True)
@@ -92,8 +96,13 @@ class PsutilHost:
     window, without another CPU read.
     """
 
-    def __init__(self):
+    def __init__(self, clock=None):
         self._cpu_baseline = None
+        self._clock = clock
+
+    def bind_clock(self, clock):
+        """Use the collector clock for the stamp taken right after each host group read."""
+        self._clock = clock
 
     def hold_cpu_window(self):
         """Remember the CPU baseline before a sample that may fail to store."""
@@ -112,8 +121,12 @@ class PsutilHost:
         wanted = {getattr(group, 'name', group) for group in groups}
         import psutil
         cpu_percent, cpu_ready, cpu_error = None, False, None
+        sampled_wall = None
+        cpu_sampled_wall = memory_sampled_wall = swap_sampled_wall = None
         if 'cpu' in wanted:
             cpu_percent, cpu_ready, cpu_error = self._sample_cpu(psutil)
+            cpu_sampled_wall = self._clock_wall()
+            sampled_wall = cpu_sampled_wall
         memory_total = memory_available = swap_total = swap_used = None
         memory_error = swap_error = None
         if 'memory' in wanted:
@@ -122,15 +135,36 @@ class PsutilHost:
                 memory_total, memory_available = int(memory.total), int(memory.available)
             except Exception:
                 memory_error = 'source_error'
+            memory_sampled_wall = self._clock_wall()
         if 'swap' in wanted:
             try:
                 swap = psutil.swap_memory()
                 swap_total, swap_used = int(swap.total), int(swap.used)
             except Exception:
                 swap_error = 'source_error'
+            swap_sampled_wall = self._clock_wall()
+        if sampled_wall is None:
+            sampled_wall = (
+                swap_sampled_wall if swap_sampled_wall is not None else memory_sampled_wall)
+        if sampled_wall is None:
+            sampled_wall = self._clock_wall()
         return HostReading(
             cpu_percent, cpu_ready, cpu_error, memory_total, memory_available, memory_error,
-            swap_total, swap_used, swap_error)
+            swap_total, swap_used, swap_error, sampled_wall,
+            cpu_sampled_wall, memory_sampled_wall, swap_sampled_wall)
+
+    def _clock_wall(self):
+        """Wall clock immediately after one host group read. None keeps the caller stamp."""
+        clock = self._clock
+        if clock is None:
+            return None
+        try:
+            wall = float(clock.wall())
+        except Exception:
+            return None
+        if not math.isfinite(wall):
+            return None
+        return wall
 
     def _sample_cpu(self, psutil):
         try:

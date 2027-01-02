@@ -6,7 +6,7 @@ from ..model import parse_stamp, utc_now
 from ..storage import connect_database
 from .compact import _page_series_join, _slot_case, _slot_numbers_sql
 from .config import PRODUCT_ID, SCHEMA_VERSION
-from .storage import MetricsStorageError, _kind
+from .storage import LATEST_PRECISE_SELECT, MetricsStorageError, _kind
 
 # Same future slack as the Core reader. Age comes from the observation clock.
 CLOCK_SKEW_SECONDS = 300
@@ -71,6 +71,37 @@ def read_series(path):
 
 def read_latest(path):
     return _rows(path, 'SELECT * FROM metrics_latest_v1 ORDER BY metric, target_id')
+
+
+def read_latest_precise(path):
+    """Latest v1 fields plus optional Unix microseconds.
+
+    ``observed_at`` is ISO UTC with six fractional digits when the stored
+    microsecond stamp is an integer of the same truncated second. Otherwise
+    the v1 seconds string is kept and ``observed_at_us`` is NULL.
+    ``read_latest`` keeps the v1 columns. Old databases without the column
+    and view are read in this same shape and are not written.
+    """
+    conn = _open(path)
+    try:
+        view = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='view' "
+            "AND name='metrics_latest_precise_v1'").fetchone()
+        if view:
+            sql = ('SELECT metric, target_id, display_path, observed_at, value, unit, '
+                   'reason, state, observed_at_us FROM metrics_latest_precise_v1 '
+                   'ORDER BY metric, target_id')
+        else:
+            columns = {row['name'] for row in conn.execute('PRAGMA table_info(latest)')}
+            if 'observed_at_us' in columns:
+                sql = f'SELECT * FROM ({LATEST_PRECISE_SELECT}) ORDER BY metric, target_id'
+            else:
+                sql = ('SELECT metric, target_id, display_path, observed_at, value, unit, '
+                       'reason, state, NULL AS observed_at_us FROM metrics_latest_v1 '
+                       'ORDER BY metric, target_id')
+        return [dict(row) for row in conn.execute(sql)]
+    finally:
+        conn.close()
 
 
 def read_latest_snapshot(path, now=None):

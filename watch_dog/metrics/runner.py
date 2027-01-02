@@ -1,13 +1,16 @@
 """Collection loop. Volume polls, SMART and rollup never run on the thread that samples CPU."""
+from pathlib import Path
+import math
 import sqlite3
 import threading
 import time
 
+from ..diagnostics import WriterDiagnostics
 from ..log import ObserverLog
 from .config import GROUPS, SERIES_BY_GROUP, effective_stages
 from .extended import ExtendedSources
-from .sources import HostReading, Observation, host_observations, plan_volume_observations, require_psutil
-from .storage import MetricsStorageError
+from .sources import Observation, host_observations, plan_volume_observations, require_psutil
+from .storage import MetricsStorageError, unix_microseconds
 
 _STORE_WRITE_ERRORS = (MetricsStorageError, sqlite3.Error)
 
@@ -59,6 +62,64 @@ class SystemClock:
         stop.wait(seconds)
 
 
+def _overdue_periods(mono, due, interval):
+    """Full missed periods of one planned group since its due instant."""
+    if interval <= 0:
+        return 0
+    late = mono - due
+    if late <= 0:
+        return 0
+    return int(late // interval)
+
+
+def _locked_writer_database(store):
+    """Database path of an open writer store that still holds its lock.
+
+    Dummy test stores without an open working database are ignored so a sidecar
+    is not created beside a missing journal.
+    """
+    try:
+        conn = getattr(store, 'conn', None)
+        lock = getattr(store, '_lock', None)
+        if conn is None or lock is None:
+            return None
+        if getattr(lock, 'file', None) is None:
+            return None
+        path = store.config.storage.path
+        path = Path(path)
+        if not path.is_file():
+            return None
+    except Exception:
+        return None
+    return path
+
+
+_WRITE_METHODS = ('commit_poll', 'commit_polls', 'rollup')
+
+
+class _StoreWrites:
+    """Count a failed outer store write once; nested calls stay on the original."""
+
+    def __init__(self, store, diag):
+        self._store = store
+        self._diag = diag
+
+    def __getattr__(self, name):
+        attr = getattr(self._store, name)
+        if name not in _WRITE_METHODS or not callable(attr):
+            return attr
+        diag = self._diag
+
+        def counted(*args, **kwargs):
+            try:
+                return attr(*args, **kwargs)
+            except Exception:
+                diag.write_error()
+                raise
+
+        return counted
+
+
 def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_pause=None, extended=None,
                 combine_fast=True):
     require_psutil(config)
@@ -66,23 +127,39 @@ def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_p
     bind = getattr(extended, 'bind_clock', None)
     if bind is not None:
         bind(clock)
+    bind_host = getattr(host, 'bind_clock', None)
+    if bind_host is not None:
+        bind_host(clock)
     log = log or ObserverLog(None)
     log_profile(config, log)
-    volume_job = _Job()
-    smart_job = _Job()
-    rollup_job = _Job()
+    with WriterDiagnostics(_locked_writer_database(store), 'metrics') as diag:
+        _run_metrics_schedule(
+            config, stop, host=host, volumes=volumes, clock=clock,
+            store=_StoreWrites(store, diag) if diag is not None else store,
+            log=log, rollup_pause=rollup_pause, extended=extended,
+            combine_fast=combine_fast, diag=diag)
+
+
+def _run_metrics_schedule(config, stop, *, host, volumes, clock, store, log, rollup_pause,
+                          extended, combine_fast, diag):
+    volume_job, smart_job, rollup_job = _Job(), _Job(), _Job()
     now = clock.monotonic()
     next_due = {group.name: now for group in config.groups if group.enabled}
     next_rollup = now
     while not stop.is_set():
         mono = clock.monotonic()
         wall = clock.wall()
+        skipped = 0
+        worked = False
         host_due = [
             group for group in config.groups
             if group.enabled and group.name in _HOST_GROUPS
             and mono + 1e-9 >= next_due.get(group.name, mono + 1)]
         if host_due:
-            _store_host_polls(store, host_due, host, wall, log)
+            worked = True
+            for group in host_due:
+                skipped += _overdue_periods(mono, next_due.get(group.name, mono), group.interval_seconds)
+            _store_host_polls(store, host_due, host, wall, log, clock=clock)
             for group in host_due:
                 next_due[group.name] = mono + group.interval_seconds
         if combine_fast:
@@ -94,6 +171,10 @@ def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_p
                     continue
                 due_fast.append(group)
             if due_fast:
+                worked = True
+                for group in due_fast:
+                    skipped += _overdue_periods(
+                        mono, next_due.get(group.name, mono), group.interval_seconds)
                 poll_fast_groups(store, due_fast, extended, config, wall, log, clock=clock)
                 for group in due_fast:
                     next_due[group.name] = mono + group.interval_seconds
@@ -103,25 +184,48 @@ def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_p
                     continue
                 if mono + 1e-9 < next_due.get(group.name, mono + 1):
                     continue
+                worked = True
+                skipped += _overdue_periods(
+                    mono, next_due.get(group.name, mono), group.interval_seconds)
                 _poll_extended(store, group, extended, config, wall, log, clock=clock)
                 next_due[group.name] = mono + group.interval_seconds
         volumes_group = config.group('volumes')
         if volumes_group.enabled and mono + 1e-9 >= next_due.get('volumes', mono + 1):
+            worked = True
+            skipped += _overdue_periods(
+                mono, next_due.get('volumes', mono), volumes_group.interval_seconds)
             slot = slot_to_sample(wall, volumes_group.interval_seconds, store.cursor('volumes'))
             next_due['volumes'] = mono + volumes_group.interval_seconds
             if slot is not None and not _start_volumes(
-                    volume_job, store, config, slot, wall, volumes, log):
-                store.commit_poll('volumes', slot, volumes_group.interval_seconds, int(wall), ())
+                    volume_job, store, config, slot, wall, volumes, log, clock=clock):
+                skipped += 1
+                store.commit_poll(
+                    'volumes', slot, volumes_group.interval_seconds, int(wall), (),
+                    observed_at_us=unix_microseconds(wall))
         smart_group = config.group('smart')
         if smart_group.enabled and mono + 1e-9 >= next_due.get('smart', mono + 1):
+            worked = True
+            skipped += _overdue_periods(
+                mono, next_due.get('smart', mono), smart_group.interval_seconds)
             slot = slot_to_sample(wall, smart_group.interval_seconds, store.cursor('smart'))
             next_due['smart'] = mono + smart_group.interval_seconds
             if slot is not None and not _start_smart(
-                    smart_job, store, config, slot, wall, extended, log):
-                store.commit_poll('smart', slot, smart_group.interval_seconds, int(wall), ())
+                    smart_job, store, config, slot, wall, extended, log, clock=clock):
+                skipped += 1
+                store.commit_poll(
+                    'smart', slot, smart_group.interval_seconds, int(wall), (),
+                    observed_at_us=unix_microseconds(wall))
         if not rollup_job.busy() and mono + 1e-9 >= next_rollup:
             rollup_job.start(lambda: _safe_rollup(store, clock, log, rollup_pause))
             next_rollup = mono + 5
+        if diag is not None:
+            if worked:
+                duration = clock.monotonic() - mono
+                if duration < 0:
+                    duration = 0.0
+                diag.cycle(duration, skipped=skipped)
+            else:
+                diag.heartbeat()
         delay = min(next_due.values(), default=mono + 5) - clock.monotonic()
         clock.sleep(0.2 if delay > 0.2 else max(delay, 0.01), stop)
     volume_job.join(1)
@@ -129,18 +233,18 @@ def run_metrics(config, stop, *, host, volumes, clock, store, log=None, rollup_p
     rollup_job.join(1)
 
 
-def _poll_host(store, groups, host, wall, log):
-    _store_host_polls(store, groups, host, wall, log)
+def _poll_host(store, groups, host, wall, log, clock=None):
+    _store_host_polls(store, groups, host, wall, log, clock=clock)
 
 
-def _store_host_polls(store, groups, host, wall, log):
+def _store_host_polls(store, groups, host, wall, log, clock=None):
     """Sample due host groups and keep the CPU window only after a stored CPU poll.
 
     The commit result is taken from the write attempt itself. The collector does
     not read the cursor or sample CPU again to confirm storage.
     """
     held, can_rewind = _hold_host_cpu(host)
-    polls = _host_polls(store, groups, host, wall, log)
+    polls = _host_polls(store, groups, host, wall, log, clock=clock)
     sampled_cpu = any(poll[0] == 'cpu' for poll in polls)
     stored = set()
     try:
@@ -176,7 +280,22 @@ def _rewind_cores(extended, held):
         rewind(held)
 
 
-def _host_polls(store, groups, host, wall, log):
+def _sample_wall(clock, wall, *stamps):
+    """Use a group stamp first, then a shared source stamp or the completion time."""
+    for stamp in stamps:
+        if type(stamp) in (float, int) and math.isfinite(stamp):
+            return stamp
+    if clock is not None:
+        try:
+            now = float(clock.wall())
+            if math.isfinite(now):
+                return now
+        except Exception:
+            pass
+    return wall
+
+
+def _host_polls(store, groups, host, wall, log, clock=None):
     due = []
     for group in groups:
         slot = slot_to_sample(wall, group.interval_seconds, store.cursor(group.name))
@@ -189,16 +308,21 @@ def _host_polls(store, groups, host, wall, log):
     except Exception:
         reading = None
         log.line('watch-dog-metrics: host sample failed')
-    observed = int(wall)
     polls = []
     for group, slot in due:
         if reading is None:
             observations = tuple(
                 Observation(metric, None, 'source_error') for metric in SERIES_BY_GROUP[group.name])
+            sample_wall = _sample_wall(clock, wall)
         else:
             wanted = set(SERIES_BY_GROUP[group.name])
             observations = tuple(item for item in host_observations(reading) if item.metric in wanted)
-        polls.append((group.name, slot, group.interval_seconds, observed, observations, {}))
+            sample_wall = _sample_wall(
+                clock, wall, getattr(reading, f'{group.name}_sampled_wall', None),
+                getattr(reading, 'sampled_wall', None))
+        polls.append((
+            group.name, slot, group.interval_seconds, int(sample_wall), observations,
+            {'observed_at_us': unix_microseconds(sample_wall)}))
     return polls
 
 
@@ -357,19 +481,6 @@ def _poll_extended(store, group, extended, config, wall, log, clock=None):
             _rewind_cores(extended, held)
 
 
-def _disk_wall(clock, wall):
-    """Wall clock at the disk poll. Cycle-start wall may have aged during host commit."""
-    if clock is None:
-        return wall
-    try:
-        sampled = float(clock.wall())
-    except Exception:
-        return wall
-    if sampled != sampled or sampled in (float('inf'), float('-inf')):
-        return wall
-    return sampled
-
-
 def _extended_poll(store, group, extended, config, wall, log, clock=None):
     if group.name == 'disk':
         return _disk_poll(store, group, extended, config, wall, log, clock=clock)
@@ -379,21 +490,25 @@ def _extended_poll(store, group, extended, config, wall, log, clock=None):
     counter_reader = getattr(extended, 'read_counters', None) if group.name == 'network' else None
     targets = {} if counter_reader is not None else None
     census_ok = True
+    sampled = None
     try:
         if counter_reader is None:
             observations = tuple(extended.read(group.name, config, wall))
         else:
             poll = counter_reader(group.name, config, wall)
             observations, targets = poll.observations, poll.targets
+            sampled = getattr(poll, 'sampled_wall', None)
     except Exception:
         census_ok = False
         observations = _extended_errors(group.name)
         log.line(f'watch-dog-metrics: {group.name} sample failed')
+    sample_wall = _sample_wall(clock, wall, sampled)
     return (
-        group.name, slot, group.interval_seconds, int(wall), observations, {
+        group.name, slot, group.interval_seconds, int(sample_wall), observations, {
             'census_ok': census_ok,
             'counter_targets': targets,
             'device_sightings': None,
+            'observed_at_us': unix_microseconds(sample_wall),
         })
 
 
@@ -418,7 +533,7 @@ def _disk_poll(store, group, extended, config, wall, log, clock=None):
         # Legacy readers update their own baseline during read_counters.
         # Avoid consuming a duplicate slot and pass a fresh timestamp.
         cursor = store.cursor(group.name)
-        wall = _disk_wall(clock, wall)
+        wall = _sample_wall(clock, wall)
         if slot_to_sample(wall, group.interval_seconds, cursor) is None:
             return None
     try:
@@ -428,14 +543,14 @@ def _disk_poll(store, group, extended, config, wall, log, clock=None):
             if sampled is not None:
                 sample_wall = sampled
             elif clock is not None:
-                sample_wall = _disk_wall(clock, wall)
+                sample_wall = _sample_wall(clock, wall)
         else:
             counter_reader = getattr(extended, 'read_counters', None)
             if counter_reader is None:
                 observations = tuple(extended.read(group.name, config, wall))
                 targets = None
                 if clock is not None:
-                    sample_wall = _disk_wall(clock, wall)
+                    sample_wall = _sample_wall(clock, wall)
             else:
                 poll = counter_reader(group.name, config, wall)
                 observations, targets = poll.observations, poll.targets
@@ -444,7 +559,7 @@ def _disk_poll(store, group, extended, config, wall, log, clock=None):
                 if sampled is not None:
                     sample_wall = sampled
                 elif clock is not None:
-                    sample_wall = _disk_wall(clock, wall)
+                    sample_wall = _sample_wall(clock, wall)
     except Exception:
         census_ok = False
         capture = None
@@ -453,7 +568,7 @@ def _disk_poll(store, group, extended, config, wall, log, clock=None):
         targets = {}
         log.line(f'watch-dog-metrics: {group.name} sample failed')
         if clock is not None:
-            sample_wall = _disk_wall(clock, sample_wall)
+            sample_wall = _sample_wall(clock, sample_wall)
     cursor = store.cursor(group.name)
     slot = slot_to_sample(sample_wall, group.interval_seconds, cursor)
     if slot is None:
@@ -479,6 +594,7 @@ def _disk_poll(store, group, extended, config, wall, log, clock=None):
             'census_ok': census_ok,
             'counter_targets': targets,
             'device_sightings': device_sightings,
+            'observed_at_us': unix_microseconds(sample_wall),
         })
 
 
@@ -511,7 +627,8 @@ def _commit_polls(store, polls, log, stored_out=None):
                 counter_targets=options.get('counter_targets'),
                 smart_targets=options.get('smart_targets'),
                 device_sightings=options.get('device_sightings'),
-                volume_placements=options.get('volume_placements'))
+                volume_placements=options.get('volume_placements'),
+                observed_at_us=options.get('observed_at_us'))
             stored.add(group)
         except MetricsStorageError:
             log.line(f'watch-dog-metrics: {group} sample was not stored')
@@ -540,7 +657,20 @@ def _extended_errors(group):
     return tuple(Observation(metric, None, 'source_error') for metric in SERIES_BY_GROUP[group])
 
 
-def _start_smart(job, store, config, slot, wall, extended, log):
+def _slow_sample_wall(clock, wall):
+    """Wall clock after a volumes/SMART read returns.
+
+    The slot stays the cycle slot chosen before the background job. The stored
+    observation time is the collector clock after that slow read, not the tick
+    start and not a guessed instant inside the wait. Without a clock the
+    caller stamp is kept.
+    """
+    if clock is None:
+        return wall
+    return _sample_wall(clock, wall)
+
+
+def _start_smart(job, store, config, slot, wall, extended, log, clock=None):
     interval = config.group('smart').interval_seconds
 
     def work():
@@ -559,20 +689,22 @@ def _start_smart(job, store, config, slot, wall, extended, log):
             observations = (Observation('smart.passed', None, 'source_error', 'host', 'smartctl'),)
             targets, census_ok = frozenset(), False
             log.line('watch-dog-metrics: smart sample failed')
+        sample_wall = _slow_sample_wall(clock, wall)
         denied = sum(point.metric == 'smart.passed' and point.reason == 'permission_denied'
                      for point in observations)
         if denied:
             log.line(f'watch-dog-metrics: smart permission_denied on {denied} device(s)')
         try:
-            store.commit_poll('smart', slot, interval, int(wall), observations,
-                              census_ok=census_ok, smart_targets=targets)
+            store.commit_poll('smart', slot, interval, int(sample_wall), observations,
+                              census_ok=census_ok, smart_targets=targets,
+                              observed_at_us=unix_microseconds(sample_wall))
         except _STORE_WRITE_ERRORS:
             log.line('watch-dog-metrics: smart sample was not stored')
 
     return job.start(work)
 
 
-def _start_volumes(job, store, config, slot, wall, volumes, log):
+def _start_volumes(job, store, config, slot, wall, volumes, log, clock=None):
     interval = config.group('volumes').interval_seconds
     include = config.volume_include
 
@@ -583,6 +715,7 @@ def _start_volumes(job, store, config, slot, wall, volumes, log):
             from .sources import VolumeCensus
             census = VolumeCensus(False, 'enumeration_failed', ())
             log.line('watch-dog-metrics: volume enumeration failed')
+        sample_wall = _slow_sample_wall(clock, wall)
         try:
             previous = store.volume_memory()
             known_mounts = store.mount_memory() if hasattr(store, 'mount_memory') else ()
@@ -592,8 +725,9 @@ def _start_volumes(job, store, config, slot, wall, volumes, log):
                 placements = tuple(
                     (item.target_id, item.mount_points, item.holder) for item in census.volumes)
             store.commit_poll(
-                'volumes', slot, interval, int(wall), observations,
-                census_ok=census.ok, volume_placements=placements)
+                'volumes', slot, interval, int(sample_wall), observations,
+                census_ok=census.ok, volume_placements=placements,
+                observed_at_us=unix_microseconds(sample_wall))
         except _STORE_WRITE_ERRORS:
             log.line('watch-dog-metrics: volume sample was not stored')
 
