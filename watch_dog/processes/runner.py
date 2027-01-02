@@ -541,7 +541,8 @@ class _PresencePump:
                 self.ready = True
                 self.attempts = 0
                 if walk_ok:
-                    self._close_gap(now)
+                    # _sync published the walk's observation time before returning.
+                    self._close_gap(self.last_heartbeat)
             else:
                 detail = getattr(self.source, 'detail', None) or 'event_source_unavailable'
                 self.next_retry = clock.monotonic() + min(30, 2 ** min(self.attempts, 4))

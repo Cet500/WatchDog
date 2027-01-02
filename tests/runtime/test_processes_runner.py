@@ -465,22 +465,25 @@ interval_seconds = 600
 enabled = false
 ''')
         calls = {'walk': 0}
+        clock = _Clock()
 
         class Host:
             def list_processes(self, timeout):
                 calls['walk'] += 1
+                if calls['walk'] == 2:
+                    clock.now = 1_000_002
                 return ProcessList('ok', (ProcessFact(1, 10, 'init'),), True)
 
         store = ProcessesStore(config)
         self.addCleanup(store.close)
         run_processes(
             config, threading.Event(), host=Host(), services=_Idle(), docker=_Idle(),
-            clock=_Clock(), store=store, inline=True, presence=_Lossy())
+            clock=clock, store=store, inline=True, presence=_Lossy())
         self.assertEqual(calls['walk'], 2)
         gaps = read_gaps(store.config.storage.path)
         self.assertEqual(len(gaps), 1)
         self.assertEqual(gaps[0]['reason'], 'event_loss')
-        self.assertIsNotNone(gaps[0]['ended_unix'])
+        self.assertEqual(gaps[0]['ended_unix'], 1_000_002)
 
     def test_a_partial_recovery_walk_leaves_the_gap_open(self):
         config = self.config('''
@@ -572,6 +575,39 @@ enabled = false
         absent = next(row for row in read_events(path, limit=100) if row['pid'] == 8 and row['event_type'] == 'absent')
         self.assertGreater(absent['observed_unix'], gaps[0]['started_unix'])
         self.assertLessEqual(absent['observed_unix'], gaps[0]['ended_unix'])
+
+    def test_restart_gap_ends_at_observation_even_if_sqlite_commits_later(self):
+        config = self.config('''
+project_id = "restart-time"
+[tracked]
+enabled = false
+[census]
+mode = "subscriber"
+[docker]
+enabled = false
+''')
+        clock = _ManualClock()
+        clock.now = 100.8
+
+        class Host:
+            def list_processes(self, timeout):
+                clock.now = 101.1
+                return ProcessList('ok', (ProcessFact(7, 70, 'alive'),))
+
+        def delay_scan_commit():
+            if clock.now == 101.1:
+                clock.now = 103
+
+        with ProcessesStore(config) as store:
+            store.publish_presence(99, (), state='ok', heartbeat=True)
+            store.before_commit = delay_scan_commit
+            pump = _PresencePump(config, Host(), store, PresenceBook(), _Feed(),
+                                 threading.Event(), _Quiet())
+            pump.turn(clock, threading.Event())
+            gap, = read_gaps(config.storage.path)
+            self.assertEqual((gap['started_unix'], gap['ended_unix']), (99, 101))
+            polls = read_sources(config.storage.path, source='presence')
+            self.assertEqual((polls[-1]['state'], polls[-1]['observed_unix']), ('ok', 101))
 
     def test_restart_with_the_same_processes_adds_no_presence_events(self):
         text = '''
