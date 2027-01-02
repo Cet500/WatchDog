@@ -81,8 +81,18 @@ def check_collector_config(module, explicit):
 
 
 def main(argv=None):
+    from .diagnostic_cli import (
+        add_diagnostics_parser, add_version_parser, cli_build_info,
+        add_version_flag, emit_diagnostics, emit_version,
+        format_diagnostics_text,
+    )
+    from .diagnostics import read_diagnostics
     parser=argparse.ArgumentParser(prog='watch-dog',description='Independent service observer')
+    add_version_flag(parser, 'core')
     subs=parser.add_subparsers(dest='command',required=True)
+    add_version_parser(subs)
+    add_diagnostics_parser(
+        subs, config_help='TOML path (default: .watch-dog-config or watch-dog.toml in the current directory)')
     subs.add_parser('config-catalog', help='list supported TOML settings as JSON')
     edit = subs.add_parser('config-edit', help='edit an existing TOML configuration in the terminal')
     edit.add_argument('module', nargs='?', choices=('core', 'metrics', 'processes'), default='core',
@@ -111,6 +121,8 @@ def main(argv=None):
         if name=='status':
             p.add_argument('--compact', action='store_true',
                            help='current checks as watch_dog.compact JSON without detail')
+            p.add_argument('--diagnostics', action='store_true',
+                           help='include collector writer diagnostics; JSON adds a diagnostics key')
         if name=='history':
             p.add_argument('--check'); p.add_argument('--since'); p.add_argument('--until')
             p.add_argument('--limit',type=int,default=1000); p.add_argument('--before-id',type=int)
@@ -143,6 +155,15 @@ def main(argv=None):
             print(f'configuration/input error: {exc}', file=sys.stderr)
             return 2
     try:
+        if args.command == 'version':
+            return emit_version('core', args.json)
+        if args.command == 'diagnostics':
+            if args.database is not None:
+                database = args.database
+            else:
+                config_path = args.config if args.config is not None else default_config_path()
+                database = load_config(config_path, require_runtime=False).journal_path
+            return emit_diagnostics(database, 'core', args.json)
         if args.command=='import-legacy':
             from .legacy import import_legacy
             out=import_legacy(args.source,args.target,project_id=args.project,source_id=args.source_id,
@@ -165,7 +186,19 @@ def main(argv=None):
         if args.command=='config-check':
             out={'valid':True,'project_id':config.project_id,'checks':len(config.checks)}
         elif args.command=='status':
+            if args.compact and args.diagnostics:
+                raise ConfigError('--compact and --diagnostics cannot be combined')
             out=compact_snapshot(config) if args.compact else read_snapshot(config)
+            diagnostics = None
+            if args.diagnostics:
+                try:
+                    diagnostics = read_diagnostics(config.journal_path, 'core')
+                except Exception:
+                    print('collector diagnostics could not be read', file=sys.stderr)
+                    return 3
+                if args.json:
+                    out = dict(out)
+                    out['diagnostics'] = diagnostics
             if out['journal_state']!='ready': exitcode=3
         elif args.command=='history':
             out=read_history(config.journal_path,args.check,parse_stamp(args.since) if args.since else None,parse_stamp(args.until) if args.until else None,args.limit,args.before_id)
@@ -202,6 +235,13 @@ def main(argv=None):
             for item in out['checks']:
                 r=item['last_result']
                 print(f"{item['check_id']}: {item['observation_state']}"+(f" / {r['status']} / {r['reason_code']} / {r['detail']}" if r else ''))
+            if diagnostics is not None:
+                try:
+                    cli_info = cli_build_info()
+                except Exception:
+                    print('CLI build information could not be read', file=sys.stderr)
+                    return 3
+                print(format_diagnostics_text(diagnostics, cli_info), end='')
         else:
             print(json.dumps(out,ensure_ascii=False,indent=2,allow_nan=False))
         return exitcode

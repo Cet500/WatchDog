@@ -20,8 +20,16 @@ def _export(args, database):
 
 
 def main(argv=None):
+    from ..diagnostic_cli import (
+        add_diagnostics_parser, add_version_parser, add_version_flag,
+        emit_diagnostics, emit_version,
+    )
     parser = argparse.ArgumentParser(prog='watch-dog-metrics', description='Host metrics collector')
+    add_version_flag(parser, 'metrics')
     commands = parser.add_subparsers(dest='command', required=True)
+    add_version_parser(commands)
+    add_diagnostics_parser(
+        commands, config_help='TOML path (default: watch-dog-metrics.toml in the current directory)')
     run = commands.add_parser('run')
     run.add_argument('--config', type=Path)
     export = commands.add_parser('export')
@@ -32,6 +40,19 @@ def main(argv=None):
     export.add_argument('--instance', required=True)
     export.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
+    if args.command == 'version':
+        return emit_version('metrics', args.json)
+    if args.command == 'diagnostics':
+        try:
+            if args.database is not None:
+                database = args.database
+            else:
+                path = args.config if args.config is not None else default_metrics_config_path()
+                database = load_metrics_config(path).storage.path
+        except MetricsConfigError as exc:
+            print(f'configuration/input error: {exc}', file=sys.stderr)
+            return 2
+        return emit_diagnostics(database, 'metrics', args.json)
     if args.command == 'export':
         return _export(args, 'metrics')
     try:
