@@ -82,3 +82,14 @@ PASS требует нового проверенного MainPID и роста 
 При подключении к проекту отдельно проверяют его TLS/mTLS, прикладные фильтры, права и нагрузку.
 
 Текущие подтверждённые результаты и точные итоговые пути артефактов: [состояние](progress.md). На Windows у SQLite при старте после аварийного выхода writer возможен временный IOERR_TRUNCATE: применяется только точечный ограниченный retry открытия, а не сокрытие дисковых ошибок или изменение схемы хранения.
+
+## Локальная проверка диагностики
+
+Из корня клона запустите проверки версии, статуса, времени измерения и совместимости старой базы.
+
+```bash
+uv run --locked --all-extras --group dev python -m unittest discover -s tests/unit -p "test_diagnostics*.py"
+uv run --locked --all-extras --group dev python -m unittest tests.unit.test_build_info tests.unit.test_metrics_precise_view tests.unit.test_metrics_timestamp_sampling tests.unit.test_metrics_timestamp_errors tests.unit.test_metrics_timestamp_upgrade tests.unit.test_metrics_host_timestamps tests.unit.test_metrics_rate_timestamps
+```
+
+Пример с двумя терминалами и ожидаемые состояния приведены в [руководстве](diagnostics.md). Для проверки аварийного завершения используйте отдельный временный экземпляр с собственной SQLite. До запуска сохраните путь к ней, после запуска сверьте PID и `writer.started_at`. Сразу после принудительной остановки допустим `fresh`. Спустя более 180 секунд с последнего `updated_at` ожидается `stale`. После перезапуска проверьте новый `started_at` и рост `cycles`. Завершите пробный экземпляр штатно, проверьте `stopped` и `PRAGMA integrity_check` на его базе.

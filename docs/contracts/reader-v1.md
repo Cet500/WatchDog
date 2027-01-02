@@ -77,6 +77,10 @@ with connections['watchdog_log'].cursor() as cursor:
 
 Права фактических пользователей на SQLite/WAL нужно проверить при Linux-внедрении. Не давать всему серверу write-доступ к state-dir. CLI status/history используют режим reader без проверки секретов/драйверов; config-check/once/run проверяют runtime-зависимости.
 
+## Диагностика процесса Core
+
+`status --diagnostics --json` добавляет к полному снимку ключ `diagnostics` со [схемой самодиагностики](../diagnostics.md). У штатного `status --json`, `status --compact` и `read_snapshot` набор полей прежний. Ключ доступен только при явном запросе и несовместим с `--compact`. Состояние публикации сборщика и свежесть конкретной проверки оцениваются отдельно.
+
 ## Клиент панели
 
 [Пример с компактным JSON, публикацией файла и обработкой ошибок](../integrations/admin-panel.md).

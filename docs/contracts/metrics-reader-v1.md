@@ -58,6 +58,42 @@ points = read_history(
 
 `read_latest` и `read_latest_details` по-прежнему отдают сохранённый вердикт сборщика: `state` остаётся `ok` / `unavailable` / `unknown`, поля `observation_state` у них нет. Старый клиент эти функции не меняет. `read_latest_snapshot(path, now=None)` читает периоды рядов и последние значения в одной отложенной транзакции и добавляет `age_seconds`, `interval_seconds`, `freshness_limit_seconds` и `observation_state`. Возраст считается от `observed_at` этой строки, не от часа UTC и не от соседнего ряда. Порог свежести — `max(период, 3 × период)`: два пропущенных опроса ещё текущие. `observation_state`: `fresh`, `stale`, `missing`, `disabled`, `clock_invalid`. Исторический `ok` при `stale` не означает текущий успех. Остановка одного `target_id` не делает свежими или устаревшими остальные цели той же метрики. Метка более чем на 300 секунд в будущем — `clock_invalid`; небольшой уход вперёд в пределах этого допуска остаётся `fresh`. Нет `observed_at` — `missing`. Наивное `now` и неразборчивая метка — `clock_invalid`. Если период ряда неизвестен, читатель не подставляет 1 секунду: `interval_seconds` и `freshness_limit_seconds` пустые, `observation_state` не равен `fresh`. Свежая строка с причиной `excluded` даёт `disabled`; устаревшее исключение даёт `stale`. Visual берёт этот снимок целиком и не показывает `stale`, `missing` и `clock_invalid` как текущий зелёный OK. Динамические цели CPU, томов и носителей сохраняют свои `target_id` и `metadata`.
 
+## Время последнего измерения
+
+В `metrics_latest_v1` и `metrics_latest_details_v1` поле `observed_at` сохраняет формат UTC до целых секунд. Для сверки опросов с независимым источником используйте `metrics_latest_precise_v1`. Оно содержит те же поля, что `metrics_latest_v1`, и дополнительное `observed_at_us`. Значение и время относятся к одной строке одного запроса.
+
+```sql
+SELECT metric, target_id, observed_at, observed_at_us, value, state
+FROM metrics_latest_precise_v1
+WHERE metric = 'cpu.utilization' AND target_id = 'host';
+```
+
+При известном времени `observed_at` выглядит как `2027-01-02T00:00:00.123456Z`, а `observed_at_us` хранит целое число микросекунд от начала эпохи Unix. Известная нулевая доля секунды отображается как `.000000Z`. Если точное время неизвестно, возвращаются строка с исходной точностью до секунды и `NULL`. Микросекунды задают формат, разрешение часов и самого источника может быть грубее.
+
+Проверить наличие представления можно через `SELECT name FROM sqlite_master WHERE type='view' AND name='metrics_latest_precise_v1'`. В старой базе запрос к нему недоступен до первого запуска обновлённого сборщика. Python-функция умеет читать обе версии.
+
+```python
+from watch_dog.metrics.reader import read_latest_precise
+
+def latest_cpu(path):
+    return next((row for row in read_latest_precise(path)
+                 if row["metric"] == "cpu.utilization" and row["target_id"] == "host"), None)
+
+def elapsed_seconds(previous, current):
+    if not previous or not current:
+        return None
+    start, end = previous["observed_at_us"], current["observed_at_us"]
+    if start is None or end is None or end <= start:
+        return None
+    return (end - start) / 1_000_000
+```
+
+Сохраните строку и повторите чтение после следующего опроса. Для сравнения проверьте `state = 'ok'` у обеих строк и непрерывность запуска. Одинаковая метка означает, что новую точку отличить нельзя. Если читатель пропустил опросы или системные часы перевели, разность меток не даёт длительность одного окна CPU. Подробности расчёта приведены в [разделе CPU](#cpu).
+
+Для CPU фиксируется момент чтения `cpu_times()`. У памяти и swap свои метки. Задержка последующей записи в SQLite их не сдвигает. Сборщик рассчитывает скорости сети и обмена со swap по монотонным часам при чтении счётчиков. Время наблюдения публикуется по системным часам UTC. Границы исторических окон остаются целочисленными. Восстановить из агрегата микросекунды каждого старого опроса нельзя.
+
+При обновлении добавляются допускающее `NULL` поле последней точки, представление и триггер защиты при откате. При записи прежним сборщиком предыдущая дробная часть обнуляется до `NULL`, даже если целая секунда совпала. Историю и расписание переносить не нужно.
+
 ## Ряды
 
 | metric | unit | target_id |
