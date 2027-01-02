@@ -412,7 +412,12 @@ class CoreStatusTests(unittest.TestCase):
         info = json.loads(json_text)
         self.assertEqual(info['client'], 'core')
         expected = ' '.join(filter(None, (info['version'], info['git_commit'])))
-        self.assertEqual(version_text.strip(), expected + (' (dirty)' if info['dirty'] else ''))
+        short_code, short_text, short_err = self.invoke('--version')
+        self.assertEqual(short_code, 0, short_err)
+        self.assertEqual(short_text, expected + (' (dirty)' if info['dirty'] else '') + '\n')
+        self.assertIn(f"WatchDog {info['version']}\n", version_text)
+        self.assertIn(f"Core {info['component_version']}", ' '.join(version_text.split()))
+        self.assertEqual(info['component_version'], info['components']['core']['version'])
         self.assertNotIn('writer build', version_text)
 
         conflict = self.invoke(

@@ -6,13 +6,15 @@ import re
 import threading
 import tomllib
 
+from ..versions import COMPONENTS
+
 
 class MetricsConfigError(ValueError):
     pass
 
 
 PRODUCT_ID = 'watch-dog-metrics'
-SCHEMA_VERSION = '1'
+SCHEMA_VERSION = COMPONENTS['metrics']['storage_schema']
 # SATA PHY event log identifiers defined by the specification. Vendor ids are omitted.
 SMART_PHY_IDS = (
     0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007,

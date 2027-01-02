@@ -13,6 +13,7 @@ import time
 
 from . import __version__
 from .model import parse_stamp, stamp, utc_now
+from .versions import collector_versions
 
 SCHEMA = 'watch_dog.diagnostics.v1'
 COLLECTORS = frozenset(('core', 'metrics', 'processes'))
@@ -211,6 +212,19 @@ def _parse_writer(writer):
     pid, started = writer.get('pid'), writer.get('started_at')
     if not valid_version(version):
         raise ValueError('version')
+    # Older v1 snapshots have no component metadata. Never fill gaps from
+    # the reading CLI, which may have been upgraded since the writer started.
+    component = writer.get('component_version')
+    storage = writer.get('storage_schema')
+    reader = writer.get('reader_contract')
+    if component is not None and not (
+        valid_version(component) and re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', component)
+    ):
+        raise ValueError('component_version')
+    if storage is not None and (type(storage) is not str or not re.fullmatch(r'[0-9]{1,16}', storage)):
+        raise ValueError('storage_schema')
+    if reader is not None and (type(reader) is not str or not re.fullmatch(r'v[0-9]{1,16}', reader)):
+        raise ValueError('reader_contract')
     if commit is not None:
         if type(commit) is not str or _HEX.fullmatch(commit) is None:
             raise ValueError('git_commit')
@@ -224,6 +238,7 @@ def _parse_writer(writer):
     started_at = _stamp_field(started)
     return {
         'version': version, 'git_commit': commit, 'source': source, 'dirty': dirty,
+        'component_version': component, 'storage_schema': storage, 'reader_contract': reader,
         'pid': pid, 'started_at': stamp(started_at),
     }, started_at
 
@@ -399,6 +414,7 @@ class Diagnostics:
             self._writer = {
                 'version': build['version'], 'git_commit': build['git_commit'],
                 'source': build['source'], 'dirty': build['dirty'],
+                **collector_versions(self.collector),
                 'pid': os.getpid(), 'started_at': self._started_at,
             }
             self._status = 'running'

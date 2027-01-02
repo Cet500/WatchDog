@@ -25,14 +25,19 @@ disk: fresh / ok / space_ok / free_bytes=214885048320; free_pct=21.5
 
 ## Версия и диагностика
 
-Первая команда показывает установленную версию CLI. Вторая читает снимок работающего сборщика Core. После `once` ожидается `missing`, снимки публикует `run`.
+`version` показывает версию WatchDog, коммит и таблицу компонентов. Для короткого ответа в одну строку используйте `--version`. Если уже настроили окружение со всеми дополнениями, замените `--locked --no-dev` на `--no-sync`.
 
 ```bash
+uv run --locked --no-dev -m watch_dog version
 uv run --locked --no-dev -m watch_dog version --json
 uv run --locked --no-dev -m watch_dog diagnostics --config examples/watch-dog.toml --json
 ```
 
-В [руководстве по диагностике](docs/diagnostics.md) разобраны SHA запущенной службы, длительность циклов, пропуски и ошибки записи. Для проверки частоты CPU доступно [время до микросекунд](docs/contracts/metrics-reader-v1.md#время-последнего-измерения).
+После обновления сравните `component_version` у клиента с `writer.component_version` у работающего сборщика. В чистом примере после `once` ожидается `state=missing`. Снимки публикует `run`.
+
+- [Как читать версии и решать, что обновить](docs/versioning.md)
+- [Диагностика запущенной службы, пропуски и ошибки записи](docs/diagnostics.md)
+- [Как проверить частоту CPU по времени до микросекунд](docs/contracts/metrics-reader-v1.md#время-последнего-измерения)
 
 ## Просмотр в терминале
 

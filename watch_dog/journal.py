@@ -4,13 +4,14 @@ import sqlite3
 from .config import check_period, freshness_limit
 from .model import stamp, parse_stamp
 from .storage import connect_database
+from .versions import COMPONENTS
 
 
 class JournalError(RuntimeError):
     pass
 
 
-SCHEMA_VERSION = '5'
+SCHEMA_VERSION = COMPONENTS['core']['storage_schema']
 READABLE_SCHEMAS = {'1', '2', '3', '4', '5'}
 DURATION_COLUMNS = (
     'duration_min_ms', 'duration_max_ms', 'duration_sum_ms', 'duration_min_at', 'duration_max_at',

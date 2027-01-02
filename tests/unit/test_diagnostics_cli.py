@@ -13,9 +13,10 @@ import unittest
 
 import watch_dog
 from watch_dog.cli import main as core_main
-from watch_dog.diagnostics import read_diagnostics
+from watch_dog.diagnostics import Diagnostics, read_diagnostics
 from watch_dog.metrics.__main__ import main as metrics_main
 from watch_dog.processes.__main__ import main as processes_main
+from watch_dog.versions import COMPONENTS
 
 
 CLI_SHA = 'a' * 40
@@ -37,7 +38,7 @@ SNAPSHOT_KEYS = {
     'schema', 'collector', 'state', 'writer', 'updated_at', 'uptime_seconds',
     'cycles', 'skipped_intervals', 'write_errors', 'duration_ms',
 }
-VERSION_KEYS = {'version', 'git_commit', 'source', 'dirty', 'client'}
+VERSION_KEYS = {'version', 'git_commit', 'source', 'dirty', 'client', 'component_version', 'components'}
 READ_LOOPS = 12
 READ_THREADS = 4
 
@@ -165,17 +166,24 @@ class CliTests(unittest.TestCase):
                 with self.subTest(client=client):
                     code, text, err = self.invoke(main, 'version')
                     self.assertEqual(code, 0, err)
-                    self.assertEqual(text, f'0.1.0-cli {CLI_SHA}\n')
-                    self.assertEqual(text.count('\n'), 1)
+                    self.assertIn('WatchDog 0.1.0-cli\n', text)
+                    self.assertIn(CLI_SHA, text)
+                    self.assertIn(f'Client: {client}\n', text)
                     self.assertNotIn('0.0.8-writer', text)
                     flag_code, flag_text, flag_err = self.invoke(main, '--version')
                     self.assertEqual(flag_code, 0, flag_err)
-                    self.assertEqual(flag_text, text)
+                    self.assertEqual(flag_text, f'0.1.0-cli {CLI_SHA}\n')
                     json_code, json_text, json_err = self.invoke(main, 'version', '--json')
                     self.assertEqual(json_code, 0, json_err)
                     payload = json.loads(json_text)
                     self.assertEqual(set(payload), VERSION_KEYS)
                     self.assertEqual(payload['client'], client)
+                    components = payload['components']
+                    self.assertEqual(set(components), {'core', 'metrics', 'processes', 'visual', 'config_editor'})
+                    self.assertEqual(payload['component_version'], components[client]['version'])
+                    for key, name in (('core', 'Core'), ('metrics', 'Metrics'), ('processes', 'Processes'),
+                                      ('visual', 'Visual'), ('config_editor', 'Config Editor')):
+                        self.assertIn(f"{name} {components[key]['version']}", ' '.join(text.split()))
                     for key, value in CLI_BUILD.items():
                         self.assertEqual(payload[key], value)
                     self.assertNotIn('writer', payload)
@@ -208,6 +216,76 @@ class CliTests(unittest.TestCase):
         code, text, err = self.invoke(core_main, '--version')
         self.assertEqual(code, 0, err)
         self.assertEqual(text, '0.1.0-cli\n')
+        code, text, err = self.invoke(core_main, 'version')
+        self.assertEqual(code, 0, err)
+        self.assertIn('Build: unknown (package)', text)
+
+    def test_components_and_reader_contracts_are_explicit_even_in_a_dirty_checkout(self):
+        self.patch_cli_build({**CLI_BUILD, 'dirty': True})
+        code, text, err = self.invoke(metrics_main, 'version')
+        self.assertEqual(code, 0, err)
+        self.assertIn('(dirty)', text)
+        self.assertIn('Storage', text)
+        self.assertIn('Reader', text)
+        payload = json.loads(self.invoke(metrics_main, 'version', '--json')[1])
+        self.assertIs(payload['dirty'], True)
+        for component, schema in (('core', '5'), ('metrics', '1'), ('processes', '1')):
+            row = payload['components'][component]
+            self.assertEqual(row['storage_schema'], schema)
+            self.assertEqual(row['reader_contract'], 'v1')
+            self.assertNotEqual(row['version'], CLI_BUILD['version'])
+        for component in ('visual', 'config_editor'):
+            self.assertEqual(set(payload['components'][component]), {'version'})
+
+    def test_writer_component_info_is_read_from_its_own_snapshot(self):
+        self.patch_cli_build()
+        for client, main, _, _ in CLIENTS:
+            with self.subTest(client=client):
+                db = self.expected_db(client)
+                writer = write_snapshot(db, client)['writer']
+                writer.update(component_version='7.4.3', storage_schema='77', reader_contract='v8')
+                write_snapshot(db, client, writer=writer)
+                code, text, err = self.invoke(main, 'diagnostics', '--database', db)
+                self.assertEqual(code, 0, err)
+                self.assertIn('writer component: 7.4.3', text)
+                self.assertIn('storage schema: 77', text)
+                self.assertIn('reader contract: v8', text)
+                self.assertNotIn('CLI component: 7.4.3', text)
+                data = json.loads(self.invoke(main, 'diagnostics', '--database', db, '--json')[1])
+                self.assertEqual(data['writer'], writer)
+        self.assert_no_storage()
+
+    def test_writer_keeps_its_own_component_version_across_a_partial_update(self):
+        self.patch_cli_build()
+        for index, (client, main, _, _) in enumerate(CLIENTS, 1):
+            with self.subTest(client=client):
+                db = self.expected_db(client)
+                version = f'3.{index}.0'
+                with patch.dict(COMPONENTS[client], version=version):
+                    with Diagnostics(db, client) as diag:
+                        COMPONENTS[client]['version'] = '4.0.0'
+                        diag.cycle(0.01)
+                        live = self.invoke(main, 'diagnostics', '--database', db, '--json')
+                        current = self.invoke(main, 'version', '--json')
+                        self.assertEqual(json.loads(current[1])['component_version'], '4.0.0')
+                        self.assertEqual(json.loads(live[1])['writer']['component_version'], version)
+                stopped = read_diagnostics(db, client)
+                self.assertEqual(stopped['state'], 'stopped')
+                self.assertEqual(stopped['writer']['component_version'], version)
+        self.assert_no_storage()
+
+    def test_invalid_writer_component_fields_do_not_leak_into_diagnostics(self):
+        db = self.expected_db('core')
+        for key, value in (('component_version', '1.2.3\n' + SECRET), ('component_version', []),
+                           ('component_version', SECRET),
+                           ('storage_schema', '../' + SECRET), ('reader_contract', False)):
+            with self.subTest(key=key):
+                writer = write_snapshot(db, 'core')['writer']
+                write_snapshot(db, 'core', writer={**writer, key: value})
+                code, text, err = self.invoke(core_main, 'diagnostics', '--database', db, '--json')
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(text)['state'], 'invalid')
+                self.assert_clean_text(text, err)
 
     def test_version_flag_cannot_start_a_following_command(self):
         self.patch_cli_build()
@@ -287,6 +365,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(set(payload['duration_ms']), {'last', 'mean', 'max', 'p95'})
         self.assertEqual(payload['duration_ms']['p95'], 9.001)
         self.assertEqual(payload['writer']['version'], '0.0.8-writer')
+        for field in ('component_version', 'storage_schema', 'reader_contract'):
+            self.assertIsNone(payload['writer'][field])
         self.assertNotIn('client', payload)
         self.assertNotIn('CLI', text)
         self.assert_clean_text(text, err)
@@ -299,6 +379,7 @@ class CliTests(unittest.TestCase):
                 self.assertIn(f'CLI: 0.1.0-cli {CLI_SHA}', text)
                 self.assertIn(f'collector {client}: fresh', text)
                 self.assertIn(f'writer: 0.0.8-writer {WRITER_SHA}', text)
+                self.assertIn('writer component: unknown', text)
                 self.assertIn('pid: 4242', text)
                 self.assertIn('uptime: 12.3 s', text)
                 self.assertIn(

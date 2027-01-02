@@ -15,13 +15,16 @@ WRITER_SHA = 'b' * 40
 OTHER_SHA = 'c' * 40
 MISSING_PROBE_ENV = 'WATCHDOG_CLIACCEPT_PROBE'
 SUBPROCESS_TIMEOUT = 20
-VERSION_KEYS = {'version', 'git_commit', 'source', 'dirty', 'client'}
+VERSION_KEYS = {'version', 'git_commit', 'source', 'dirty', 'client', 'component_version', 'components'}
 DIAG_KEYS = {
     'schema', 'collector', 'state', 'writer', 'updated_at',
     'uptime_seconds', 'cycles', 'skipped_intervals', 'write_errors',
     'duration_ms',
 }
-WRITER_KEYS = {'version', 'git_commit', 'source', 'dirty', 'pid', 'started_at'}
+WRITER_KEYS = {
+    'version', 'git_commit', 'source', 'dirty', 'pid', 'started_at',
+    'component_version', 'storage_schema', 'reader_contract',
+}
 CLIENTS = (
     ('core', 'watch_dog', 'watch-dog.toml', 'journal.sqlite3'),
     ('metrics', 'watch_dog.metrics', 'watch-dog-metrics.toml', 'metrics.sqlite3'),
@@ -195,6 +198,10 @@ class CliPackageTests(unittest.TestCase):
         self.assertEqual(writer['source'], 'build_sha')
         self.assertIsNone(writer['dirty'])
         self.assertEqual(writer['version'], __version__)
+        from watch_dog.versions import COMPONENTS
+        self.assertEqual(writer['component_version'], COMPONENTS[collector]['version'])
+        self.assertEqual(writer['storage_schema'], COMPONENTS[collector]['storage_schema'])
+        self.assertEqual(writer['reader_contract'], COMPONENTS[collector]['reader_contract'])
         self.assertIsInstance(writer['pid'], int)
         self.assertGreater(writer['pid'], 0)
         self.assertNotEqual(writer['git_commit'], CLI_SHA)
@@ -213,7 +220,11 @@ class CliPackageTests(unittest.TestCase):
             with self.subTest(client=client):
                 out = self.run_cli(module, ['version', '--json'], sha=CLI_SHA)
                 self.assertEqual(out.returncode, 0, out.stderr)
-                self.assertEqual(json.loads(out.stdout), {
+                payload = json.loads(out.stdout)
+                self.assertEqual(set(payload), VERSION_KEYS)
+                components = payload.pop('components')
+                self.assertEqual(payload.pop('component_version'), components[client]['version'])
+                self.assertEqual(payload, {
                     'version': __version__, 'client': client, 'git_commit': OTHER_SHA,
                     'source': 'archive', 'dirty': None,
                 })
@@ -235,8 +246,9 @@ class CliPackageTests(unittest.TestCase):
                 named = self.run_cli(module, ['version'], sha=CLI_SHA)
                 self.assertEqual(flagged.returncode, 0, flagged.stderr)
                 self.assertEqual(named.returncode, 0, named.stderr)
-                self.assertEqual(flagged.stdout, named.stdout)
-                self.assertEqual(named.stdout.strip(), f"{packaged['version']} {CLI_SHA}")
+                self.assertEqual(flagged.stdout.strip(), f"{packaged['version']} {CLI_SHA}")
+                self.assertIn(f"WatchDog {packaged['version']}\n", named.stdout)
+                self.assertIn('Config Editor', named.stdout)
                 self.assertIn(CLI_SHA, named.stdout)
 
                 marked = self.run_cli(module, ['version', '--json'], sha=CLI_SHA)

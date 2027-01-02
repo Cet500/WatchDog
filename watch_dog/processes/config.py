@@ -8,13 +8,15 @@ import sys
 import threading
 import tomllib
 
+from ..versions import COMPONENTS
+
 
 class ProcessesConfigError(ValueError):
     pass
 
 
 PRODUCT_ID = 'watch-dog-processes'
-SCHEMA_VERSION = '1'
+SCHEMA_VERSION = COMPONENTS['processes']['storage_schema']
 CONFIG_FILENAME = 'watch-dog-processes.toml'
 DEFAULT_TRACKED_SECONDS = 60
 DEFAULT_CENSUS_SECONDS = 600
