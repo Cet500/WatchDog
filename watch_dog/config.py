@@ -214,6 +214,7 @@ def reserved_log_paths(config_file, journal):
         Path(str(journal) + '-wal'),
         Path(str(journal) + '-shm'),
         Path(str(journal) + '.lock'),
+        Path(str(journal) + '.diagnostics.json'),
     )
 
 

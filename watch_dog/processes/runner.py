@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 
+from ..diagnostics import WriterDiagnostics
 from ..log import ObserverLog
 from .docker import DockerPoll
 from .presence import KernelEvent, PresenceBook, ReconcileResult, reconcile
@@ -50,15 +51,37 @@ def _expire_period(config):
                storage.sample_retention_seconds)
 
 
+def _holds_writer_lock(store):
+    """True only when a real ProcessesStore still holds its WriterLock."""
+    lock = getattr(store, '_lock', None)
+    return lock is not None and getattr(lock, 'file', None) is not None
+
+
+class _CycleMeter:
+    """Count missed full intervals of one planned source after this run started."""
+
+    def __init__(self):
+        self._last_slot = {}
+
+    def take(self, name, slot, interval):
+        previous = self._last_slot.get(name)
+        self._last_slot[name] = slot
+        if previous is None or interval <= 0:
+            return 0
+        missed = (slot - previous) // interval - 1
+        return missed if missed > 0 else 0
+
+
 class _ExpirePass:
     """Periodic retention. One bounded pass; leftover rows wait at least 1 s."""
 
-    def __init__(self, store, log, period):
+    def __init__(self, store, log, period, diag=None):
         self.store = store
         self.log = log
         self.period = float(period)
         self.lock = threading.Lock()
         self.next_due = None
+        self.diag = diag
 
     def due(self, mono):
         with self.lock:
@@ -72,6 +95,8 @@ class _ExpirePass:
                 pause = self.period
         except Exception:
             self.log.line('watch-dog-processes: history cleanup failed')
+            if self.diag is not None:
+                self.diag.write_error()
         finally:
             with self.lock:
                 self.next_due = clock.monotonic() + pause
@@ -85,6 +110,7 @@ class _RunStore:
         self._condition = threading.Condition()
         self._pending = 0
         self._closed = False
+        self.diagnostics = None
 
     def __getattr__(self, name):
         if not name.startswith('publish_'):
@@ -97,7 +123,12 @@ class _RunStore:
                     return False
                 self._pending += 1
             try:
+                # False means the slot was already filled: a check outcome, not a write error.
                 return getattr(self._store, name)(*args, **kwargs)
+            except Exception:
+                if self.diagnostics is not None:
+                    self.diagnostics.write_error()
+                raise
             finally:
                 with self._condition:
                     self._pending -= 1
@@ -112,6 +143,40 @@ class _RunStore:
             self._condition.wait_for(lambda: not self._pending)
 
 
+class _RunSession:
+    """Stop, join and drain all publications before closing diagnostics."""
+
+    def __init__(self, store, stop, diagnostics):
+        self.store = store
+        self.stop = stop
+        self.store.diagnostics = diagnostics
+        self.pump = None
+        self.presence_thread = None
+        self.jobs = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if not self.stop.is_set():
+                self.stop.set()
+            for name, job in self.jobs.items():
+                # Only the cleanup job has no external calls.
+                job.join(None if name == 'expire' else 2)
+            if self.presence_thread is not None:
+                self.presence_thread.join(2)
+            self.store.drain()
+            if self.pump is not None:
+                self.pump.close()
+        except BaseException:
+            if exc_type is None:
+                raise
+        finally:
+            self.store.diagnostics = None
+        return False
+
+
 def run_processes(config, stop, *, host, services, docker, clock, store, log=None, inline=False,
                   reconcile_request=None, presence=None, cgroup_io=None):
     log = log or ObserverLog(None)
@@ -122,36 +187,28 @@ def run_processes(config, stop, *, host, services, docker, clock, store, log=Non
     reconcile_request = reconcile_request or threading.Event()
     subscribed = config.census.enabled and config.census.mode in ('subscriber', 'mixed')
     book = PresenceBook() if subscribed else None
-    pump = None
-    presence_thread = None
-    if subscribed:
-        pump = _PresencePump(
-            config, host, store, book, presence if presence is not None else _default_source(),
-            reconcile_request, log)
-        if not inline:
-            presence_thread = threading.Thread(
-                target=pump.run, args=(clock, stop), name='watch-dog-presence', daemon=True)
-            presence_thread.start()
-    jobs = {name: _Job() for name in ('tracked', 'census', 'docker', 'expire')}
-    try:
+    database = config.storage.path if _holds_writer_lock(store) else None
+    with (WriterDiagnostics(database, 'processes') as diagnostics,
+          _RunSession(store, stop, diagnostics) as session):
+        pump = None
+        if subscribed:
+            pump = _PresencePump(
+                config, host, store, book, presence if presence is not None else _default_source(),
+                reconcile_request, log)
+            session.pump = pump
+            if not inline:
+                session.presence_thread = threading.Thread(
+                    target=pump.run, args=(clock, stop), name='watch-dog-presence', daemon=True)
+                session.presence_thread.start()
+        session.jobs = {name: _Job() for name in ('tracked', 'census', 'docker', 'expire')}
         _run_schedules(config, stop, host, services, docker, clock, store, log, inline,
-                       reconcile_request, book, pump, jobs, cgroup_io)
-    finally:
-        if not stop.is_set():
-            stop.set()
-        for name, job in jobs.items():
-            # Only the cleanup job has no external calls.
-            job.join(None if name == 'expire' else 2)
-        if presence_thread is not None:
-            presence_thread.join(2)
-        store.drain()
-        if pump is not None:
-            pump.close()
+                       reconcile_request, book, pump, session.jobs, cgroup_io, diagnostics)
 
 
 def _run_schedules(config, stop, host, services, docker, clock, store, log, inline,
-                   reconcile_request, book, pump, jobs, cgroup_io):
-    expire = _ExpirePass(store, log, _expire_period(config))
+                   reconcile_request, book, pump, jobs, cgroup_io, diagnostics=None):
+    expire = _ExpirePass(store, log, _expire_period(config), diagnostics)
+    meter = _CycleMeter()
     next_due = {}
     now = clock.monotonic()
     if config.tracked.enabled:
@@ -186,17 +243,22 @@ def _run_schedules(config, stop, host, services, docker, clock, store, log, inli
                 remaining = last_slot + spec.interval_seconds - wall
                 next_due[name] = mono + min(spec.interval_seconds, max(.01, remaining))
                 continue
-            work = _work(name, config, host, services, docker, store, slot, wall, spec, log, book, cgroup_io)
+            skipped = meter.take(name, slot, spec.interval_seconds)
+            work = _work(name, config, host, services, docker, store, slot, wall, spec, log, book,
+                         cgroup_io)
+            timed = _timed_cycle(clock, diagnostics, work, skipped)
             if inline:
-                work()
+                timed()
             else:
-                jobs[name].start(work)
+                jobs[name].start(timed)
         # Check for completion before reading the deadline set by that job.
         if not stop.is_set() and not jobs['expire'].busy() and expire.due(mono):
             if inline:
                 expire.run(clock)
             else:
                 jobs['expire'].start(lambda: expire.run(clock))
+        if diagnostics is not None:
+            diagnostics.heartbeat()
         if not next_due and pump is None:
             break
         delay = min(next_due.values()) - clock.monotonic() if next_due else 0.05
@@ -217,6 +279,17 @@ def _work(name, config, host, services, docker, store, slot, wall, spec, log, bo
     if name == 'census':
         return lambda: _census(config, host, store, slot, wall, spec, log)
     return lambda: _docker(docker, store, slot, wall, spec, log)
+
+
+def _timed_cycle(clock, diag, work, skipped):
+    def run():
+        started = clock.monotonic()
+        try:
+            work()
+        finally:
+            if diag is not None:
+                diag.cycle(max(0.0, clock.monotonic() - started), skipped=skipped)
+    return run
 
 
 def _tracked(config, host, services, store, slot, wall, spec, log, book, cgroup_io=None):

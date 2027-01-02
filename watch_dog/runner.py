@@ -10,6 +10,7 @@ import threading
 import time
 from .bounded import run_bounded
 from .checks import safe_probe
+from .diagnostics import WriterDiagnostics
 from .journal import Journal
 from .lock import WriterLock
 from .log import ObserverLog
@@ -170,10 +171,13 @@ def run_check(spec,stop=None,timing=None):
     return result,duration
 
 
-def _pass(config,journal,stop,timing=False):
+def _pass(config,journal,stop,timing=False,*,diagnostics=None):
     results=[]
     for spec in config.checks:
         if stop.is_set(): break
+        if diagnostics is not None and results:
+            # A sequential pass can make steady progress for several minutes.
+            diagnostics.heartbeat()
         clock={} if timing and spec.enabled else None
         if spec.enabled:
             active = _with_baseline(journal, spec)
@@ -237,6 +241,48 @@ def check_due(spec, slot):
         return False
     steps = int(period) // SLOT_SECONDS
     return steps >= 1 and slot % steps == 0
+
+
+# Stay below the 180s diagnostics freshness window without extra probes.
+_LEGACY_HEARTBEAT_WAIT = 60.0
+
+
+class _CountedJournal:
+    """Count Journal.record failures and re-raise; probe errors stay elsewhere."""
+
+    def __init__(self, journal, diagnostics):
+        self._journal = journal
+        self._diagnostics = diagnostics
+
+    def record(self, spec, result, at, duration_ms, *, commit=True):
+        try:
+            return self._journal.record(spec, result, at, duration_ms, commit=commit)
+        except Exception:
+            self._diagnostics.write_error()
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self._journal, name)
+
+
+def _missed_intervals(elapsed, interval):
+    """Fully skipped whole periods. A late start inside the next period is not a skip."""
+    if interval <= 0 or elapsed < interval:
+        return 0
+    return max(0, int(elapsed // interval) - 1)
+
+
+def _wait_legacy(stop, seconds, diagnostics):
+    if diagnostics is None:
+        stop.wait(seconds)
+        return
+    deadline = time.monotonic() + max(0.0, seconds)
+    while not stop.is_set():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        stop.wait(min(left, _LEGACY_HEARTBEAT_WAIT))
+        diagnostics.heartbeat()
 
 
 def _reap(inflight, journal, done):
@@ -420,7 +466,7 @@ def _shutdown_slots(inflight, journal, stop, done):
     _reap(inflight, journal, done)
 
 
-def _run_slots(config, journal, stop, log, clock, execute, on_start=None, inline=False):
+def _run_slots(config, journal, stop, log, clock, execute, on_start=None, inline=False, diagnostics=None):
     origin = clock.monotonic()
     slot = 0
     cursor_box = [0]
@@ -439,36 +485,51 @@ def _run_slots(config, journal, stop, log, clock, execute, on_start=None, inline
             break
         now = clock.monotonic()
         actual = int((now - origin) // SLOT_SECONDS)
+        skipped = 0
         if actual > slot:
+            skipped = actual - slot
             slot = actual
+        # Tick work is reaping and launch. Sleep and in-flight probes stay outside.
+        work_started = time.monotonic()
         _reap(inflight, journal, done)
         cursor_box[0] = _start_slot(
             config, slot, inflight, stop, journal, execute, done, clock, on_start, inline,
             cursor_box[0], queue, queued,
         )
+        if diagnostics is not None:
+            diagnostics.cycle(time.monotonic() - work_started, skipped=skipped)
         slot += 1
     queue.clear()
     queued.clear()
     _shutdown_slots(inflight, journal, stop, done)
 
 
-def _run_legacy(config, journal, stop, log):
+def _run_legacy(config, journal, stop, log, diagnostics=None):
     while not stop.is_set():
         start = time.monotonic()
-        results = _pass(config, journal, stop)
+        results = _pass(config, journal, stop, diagnostics=diagnostics)
         log.line('watch-dog: pass ' + _summary(results))
+        elapsed = time.monotonic() - start
+        if diagnostics is not None:
+            diagnostics.cycle(elapsed, skipped=_missed_intervals(elapsed, config.interval_seconds))
         # No catch-up burst after a slow pass.
-        wait = max(config.interval_seconds - (time.monotonic() - start), .05)
-        stop.wait(wait)
+        wait = max(config.interval_seconds - elapsed, .05)
+        _wait_legacy(stop, wait, diagnostics)
 
 
 def run_daemon(config, stop, *, clock=None, execute=None, on_start=None, inline=False, on_ready=None):
     log=ObserverLog(config.log_path)
     log.line(f'watch-dog: start project={config.project_id} command=run checks={len(config.checks)}')
     with WriterLock(config.journal_path), Journal(config) as journal:
-        if on_ready is not None:
-            on_ready()
-        if getattr(config, 'aligned_schedule', False):
-            _run_slots(config, journal, stop, log, clock or SystemClock(), execute or run_check, on_start, inline)
-        else:
-            _run_legacy(config, journal, stop, log)
+        with WriterDiagnostics(config.journal_path, 'core') as diagnostics:
+            if diagnostics is not None:
+                journal = _CountedJournal(journal, diagnostics)
+            if on_ready is not None:
+                on_ready()
+            if getattr(config, 'aligned_schedule', False):
+                _run_slots(
+                    config, journal, stop, log, clock or SystemClock(), execute or run_check,
+                    on_start, inline, diagnostics,
+                )
+            else:
+                _run_legacy(config, journal, stop, log, diagnostics)
